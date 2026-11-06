@@ -408,6 +408,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           heartbeat.issueOnlyTimer,
         false,
       ),
+      // Agents that only work on tasks: a wake that names no task starts on the
+      // agent's first assigned todo/in_progress issue, or is skipped.
+      requireTaskForWake: asBoolean(heartbeat.requireTaskForWake, false),
       maxDailyRuns: normalizeOptionalNonNegativeInteger(
         heartbeat.maxDailyRuns ??
           heartbeat.dailyRunLimit ??
@@ -588,6 +591,31 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .limit(1)
       .then((rows) => rows[0] ?? null);
     return Boolean(row);
+  }
+
+  // Same scope as hasActionableTimerWork; in_progress before todo, then priority.
+  async function firstActionableAssignedIssue(agent: typeof agents.$inferSelect) {
+    return db
+      .select({ id: issues.id, identifier: issues.identifier })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, agent.companyId),
+          eq(issues.assigneeAgentId, agent.id),
+          isNull(issues.assigneeUserId),
+          isNull(issues.hiddenAt),
+          inArray(issues.status, [...TIMER_ACTIONABLE_ISSUE_STATUSES]),
+          isNull(issues.conversationAgentId),
+          nonIdleSlackIssueCondition(),
+        ),
+      )
+      .orderBy(
+        sql`case when ${issues.status} = 'in_progress' then 0 else 1 end`,
+        sql`case ${issues.priority} when 'critical' then 0 when 'high' then 1 when 'medium' then 2 when 'low' then 3 else 4 end`,
+        asc(issues.createdAt),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
   }
 
   async function markTimerHeartbeatChecked(
@@ -2603,6 +2631,34 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       await markTimerHeartbeatChecked(agentId, source);
       return null;
+    }
+
+    const taskLessWake =
+      !issueId &&
+      !wakeCommentId &&
+      !readNonEmptyString(enrichedContextSnapshot.taskId) &&
+      !readNonEmptyString(enrichedContextSnapshot.taskKey);
+    if (policy.requireTaskForWake && taskLessWake) {
+      const assigned = await firstActionableAssignedIssue(agent);
+      if (!assigned) {
+        await writeSkippedHeartbeatRequest("heartbeat.no_assigned_task", {
+          reason:
+            "The wake names no task and no todo or in_progress issue is assigned to this agent.",
+        });
+        await markTimerHeartbeatChecked(agentId, source);
+        return null;
+      }
+      // Nothing has been written for this wake yet: re-enter it scoped to the task.
+      const { failedRunId: _failedRunId, ...taskOpts } = opts;
+      return enqueueWakeup(agentId, {
+        ...taskOpts,
+        payload: { ...(opts.payload ?? {}), issueId: assigned.id },
+        contextSnapshot: {
+          ...(opts.contextSnapshot ?? {}),
+          issueId: assigned.id,
+          redirectedFromTaskLessWake: true,
+        },
+      }, executionWaitRequestId);
     }
 
     if (issueId) {
