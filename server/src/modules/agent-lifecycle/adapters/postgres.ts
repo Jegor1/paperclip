@@ -6,6 +6,9 @@ import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatu
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
 
+/** Pending lifecycle steps retry every 2 s for this many attempts, then every minute. */
+export const LIFECYCLE_FAST_RETRY_ATTEMPTS = 15;
+
 export function assertRootDatabase(db: Db) {
   if ("nestedIndex" in db) throw new AgentLifecycleConflict("Lifecycle commands require the root database connection");
 }
@@ -268,7 +271,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       }
       const retry: Partial<AgentLifecycleOperation> = options?.retryRequired && agent.lifecycleState === "verifying"
         ? { retryRequired: true }
-        : { retryAt: new Date(now.getTime() + (error ? 60_000 : 2_000)).toISOString() };
+        : { retryAt: new Date(now.getTime() + (error || Number(agent.lifecycleOperation?.attempts ?? 0) > LIFECYCLE_FAST_RETRY_ATTEMPTS ? 60_000 : 2_000)).toISOString() };
       if (options?.verificationFailures !== undefined && agent.lifecycleState === "verifying") {
         retry.verificationFailures = options.verificationFailures;
       }
