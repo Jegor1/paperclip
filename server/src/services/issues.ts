@@ -44,6 +44,7 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
+import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { assertLegacyRunTaskOwnership } from "../legacy-run-task-ownership.js";
@@ -10218,6 +10219,12 @@ export function issueService(db: Db) {
       // workspace inheritance when the depth policy places the task elsewhere.
       const requestedParentId = issueData.parentId ?? null;
       let parentAdjustment: IssueParentAdjustment | null = null;
+      // Verifica obbligatoria (AGE-5163): un task creato da un agente deve avere la sezione «## Verifica».
+      assertVerificaOnCreate({
+        createdByAgentId: issueData.createdByAgentId,
+        description: issueData.description,
+        originKind: issueData.originKind,
+      });
       const explicitTitle = issueData.title?.trim();
       const provisionalTitle = issueData.description
         ? provisionalTitleFromDescription(issueData.description)
@@ -11286,6 +11293,9 @@ export function issueService(db: Db) {
           ? rest
           : { ...rest, parentId: plan.parentId };
       }
+      // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
+      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      if (data.status === "in_progress" && existing.status !== "in_progress") assertVerificaBeforeWork(existing);
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
       }
@@ -12307,11 +12317,18 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
     ) => {
       const issueCompany = await db
-        .select({ companyId: issues.companyId })
+        .select({
+          companyId: issues.companyId,
+          description: issues.description,
+          createdAt: issues.createdAt,
+          originKind: issues.originKind,
+          identifier: issues.identifier,
+        })
         .from(issues)
         .where(eq(issues.id, id))
         .then((rows) => rows[0] ?? null);
       if (!issueCompany) throw notFound("Issue not found");
+      assertVerificaBeforeWork({ ...issueCompany, status: "todo" });
       await assertAssignableAgent(db, issueCompany.companyId, agentId, {
         kind: "work",
       });

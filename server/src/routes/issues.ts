@@ -21,6 +21,8 @@ import { assertLegacyRunTaskOwnership } from "../legacy-run-task-ownership.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { withConversationReadState } from "../services/agent-chat-read-state.js";
 import { markIssueReadSchema } from "@paperclipai/shared";
+import { registerIssueVerificationRoutes } from "./issue-verification.js";
+import { assertClosingProofs } from "../services/issue-verification.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
@@ -11558,6 +11560,18 @@ export function issueRoutes(
     },
   );
 
+  registerIssueVerificationRoutes(router, {
+    db,
+    getIssue: (id) => svc.getById(id) as any,
+    getAccessibleResource: getAccessibleResource as any,
+    assertReadAllowed: (req, res, issue) => assertIssueReadAllowed(req, res, issue as any),
+    assertMutationAllowed: (req, res, issue) => assertAgentIssueMutationAllowed(req, res, issue as any, { allowVisibleIssueWrite: true }),
+    applyDescription: (issueId, description, actor) =>
+      svc.update(issueId, { description, actorAgentId: actor.agentId ?? null, actorUserId: actor.userId ?? null }),
+    addComment: (issueId, body, actor) => svc.addComment(issueId, body, actor),
+    wakeup: (agentId, options) => heartbeat.wakeup(agentId, options as any),
+  });
+
   router.post("/issues/:id/documents/:key/lock", async (req, res) => {
     const id = req.params.id as string;
     const issue = await getAccessibleResource(
@@ -14516,6 +14530,20 @@ export function issueRoutes(
           : issueWriteAuthorizationReason(req, true);
 
       const actor = getActorInfo(req);
+      if (req.body.status === "done" && existing.status !== "done" && req.actor.type !== "board") {
+        // prova di chiusura (AGE-5163): nel commento di questa richiesta, o nell'ultimo commento di chi chiude
+        let closingBody: string | null = typeof req.body.comment === "string" ? req.body.comment : null;
+        if (!closingBody && actor.agentId) {
+          const recent = await db
+            .select({ body: issueComments.body })
+            .from(issueComments)
+            .where(and(eq(issueComments.issueId, existing.id), eq(issueComments.authorAgentId, actor.agentId)))
+            .orderBy(desc(issueComments.createdAt))
+            .limit(1);
+          closingBody = recent[0]?.body ?? null;
+        }
+        assertClosingProofs(existing, closingBody);
+      }
       const isClosed = isClosedIssueStatus(existing.status);
       const isBlocked = existing.status === "blocked";
       const normalizedAssigneeAgentId =
