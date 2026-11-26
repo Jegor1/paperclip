@@ -129,6 +129,7 @@ export function approvalRecords(db: Db) {
 
     requestRevision: async (id: string, decidedByUserId: string, decisionNote?: string | null) => {
       const existing = await getExistingApproval(id);
+      assertNotVerificationChange(existing);
       if (existing.status !== "pending") {
         throw unprocessable("Only pending approvals can request revision");
       }
@@ -156,6 +157,7 @@ export function approvalRecords(db: Db) {
 
     resubmit: async (id: string, payload?: Record<string, unknown>) => {
       const existing = await getExistingApproval(id);
+      assertNotVerificationChange(existing);
       if (existing.status !== "revision_requested") {
         throw unprocessable("Only revision requested approvals can be resubmitted");
       }
@@ -217,6 +219,15 @@ export function approvalRecords(db: Db) {
   };
 }
 
+// Le richieste di modifica della verifica di un task (AGE-5163) si decidono solo da /issues/:id/verifica/richieste/:id/decisione.
+function assertNotVerificationChange(approval: { type: string }) {
+  if (approval.type === "verification_change") {
+    throw unprocessable(
+      "Le richieste di modifica della verifica si decidono dal task: POST /api/issues/<id>/verifica/richieste/<richiesta>/decisione",
+    );
+  }
+}
+
 export function approvalService(db: Db) {
   const { getExistingApproval, resolveApproval, ...records } = approvalRecords(db);
   async function reconcileApprovedBuiltInAgent(companyId: string, payload: Record<string, unknown>, database: Db) {
@@ -240,6 +251,7 @@ export function approvalService(db: Db) {
 
   async function decide(id: string, status: "approved" | "rejected", userId: string, note?: string | null) {
     const approval = await getExistingApproval(id);
+    assertNotVerificationChange(approval);
     if (approval.type === "hire_agent") {
       const result = await decideHire({ approvalId: id }, status, userId, note);
       return { approval: result!.approval!, applied: result!.applied };
