@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertClosingProofs,
+  badClosingProofs,
   missingClosingProofs,
   assertVerificaBeforeWork,
   assertVerificaOnCreate,
@@ -187,5 +188,54 @@ describe("alternative nella Verifica (AGE-8925)", () => {
   it("rifiuta la condizione congiuntiva obbligatoria senza PROVA 3", () => {
     expect(missingClosingProofs(`${first}\n${second}\n${mandatory}`, proof1)).toEqual([3]);
     expect(() => assertClosingProofs(issue(`${first}\n${second}\n${mandatory}`), proof1)).toThrow(/3/);
+  });
+});
+
+// AGE-5208 A: chiusura vera, la prova deve essere verificabile e non ammettere un fallimento
+describe("chiusura vera (AGE-5208)", () => {
+  const issue = { description: DESC, originKind: "manual", status: "in_progress" };
+  const ok2 = "PROVA 2: pytest tests/x passa, su HEAD~1 fallisce (log in /lavori/AGE-1)";
+  const rifiuti: Array<[string, string]> = [
+    ["non passato", "PROVA 1: il controllo di versione.php è non passato per macOS 0.4.8"],
+    ["non passa", "PROVA 1: `curl versione.php` non passa su Windows 0.4.8"],
+    ["fallito", "PROVA 1: `curl versione.php` fallito con errore 500 su macOS"],
+    ["fallisce", "PROVA 1: `curl versione.php` fallisce con errore 500 su macOS"],
+    ["N/A", "PROVA 1: N/A, `curl versione.php` non applicabile qui, 0.4.8"],
+    ["n/a", "PROVA 1: `curl versione.php` n/a per macOS 0.4.8 e Windows"],
+    ["non verificato", "PROVA 1: `curl versione.php` non verificato per macOS 0.4.8"],
+    ["da verificare", "PROVA 1: `curl versione.php` da verificare su macOS 0.4.8"],
+    ["NON PASSATO maiuscolo", "PROVA 1: `curl versione.php` NON PASSATO su macOS 0.4.8"],
+  ];
+  for (const [nome, riga] of rifiuti) {
+    it(`rifiuta «${nome}» con 422 e dice quale condizione`, () => {
+      let err: any;
+      try { assertClosingProofs(issue, `${riga}\n${ok2}`); } catch (e) { err = e; }
+      expect(err, "doveva rifiutare").toBeTruthy();
+      expect(err.status).toBe(422);
+      expect(String(err.message)).toMatch(/PROVA 1/);
+      expect(String(err.message)).toMatch(/non ammette|contiene|ammessa/i);
+    });
+  }
+  it("rifiuta una prova senza elemento verificabile (niente comando, percorso, URL o numero)", () => {
+    const riga = "PROVA 1: ho controllato la pagina della versione per macOS e Windows";
+    expect(badClosingProofs(`${riga}\n${ok2}`)[0]).toMatchObject({ n: 1 });
+    expect(() => assertClosingProofs(issue, `${riga}\n${ok2}`)).toThrow(/verificabile/);
+  });
+  it("accetta ognuno dei quattro elementi verificabili", () => {
+    expect(badClosingProofs("PROVA 1: eseguito `bash prova.sh` e tutto torna regolare")).toEqual([]);
+    expect(badClosingProofs("PROVA 1: il file è /home/agenzia/lavori/AGE-9/esito.txt ed è completo")).toEqual([]);
+    expect(badClosingProofs("PROVA 1: la pagina https://esempio.it/versione risponde correttamente")).toEqual([]);
+    expect(badClosingProofs("PROVA 1: la versione pubblicata per tutte le piattaforme è la 0.4.8")).toEqual([]);
+  });
+  it("«fallisce» sul codice di prima resta ammesso (prova che il test serve)", () => {
+    expect(badClosingProofs("PROVA 1: pytest test_y passa; sul codice di prima fallisce (log /lavori/x)")).toEqual([]);
+    expect(badClosingProofs("PROVA 1: pytest test_y passa; su HEAD~1 fallito (log AGE-1)")).toEqual([]);
+  });
+  it("«N/A» dentro un percorso non è un segnaposto", () => {
+    expect(badClosingProofs("PROVA 1: letto /var/lib/n/a/esito.txt con tutte le righe")).toEqual([]);
+  });
+  it("una prova buona per ogni condizione passa ancora", () => {
+    const buone = "PROVA 1: curl versione.php risponde 0.4.8 per macOS e Windows\n" + ok2;
+    expect(() => assertClosingProofs(issue, buone)).not.toThrow();
   });
 });
