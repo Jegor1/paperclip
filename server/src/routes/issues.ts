@@ -1,6 +1,6 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes } from "./issue-verification.js";
-import { assertClosingProofs } from "../services/issue-verification.js";
+import { assertCancelReason, assertClosingProofs } from "../services/issue-verification.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
@@ -13672,8 +13672,12 @@ export function issueRoutes(
           : issueWriteAuthorizationReason(req, true);
 
       const actor = getActorInfo(req);
-      if (req.body.status === "done" && existing.status !== "done" && req.actor.type !== "board") {
-        // prova di chiusura (AGE-5163): nel commento di questa richiesta, o nell'ultimo commento di chi chiude
+      if (
+        ((req.body.status === "done" && existing.status !== "done") ||
+          (req.body.status === "cancelled" && existing.status !== "cancelled")) &&
+        req.actor.type !== "board"
+      ) {
+        // prova di chiusura (AGE-5163) e motivo di annullamento (AGE-5208): nel commento di questa richiesta, o nell'ultimo commento di chi chiude
         let closingBody: string | null = typeof req.body.comment === "string" ? req.body.comment : null;
         if (!closingBody && actor.agentId) {
           const recent = await db
@@ -13684,7 +13688,8 @@ export function issueRoutes(
             .limit(1);
           closingBody = recent[0]?.body ?? null;
         }
-        assertClosingProofs(existing, closingBody);
+        if (req.body.status === "done") assertClosingProofs(existing, closingBody);
+        else assertCancelReason(existing, closingBody);
       }
       const isClosed = isClosedIssueStatus(existing.status);
       const isBlocked = existing.status === "blocked";
@@ -15835,7 +15840,8 @@ export function issueRoutes(
               targets.map((t) => t.assigneeAgentId).filter((x): x is string => !!x),
             );
             const toWake = await resumeChain({
-              closed: { id: issue.id, identifier: issue.identifier ?? null },
+              closed: { id: issue.id, identifier: issue.identifier ?? null, status: issue.status },
+              onError: (failedId, err) => logger.warn({ err, issueId: failedId }, "chain resume failed for one task"),
               targets,
               agentStatus: async (agentId) => statuses.get(agentId) ?? null,
               addComment: (issueId, body) =>
