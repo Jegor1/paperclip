@@ -1923,9 +1923,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (visitedAt - at >= STRANDED_QUEUE_REVISIT_MS) strandedQueueVisits.delete(wakeId);
     }
     for (const { wake } of strandedQueues) {
-      if (strandedQueueVisits.has(wake.id)) continue;
-      strandedQueueVisits.set(wake.id, visitedAt);
       const dependencyWake = isDependencyResolvedWakePayload(wake.payload);
+      // A wake for a resolved blocker is never throttled: it must be promoted on the first tick it can be.
+      if (!dependencyWake) {
+        if (strandedQueueVisits.has(wake.id)) continue;
+        strandedQueueVisits.set(wake.id, visitedAt);
+      }
       if (!dependencyWake && !queuedCommentIdsFromWakePayload(wake.payload).length &&
           !await readQueuedInteractionResponse(db, wake.companyId, String(wake.payload?.issueId), wake.payload)) continue;
       const [latest] = await db.select({
