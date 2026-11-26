@@ -605,32 +605,52 @@ const PROVA_NEGATIVA: Array<[RegExp, string]> = [
   [/non\s+passa(?:no)?\b/i, "non passa"],
   [/\bfallit[oaie]\b/i, "fallito"],
   [/\bfallisc(?:e|ono)\b/i, "fallisce"],
+  [/\bfail\w*/i, "fail/failed"],
   [/non\s+(?:è\s+|sono\s+)?verificat[oaie]\b/i, "non verificato"],
   [/non\s+(?:è\s+|sono\s+)?superat[oaie]\b/i, "non superato"],
   [/non\s+(?:è\s+|sono\s+)?eseguit[oaie]\b/i, "non eseguito"],
+  [/non\s+funziona(?:no)?\b/i, "non funziona"],
+  [/non\s+(?:è\s+|sono\s+)?riuscit[oaie]\b/i, "non riuscito"],
+  [/non\s+(?:è\s+|sono\s+)?andat[oaie]\s+a\s+buon\s+fine/i, "non andato a buon fine"],
+  [/\bin\s+errore\b/i, "in errore"],
+  [/\berrore\s+5\d\d\b/i, "errore 5xx"],
+  [/\btest\s+ross[oi]\b/i, "test rosso"],
   [/\bsaltat[oaie]\b/i, "saltato"],
   [/(?<![\w/.-])ko(?![\w/.-])/i, "KO"],
-  [/\bfailed\b/i, "failed"],
   [/(?<![\w/.-])n\.a\.?(?![\w/-])/i, "n.a."],
   [/(?<![\w/.-])n\/a(?![\w/.-])/i, "N/A"],
   [/❌/u, "❌"],
 ];
 const DA_VERIFICARE_ESITO = /^[\s\p{P}]*da\s+verificare\b/iu;
-const ESITO_DI_CONTROLLO_CHE_RIFIUTA = /\b4\d\d\b|rifiutat|\bHEAD~?\d*\b|codice\s+di\s+prima|prima\s+(?:della|del|di)\s|senza\s+(?:la\s+)?(?:patch|modifica|correzione)|vecchio\s+codice|codice\s+precedente|\bsu\s+commit\b/i;
+// Eccezioni strette (la garanzia vera la dà il controllore che rilancia le prove): un esito negativo è ammesso solo se
+// la STESSA frase dice che è il rifiuto di un controllo («rifiutato con 4xx», «risposta 4xx», «fallisce con 4xx»)
+// o che riguarda il codice di prima (HEAD~N, codice di prima, senza la patch, su commit <hash>).
+// Non bastano HEAD da solo, «prima di», un 4xx qualsiasi (giro 404, PR #453) o «rifiutato da Apple».
+const CODICE_4XX = String.raw`(?:(?:codice|errore|status|http)\s+)?4\d\d\b`;
+const ESITO_DI_CONTROLLO_CHE_RIFIUTA = new RegExp(
+  String.raw`rifiutat[oaie]\s+con\s+` + CODICE_4XX
+  + String.raw`|\b(?:risponde|rispondono|risposta|risposto)\s+(?:con\s+)?` + CODICE_4XX
+  + String.raw`|\b(?:fallisce|fallit[oaie]|non\s+passa)\s+con\s+` + CODICE_4XX
+  + String.raw`|\bHEAD~\d+\b|codice\s+di\s+prima|senza\s+(?:la\s+)?patch|\bcommit\s+[0-9a-f]{6,40}\b`,
+  "i",
+);
 function sentences(text: string): string[] { return text.split(/[;!?]|\.(?=\s|$)/).map((x) => x.trim()).filter(Boolean); }
 
-const UNITA = "(?:MB|KB|GB|TB|ms|secondi|minuti|ore|giorni|byte|righe|file|test|casi|record|task|utenti|errori|falliti|passati|passano|verdi|ok|%|s)";
+// «Verificabile» è largo: il controllore rilancia le prove, qui basta che ci sia qualcosa da rilanciare o da guardare.
 const PROVA_VERIFICABILE: RegExp[] = [
-  /`[^`\n]+`/,                                        // comando tra backtick
-  /(?:^|[\s(\[\x22'=:])\/[\w.~-][^\s]*/,              // percorso che inizia con /
-  /https?:\/\/[^\s]+/i,                                // URL
+  /`[^`\n]+`/,                                               // comando tra backtick
+  /(?:^|[\s(\["'=:])(?:~|\.{1,2})?\/[\w.~-]/,                // percorso assoluto, ~/ o ./
+  /\b[\w.-]+\/[\w.@%+-]+/,                                   // percorso relativo (docs/x.md, tests/x.py, 26/26)
+  /\b[\w-]+\.[A-Za-z][A-Za-z0-9]{0,5}\b/,                    // nome di file con estensione
+  /\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/i,                      // hash esadecimale
+  /https?:\/\/[^\s]+/i,                                      // URL
+  /\b[A-Za-z]{1,3}\d+\s*[-–]\s*[A-Za-z]{0,3}\d+\b/,          // intervallo C9-C12
 ];
 function haNumeroVerificabile(testo: string): boolean {
-  const t = testo.replace(/\b[A-Z]{2,}-\d+\b/g, " ");   // AGE-123 non è una misura
-  return /\b\d+\s*\/\s*\d+\b/.test(t)                // 26/26
-    || /\b[1-5]\d\d\b/.test(t)                       // codice HTTP
-    || /\bv?\d+\.\d+(?:\.\d+)*\b/.test(t)            // versione 0.4.8
-    || new RegExp("\\b\\d+(?:[.,]\\d+)?\\s*" + UNITA + "(?![\\w])", "i").test(t); // 12 MB, 0 falliti
+  const t = testo.replace(/\b[A-Z]{2,}-\d+\b/g, " ");   // AGE-123 da solo non è una misura
+  return /\b\d+(?:[.,]\d+)*\s*[\p{L}%]/u.test(t)        // un numero seguito da una parola (14 riunioni, 12 MB, 0.4.8 per)
+    || /\b[1-5]\d\d\b/.test(t)                           // codice HTTP
+    || /\bv?\d+\.\d+(?:\.\d+)*\b/.test(t);               // versione 0.4.8
 }
 
 function closingProofLines(commentBody: string | null | undefined): Map<number, string> {
@@ -662,17 +682,17 @@ export function badClosingProofs(commentBody: string | null | undefined): Array<
     if (!negativa) {
       for (const sentence of sentences(proof)) {
         // «0 falliti», «nessun test fallito» sono esiti buoni
-        const pulita = sentence.replace(/\b0\s+(?:test\s+)?(?:fallit[oaie]|saltat[oaie])/gi, " ").replace(/\bnessun[oa]?\s+(?:\w+\s+)?(?:fallit[oaie]|saltat[oaie])/gi, " ");
+        const pulita = sentence.replace(/\b0\s+(?:test\s+)?(?:fallit[oaie]|saltat[oaie])/gi, " ").replace(/\bnessun[oa]?\s+(?:\w+\s+)?(?:fallit[oaie]|saltat[oaie])/gi, " ").replace(/\b0\s+(?:test\s+)?fail\w*/gi, " ");
         const hit = PROVA_NEGATIVA.find(([re]) => re.test(pulita));
         if (hit && !ESITO_DI_CONTROLLO_CHE_RIFIUTA.test(sentence)) { negativa = hit[1]; break; }
       }
     }
     if (negativa) {
-      out.push({ n, motivo: `contiene «${negativa}»: una prova che ammette di non aver passato il controllo non chiude il task (è ammesso solo se la stessa frase riporta un codice 4xx, «rifiutato» o il codice di prima)` });
+      out.push({ n, motivo: `contiene «${negativa}»: una prova che ammette di non aver passato il controllo non chiude il task (è ammesso solo se la stessa frase dice «rifiutato con 4xx», «risposta 4xx», «fallisce con 4xx» oppure fallisce su HEAD~N, sul codice di prima, senza la patch o su commit <hash>)` });
       continue;
     }
     if (!PROVA_VERIFICABILE.some((re) => re.test(proof)) && !haNumeroVerificabile(proof)) {
-      out.push({ n, motivo: "non contiene niente di verificabile: serve un comando tra backtick, un percorso che inizia con /, un URL http(s) o un numero con unità o esito (26/26, 200, 0 falliti, 12 MB)" });
+      out.push({ n, motivo: "non contiene niente di verificabile: serve un comando tra backtick, un percorso o nome di file, un hash, un URL, un intervallo (C9-C12) o un numero seguito da una parola (14 riunioni, 26/26, 200)" });
     }
   }
   return out;
@@ -692,7 +712,7 @@ export function missingClosingProofs(verificaText: string | null | undefined, co
 /** Annullare un task regolato da agente richiede nel commento «Annullato perché: <motivo di almeno 30 caratteri>». */
 export function assertCancelReason(issue: { originKind?: string | null; status: string }, commentBody: string | null | undefined) {
   if (!isRegulated(issue.originKind) || issue.status === "cancelled") return;
-  const m = /Annullato\s+perch[ée]\s*:\s*([\s\S]*)/i.exec(commentBody ?? "");
+  const m = /Annullato\s+perch[éèe]\s*:\s*([\s\S]*)/i.exec(commentBody ?? "");
   if (!m) {
     throw unprocessable(
       "Annullamento rifiutato: nel commento scrivi «Annullato perché: <motivo>» (almeno 30 caratteri). Chi aspetta questo task deve sapere perché il blocco resta.",
