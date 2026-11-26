@@ -1,5 +1,5 @@
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
+import { assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
 import { recordChatHandoff, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -10872,7 +10872,7 @@ export function issueService(db: Db) {
       if (!existing) return null;
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
       assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
-      if (data.status === "in_progress" && existing.status !== "in_progress") assertVerificaBeforeWork(existing);
+      // AGE-5208: il vincolo «verifica prima del lavoro» è solo su done: qui non si blocca (faceva fallire i giri).
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
       }
@@ -11740,7 +11740,9 @@ export function issueService(db: Db) {
         .where(eq(issues.id, id))
         .then((rows) => rows[0] ?? null);
       if (!issueCompany) throw notFound("Issue not found");
-      assertVerificaBeforeWork({ ...issueCompany, status: "todo" });
+      // AGE-5208: niente blocco al checkout. Un task arrivato senza verifica deve poter essere preso
+      // dall'agente proprio per scrivergliela; rifiutarlo qui faceva fallire il giro in setup
+      // (agente in errore, task bloccato). Il vincolo resta su done (assertVerificaOnUpdate).
       await assertAssignableAgent(db, issueCompany.companyId, agentId, {
         kind: "work",
       });

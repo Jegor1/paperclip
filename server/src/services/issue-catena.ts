@@ -1,8 +1,10 @@
-// Catena autonoma (AGE-5208): quando un task passa a done o cancelled, Paperclip riprende subito la catena.
-// A ogni task che lo aveva come bloccante e al task padre lascia il commento di sistema «AGE-x chiuso: riprendi»
-// e, se l'assegnatario è un agente attivo, lo sveglia. Assegnatario utente o agente in pausa/dismesso: solo commento.
-// Il meccanismo di wake è quello di Paperclip (heartbeat.wakeup): qui si decide chi commentare e chi svegliare.
-import { and, eq, inArray, isNull } from "drizzle-orm";
+// Catena autonoma (AGE-5208): quando un task passa a done o cancelled, Paperclip avvisa chi lo aspettava.
+// - Task che lo aveva come bloccante: commento di sistema; a `done` e con assegnatario agente attivo, wake subito.
+//   A `cancelled` il blocco resta irrisolto per Paperclip: solo commento («annullato: il blocco resta, decidi»), niente wake.
+// - Task padre: commento sempre; wake solo quando tutti i figli sono chiusi (se Paperclip lo ha già fatto con
+//   issue_children_completed, la route non lo duplica).
+// Assegnatario utente o agente in pausa/dismesso: solo commento. Il wake è quello di Paperclip (heartbeat.wakeup).
+import { and, eq, inArray, isNull, notInArray } from "drizzle-orm";
 import { agents, issueRelations, issues, type Db } from "@paperclipai/db";
 
 export type ChainTarget = {
@@ -12,23 +14,33 @@ export type ChainTarget = {
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
   motivo: "bloccante" | "padre";
+  /** solo per il padre: tutti i suoi figli sono done o cancelled */
+  tuttiFigliChiusi: boolean;
 };
 
 const AGENTE_NON_SVEGLIABILE = new Set(["paused", "terminated", "pending_approval"]);
 
-export function chainComment(identifier: string): string {
+export function chainComment(identifier: string, closedStatus: string, motivo: ChainTarget["motivo"]): string {
+  if (closedStatus === "cancelled") {
+    return motivo === "bloccante"
+      ? `${identifier} annullato: il blocco resta, decidi`
+      : `${identifier} annullato: decidi come proseguire`;
+  }
   return `${identifier} chiuso: riprendi`;
 }
 
 export function decideChainAction(
-  target: Pick<ChainTarget, "assigneeAgentId" | "assigneeUserId" | "status">,
+  target: Pick<ChainTarget, "assigneeAgentId" | "assigneeUserId" | "status" | "motivo" | "tuttiFigliChiusi">,
   agentStatus: string | null,
+  closedStatus: string,
 ): { comment: boolean; wake: boolean } {
   if (target.status === "done" || target.status === "cancelled") return { comment: false, wake: false };
   if (!target.assigneeAgentId || agentStatus === null || AGENTE_NON_SVEGLIABILE.has(agentStatus)) {
     return { comment: true, wake: false };
   }
-  return { comment: true, wake: target.status !== "backlog" };
+  if (target.status === "backlog") return { comment: true, wake: false };
+  if (target.motivo === "bloccante") return { comment: true, wake: closedStatus === "done" };
+  return { comment: true, wake: target.tuttiFigliChiusi };
 }
 
 export async function listChainTargets(
@@ -55,13 +67,20 @@ export async function listChainTargets(
         isNull(issues.conversationAgentId),
       ),
     );
-  for (const r of bloccati) out.push({ ...r, motivo: "bloccante" });
+  for (const r of bloccati) out.push({ ...r, motivo: "bloccante", tuttiFigliChiusi: true });
   if (closed.parentId) {
     const padre = await db
       .select(cols)
       .from(issues)
-      .where(and(eq(issues.id, closed.parentId), eq(issues.companyId, closed.companyId)));
-    for (const r of padre) out.push({ ...r, motivo: "padre" });
+      .where(and(eq(issues.id, closed.parentId), eq(issues.companyId, closed.companyId), isNull(issues.conversationAgentId)));
+    if (padre.length > 0) {
+      const aperti = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(eq(issues.parentId, closed.parentId), eq(issues.companyId, closed.companyId), notInArray(issues.status, ["done", "cancelled"])))
+        .limit(1);
+      for (const r of padre) out.push({ ...r, motivo: "padre", tuttiFigliChiusi: aperti.length === 0 });
+    }
   }
   return out;
 }
@@ -73,24 +92,29 @@ export async function agentStatuses(db: Db, agentIds: string[]): Promise<Map<str
   return new Map(rows.map((r) => [r.id, String(r.status)]));
 }
 
-/** Commenta ogni task della catena (una volta ciascuno) e restituisce chi va svegliato. */
+/** Commenta ogni task della catena (una volta ciascuno, un errore non ferma gli altri) e restituisce chi va svegliato. */
 export async function resumeChain(input: {
-  closed: { id: string; identifier: string | null };
+  closed: { id: string; identifier: string | null; status: string };
   targets: ChainTarget[];
   agentStatus: (agentId: string) => Promise<string | null>;
   addComment: (issueId: string, body: string) => Promise<{ id: string } | null>;
+  onError?: (issueId: string, err: unknown) => void;
 }): Promise<Array<{ issueId: string; agentId: string; commentId: string | null; motivo: ChainTarget["motivo"] }>> {
-  const body = chainComment(input.closed.identifier ?? input.closed.id);
   const visti = new Set<string>();
   const wake: Array<{ issueId: string; agentId: string; commentId: string | null; motivo: ChainTarget["motivo"] }> = [];
+  const nome = input.closed.identifier ?? input.closed.id;
   for (const t of input.targets) {
     if (visti.has(t.id) || t.id === input.closed.id) continue;
     visti.add(t.id);
-    const stato = t.assigneeAgentId ? await input.agentStatus(t.assigneeAgentId) : null;
-    const azione = decideChainAction(t, stato);
-    if (!azione.comment) continue;
-    const comment = await input.addComment(t.id, body);
-    if (azione.wake) wake.push({ issueId: t.id, agentId: t.assigneeAgentId!, commentId: comment?.id ?? null, motivo: t.motivo });
+    try {
+      const stato = t.assigneeAgentId ? await input.agentStatus(t.assigneeAgentId) : null;
+      const azione = decideChainAction(t, stato, input.closed.status);
+      if (!azione.comment) continue;
+      const comment = await input.addComment(t.id, chainComment(nome, input.closed.status, t.motivo));
+      if (azione.wake) wake.push({ issueId: t.id, agentId: t.assigneeAgentId!, commentId: comment?.id ?? null, motivo: t.motivo });
+    } catch (err) {
+      input.onError?.(t.id, err);
+    }
   }
   return wake;
 }
