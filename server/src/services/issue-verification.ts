@@ -597,13 +597,85 @@ export function verificaItems(text: string | null | undefined): string[] {
     .filter((item): item is string => item !== null);
 }
 
+// Chiusura vera (AGE-5208): una prova che ammette di non aver passato il controllo non chiude niente, e una prova
+// senza niente da controllare è una frase, non una prova. Un esito negativo è però ammesso quando è la prova di un
+// controllo che rifiuta: nella STESSA frase c'è un codice 4xx, «rifiutat…» o il riferimento al codice di prima.
+const PROVA_NEGATIVA: Array<[RegExp, string]> = [
+  [/non\s+(?:è\s+|sono\s+)?passat[oaie]\b/i, "non passato"],
+  [/non\s+passa(?:no)?\b/i, "non passa"],
+  [/\bfallit[oaie]\b/i, "fallito"],
+  [/\bfallisc(?:e|ono)\b/i, "fallisce"],
+  [/non\s+(?:è\s+|sono\s+)?verificat[oaie]\b/i, "non verificato"],
+  [/non\s+(?:è\s+|sono\s+)?superat[oaie]\b/i, "non superato"],
+  [/non\s+(?:è\s+|sono\s+)?eseguit[oaie]\b/i, "non eseguito"],
+  [/\bsaltat[oaie]\b/i, "saltato"],
+  [/(?<![\w/.-])ko(?![\w/.-])/i, "KO"],
+  [/\bfailed\b/i, "failed"],
+  [/(?<![\w/.-])n\.a\.?(?![\w/-])/i, "n.a."],
+  [/(?<![\w/.-])n\/a(?![\w/.-])/i, "N/A"],
+  [/❌/u, "❌"],
+];
+const DA_VERIFICARE_ESITO = /^[\s\p{P}]*da\s+verificare\b/iu;
+const ESITO_DI_CONTROLLO_CHE_RIFIUTA = /\b4\d\d\b|rifiutat|\bHEAD~?\d*\b|codice\s+di\s+prima|prima\s+(?:della|del|di)\s|senza\s+(?:la\s+)?(?:patch|modifica|correzione)|vecchio\s+codice|codice\s+precedente|\bsu\s+commit\b/i;
+function sentences(text: string): string[] { return text.split(/[;!?]|\.(?=\s|$)/).map((x) => x.trim()).filter(Boolean); }
+
+const UNITA = "(?:MB|KB|GB|TB|ms|secondi|minuti|ore|giorni|byte|righe|file|test|casi|record|task|utenti|errori|falliti|passati|passano|verdi|ok|%|s)";
+const PROVA_VERIFICABILE: RegExp[] = [
+  /`[^`\n]+`/,                                        // comando tra backtick
+  /(?:^|[\s(\[\x22'=:])\/[\w.~-][^\s]*/,              // percorso che inizia con /
+  /https?:\/\/[^\s]+/i,                                // URL
+];
+function haNumeroVerificabile(testo: string): boolean {
+  const t = testo.replace(/\b[A-Z]{2,}-\d+\b/g, " ");   // AGE-123 non è una misura
+  return /\b\d+\s*\/\s*\d+\b/.test(t)                // 26/26
+    || /\b[1-5]\d\d\b/.test(t)                       // codice HTTP
+    || /\bv?\d+\.\d+(?:\.\d+)*\b/.test(t)            // versione 0.4.8
+    || new RegExp("\\b\\d+(?:[.,]\\d+)?\\s*" + UNITA + "(?![\\w])", "i").test(t); // 12 MB, 0 falliti
+}
+
 function closingProofLines(commentBody: string | null | undefined): Map<number, string> {
   const proofs = new Map<number, string>();
   for (const line of (commentBody ?? "").replace(/\r\n?/g, "\n").split("\n")) {
     const m = /^\s*(?:[-*>]\s*)?\**PROVA\s+(\d+)\**\s*[:.\-–]\s*(.*\S)\s*$/i.exec(line);
-    if (m) proofs.set(Number(m[1]), m[2]!.trim());
+    if (m && !proofs.has(Number(m[1]))) proofs.set(Number(m[1]), m[2]!.trim());
   }
   return proofs;
+}
+
+/** Numeri di PROVA scritti più di una volta nel commento. */
+export function duplicateClosingProofs(commentBody: string | null | undefined): number[] {
+  const seen = new Set<number>();
+  const dup = new Set<number>();
+  for (const line of (commentBody ?? "").replace(/\r\n?/g, "\n").split("\n")) {
+    const m = /^\s*(?:[-*>]\s*)?\**PROVA\s+(\d+)\**\s*[:.\-–]\s*(.*\S)\s*$/i.exec(line);
+    if (!m) continue;
+    const n = Number(m[1]);
+    if (seen.has(n)) dup.add(n); else seen.add(n);
+  }
+  return [...dup];
+}
+
+export function badClosingProofs(commentBody: string | null | undefined): Array<{ n: number; motivo: string }> {
+  const out: Array<{ n: number; motivo: string }> = [];
+  for (const [n, proof] of [...closingProofLines(commentBody).entries()].sort((a, b) => a[0] - b[0])) {
+    let negativa: string | null = DA_VERIFICARE_ESITO.test(proof) ? "da verificare" : null;
+    if (!negativa) {
+      for (const sentence of sentences(proof)) {
+        // «0 falliti», «nessun test fallito» sono esiti buoni
+        const pulita = sentence.replace(/\b0\s+(?:test\s+)?(?:fallit[oaie]|saltat[oaie])/gi, " ").replace(/\bnessun[oa]?\s+(?:\w+\s+)?(?:fallit[oaie]|saltat[oaie])/gi, " ");
+        const hit = PROVA_NEGATIVA.find(([re]) => re.test(pulita));
+        if (hit && !ESITO_DI_CONTROLLO_CHE_RIFIUTA.test(sentence)) { negativa = hit[1]; break; }
+      }
+    }
+    if (negativa) {
+      out.push({ n, motivo: `contiene «${negativa}»: una prova che ammette di non aver passato il controllo non chiude il task (è ammesso solo se la stessa frase riporta un codice 4xx, «rifiutato» o il codice di prima)` });
+      continue;
+    }
+    if (!PROVA_VERIFICABILE.some((re) => re.test(proof)) && !haNumeroVerificabile(proof)) {
+      out.push({ n, motivo: "non contiene niente di verificabile: serve un comando tra backtick, un percorso che inizia con /, un URL http(s) o un numero con unità o esito (26/26, 200, 0 falliti, 12 MB)" });
+    }
+  }
+  return out;
 }
 
 export function missingClosingProofs(verificaText: string | null | undefined, commentBody: string | null | undefined): number[] {
@@ -617,49 +689,32 @@ export function missingClosingProofs(verificaText: string | null | undefined, co
   return missing;
 }
 
-// Chiusura vera (AGE-5208): una prova che ammette di non aver passato il controllo non chiude niente, e una prova
-// senza niente da controllare (comando, percorso, URL, numero) è una frase, non una prova.
-const PROVA_NEGATIVA: Array<[RegExp, string]> = [
-  [/non\s+passato/i, "non passato"],
-  [/non\s+passa\b/i, "non passa"],
-  [/\bfallito\b/i, "fallito"],
-  [/\bfallisce\b/i, "fallisce"],
-  [/(?<![\w/.-])n\/a(?![\w/.-])/i, "N/A"],
-  [/non\s+verificato/i, "non verificato"],
-  [/da\s+verificare/i, "da verificare"],
-];
-// «fallisce sul codice di prima» è la prova che il test serve davvero: non è un fallimento della condizione.
-const FALLIMENTO_SUL_PRIMA = /\b(?:su|sul|sulla)\s+(?:HEAD|commit|codice|versione|branch|main|base)|codice\s+di\s+prima|prima\s+(?:della|del|di)\s|senza\s+(?:la\s+)?(?:patch|modifica|correzione)|vecchio\s+codice|codice\s+precedente/i;
-const PROVA_VERIFICABILE: RegExp[] = [
-  /`[^`\n]+`/,                 // comando tra backtick
-  /(?:^|[\s(\[\x22'=:])\/[\w.~-][^\s]*/, // percorso che inizia con /
-  /https?:\/\/[^\s]+/i,         // URL
-  /\d/,                         // numero
-];
-
-export function badClosingProofs(commentBody: string | null | undefined): Array<{ n: number; motivo: string }> {
-  const out: Array<{ n: number; motivo: string }> = [];
-  for (const [n, proof] of [...closingProofLines(commentBody).entries()].sort((a, b) => a[0] - b[0])) {
-    const negativa = PROVA_NEGATIVA.find(([re, nome]) => {
-      if (!re.test(proof)) return false;
-      if ((nome === "fallisce" || nome === "fallito") && FALLIMENTO_SUL_PRIMA.test(proof)) return false;
-      return true;
-    });
-    if (negativa) {
-      out.push({ n, motivo: `contiene «${negativa[1]}»: una prova che ammette di non aver passato il controllo non chiude il task` });
-      continue;
-    }
-    if (!PROVA_VERIFICABILE.some((re) => re.test(proof))) {
-      out.push({ n, motivo: "non contiene niente di verificabile: serve almeno un comando tra backtick, un percorso che inizia con /, un URL http(s) o un numero" });
-    }
+/** Annullare un task regolato da agente richiede nel commento «Annullato perché: <motivo di almeno 30 caratteri>». */
+export function assertCancelReason(issue: { originKind?: string | null; status: string }, commentBody: string | null | undefined) {
+  if (!isRegulated(issue.originKind) || issue.status === "cancelled") return;
+  const m = /Annullato\s+perch[ée]\s*:\s*([\s\S]*)/i.exec(commentBody ?? "");
+  if (!m) {
+    throw unprocessable(
+      "Annullamento rifiutato: nel commento scrivi «Annullato perché: <motivo>» (almeno 30 caratteri). Chi aspetta questo task deve sapere perché il blocco resta.",
+      { code: "annullamento_senza_motivo" },
+    );
   }
-  return out;
+  if (m[1]!.trim().length < 30) {
+    throw unprocessable("Annullamento rifiutato: il motivo dopo «Annullato perché:» deve avere almeno 30 caratteri.", { code: "annullamento_motivo_corto" });
+  }
 }
 
 export function assertClosingProofs(issue: { description: string | null; originKind?: string | null; status: string }, commentBody: string | null | undefined) {
   if (!isRegulated(issue.originKind) || issue.status === "done") return;
   const parsed = parseVerifica(issue.description);
   if (parsed.count === 0) return; // lo segnala assertVerificaOnUpdate
+  const dup = duplicateClosingProofs(commentBody);
+  if (dup.length > 0) {
+    throw unprocessable(
+      "Chiusura rifiutata: le righe PROVA " + dup.join(", ") + " compaiono più di una volta con lo stesso numero. Una riga per condizione, numerate 1..N.",
+      { code: "prove_duplicate", duplicate: dup },
+    );
+  }
   const missing = missingClosingProofs(parsed.text, commentBody);
   if (missing.length > 0) {
     throw unprocessable(
