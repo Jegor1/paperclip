@@ -1,6 +1,7 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes } from "./issue-verification.js";
 import { assertClosingProofs } from "../services/issue-verification.js";
+import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
@@ -15818,6 +15819,55 @@ export function issueRoutes(
                 childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
               },
             });
+          }
+        }
+
+        if (becameTerminal) {
+          // Catena autonoma (AGE-5208): chi aspettava questo task, e il padre, riprende subito.
+          try {
+            const targets = await listChainTargets(db, {
+              id: issue.id,
+              companyId: issue.companyId,
+              parentId: issue.parentId ?? null,
+            });
+            const statuses = await agentStatuses(
+              db,
+              targets.map((t) => t.assigneeAgentId).filter((x): x is string => !!x),
+            );
+            const toWake = await resumeChain({
+              closed: { id: issue.id, identifier: issue.identifier ?? null },
+              targets,
+              agentStatus: async (agentId) => statuses.get(agentId) ?? null,
+              addComment: (issueId, body) =>
+                svc.addComment(issueId, body, {}, { authorType: "system" }),
+            });
+            for (const w of toWake) {
+              if (wakeups.has(`${w.agentId}:${w.issueId}`)) continue;
+              addWakeup(w.agentId, {
+                source: "automation",
+                triggerDetail: "system",
+                reason: "issue_commented",
+                payload: {
+                  issueId: w.issueId,
+                  ...(w.commentId ? { commentId: w.commentId } : {}),
+                  mutation: "chain_resume",
+                },
+                requestedByActorType: "system",
+                requestedByActorId: "issue_chain_resume",
+                contextSnapshot: {
+                  issueId: w.issueId,
+                  taskId: w.issueId,
+                  ...(w.commentId ? { commentId: w.commentId, wakeCommentId: w.commentId } : {}),
+                  source: "issue.chain_resume",
+                  wakeReason: "issue_commented",
+                  closedIssueId: issue.id,
+                  closedIssueStatus: issue.status,
+                  chainRole: w.motivo,
+                },
+              });
+            }
+          } catch (err) {
+            logger.warn({ err, issueId: issue.id }, "chain resume after issue close failed");
           }
         }
 
