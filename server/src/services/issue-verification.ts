@@ -597,13 +597,18 @@ export function verificaItems(text: string | null | undefined): string[] {
     .filter((item): item is string => item !== null);
 }
 
-export function missingClosingProofs(verificaText: string | null | undefined, commentBody: string | null | undefined): number[] {
-  const n = verificaItems(verificaText).length;
+function closingProofLines(commentBody: string | null | undefined): Map<number, string> {
   const proofs = new Map<number, string>();
   for (const line of (commentBody ?? "").replace(/\r\n?/g, "\n").split("\n")) {
     const m = /^\s*(?:[-*>]\s*)?\**PROVA\s+(\d+)\**\s*[:.\-–]\s*(.*\S)\s*$/i.exec(line);
     if (m) proofs.set(Number(m[1]), m[2]!.trim());
   }
+  return proofs;
+}
+
+export function missingClosingProofs(verificaText: string | null | undefined, commentBody: string | null | undefined): number[] {
+  const n = verificaItems(verificaText).length;
+  const proofs = closingProofLines(commentBody);
   const missing: number[] = [];
   for (let i = 1; i <= n; i += 1) {
     const proof = proofs.get(i);
@@ -612,18 +617,67 @@ export function missingClosingProofs(verificaText: string | null | undefined, co
   return missing;
 }
 
+// Chiusura vera (AGE-5208): una prova che ammette di non aver passato il controllo non chiude niente, e una prova
+// senza niente da controllare (comando, percorso, URL, numero) è una frase, non una prova.
+const PROVA_NEGATIVA: Array<[RegExp, string]> = [
+  [/non\s+passato/i, "non passato"],
+  [/non\s+passa\b/i, "non passa"],
+  [/\bfallito\b/i, "fallito"],
+  [/\bfallisce\b/i, "fallisce"],
+  [/(?<![\w/.-])n\/a(?![\w/.-])/i, "N/A"],
+  [/non\s+verificato/i, "non verificato"],
+  [/da\s+verificare/i, "da verificare"],
+];
+// «fallisce sul codice di prima» è la prova che il test serve davvero: non è un fallimento della condizione.
+const FALLIMENTO_SUL_PRIMA = /\b(?:su|sul|sulla)\s+(?:HEAD|commit|codice|versione|branch|main|base)|codice\s+di\s+prima|prima\s+(?:della|del|di)\s|senza\s+(?:la\s+)?(?:patch|modifica|correzione)|vecchio\s+codice|codice\s+precedente/i;
+const PROVA_VERIFICABILE: RegExp[] = [
+  /`[^`\n]+`/,                 // comando tra backtick
+  /(?:^|[\s(\[\x22'=:])\/[\w.~-][^\s]*/, // percorso che inizia con /
+  /https?:\/\/[^\s]+/i,         // URL
+  /\d/,                         // numero
+];
+
+export function badClosingProofs(commentBody: string | null | undefined): Array<{ n: number; motivo: string }> {
+  const out: Array<{ n: number; motivo: string }> = [];
+  for (const [n, proof] of [...closingProofLines(commentBody).entries()].sort((a, b) => a[0] - b[0])) {
+    const negativa = PROVA_NEGATIVA.find(([re, nome]) => {
+      if (!re.test(proof)) return false;
+      if ((nome === "fallisce" || nome === "fallito") && FALLIMENTO_SUL_PRIMA.test(proof)) return false;
+      return true;
+    });
+    if (negativa) {
+      out.push({ n, motivo: `contiene «${negativa[1]}»: una prova che ammette di non aver passato il controllo non chiude il task` });
+      continue;
+    }
+    if (!PROVA_VERIFICABILE.some((re) => re.test(proof))) {
+      out.push({ n, motivo: "non contiene niente di verificabile: serve almeno un comando tra backtick, un percorso che inizia con /, un URL http(s) o un numero" });
+    }
+  }
+  return out;
+}
+
 export function assertClosingProofs(issue: { description: string | null; originKind?: string | null; status: string }, commentBody: string | null | undefined) {
   if (!isRegulated(issue.originKind) || issue.status === "done") return;
   const parsed = parseVerifica(issue.description);
   if (parsed.count === 0) return; // lo segnala assertVerificaOnUpdate
   const missing = missingClosingProofs(parsed.text, commentBody);
-  if (missing.length === 0) return;
-  throw unprocessable(
-    "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione della verifica, una riga per condizione "
-      + "nel formato «PROVA <n>: <comando, file, URL o numero che la dimostra>». Mancano o sono vuote le prove: "
-      + missing.join(", ") + ". Condizioni:\n"
-      + verificaItems(parsed.text).map((item, i) => `${i + 1}. ${item}`).join("\n")
-      + "\nSe una condizione non è soddisfatta il task non si chiude: resta aperto o va in blocked con «Fermo perché:».",
-    { code: "prove_di_chiusura_mancanti", missing },
-  );
+  if (missing.length > 0) {
+    throw unprocessable(
+      "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione della verifica, una riga per condizione "
+        + "nel formato «PROVA <n>: <comando, file, URL o numero che la dimostra>». Mancano o sono vuote le prove: "
+        + missing.join(", ") + ". Condizioni:\n"
+        + verificaItems(parsed.text).map((item, i) => `${i + 1}. ${item}`).join("\n")
+        + "\nSe una condizione non è soddisfatta il task non si chiude: resta aperto o va in blocked con «Fermo perché:».",
+      { code: "prove_di_chiusura_mancanti", missing },
+    );
+  }
+  const bad = badClosingProofs(commentBody);
+  if (bad.length > 0) {
+    throw unprocessable(
+      "Chiusura rifiutata (chiusura vera): " + bad.map((b) => `PROVA ${b.n} ${b.motivo}`).join("; ")
+        + ". La chiusura vuole prove di condizioni soddisfatte e verificabili da un altro: una condizione non soddisfatta "
+        + "lascia il task aperto o in blocked con «Fermo perché:». Una prova che dice «fallisce sul codice di prima» è ammessa.",
+      { code: "prove_di_chiusura_non_valide", prove: bad },
+    );
+  }
 }
