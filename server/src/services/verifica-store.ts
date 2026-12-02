@@ -11,6 +11,7 @@
 import { readFileSync } from "node:fs";
 import { sql } from "drizzle-orm";
 import { createDb, type Db } from "@paperclipai/db";
+import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeVerificaText, parseVerifica, replaceVerificaSection } from "./issue-verification.js";
 
@@ -103,14 +104,40 @@ export type VerificaWriter = {
 };
 
 let writer: VerificaWriter | null = null;
+/** Vero quando il server deve scrivere ogni Verifica in tabella: senza connessione esclusiva non crea task con Verifica. */
+let required = false;
 
 export function getVerificaWriter(): VerificaWriter | null {
   return writer;
 }
 
 /** Solo per i test e per il servizio crea-task: sostituisce la connessione esclusiva. */
-export function setVerificaWriter(next: VerificaWriter | null) {
+export function setVerificaWriter(next: VerificaWriter | null, options: { required?: boolean } = {}) {
   writer = next;
+  required = options.required ?? next !== null;
+}
+
+/**
+ * Prima scrittura della Verifica (creazione del task, o prima Verifica di un task che non l'aveva). Si chiama prima
+ * del commit del task: se la scrittura esclusiva non riesce l'errore risale e il task non nasce (né cambia), così
+ * nessuna risposta 201/200 arriva senza la riga autorevole. Senza connessione esclusiva, e se non è richiesta, il
+ * server resta esplicitamente sulla regola della descrizione (AGE-5163).
+ */
+export async function writeFirstVerifica(input: {
+  issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null;
+}): Promise<"scritta" | "gia-presente" | "non-configurata"> {
+  if (!writer) {
+    if (!required) return "non-configurata";
+    throw new HttpError(503, "La Verifica si scrive solo con la connessione di crea-task, che su questo server non è disponibile: task non salvato.",
+      { code: "verifica_scrittura_non_configurata" });
+  }
+  try {
+    return (await writer.insert(input)) ? "scritta" : "gia-presente";
+  } catch (error) {
+    logger.error({ err: error, issueId: input.issueId }, "Verifica non scritta da crea-task");
+    throw new HttpError(503, "La Verifica non è stata scritta con la connessione di crea-task: task non salvato. Riprova.",
+      { code: "verifica_scrittura_fallita" });
+  }
 }
 
 export function createSqlVerificaWriter(writerDb: Db): VerificaWriter {
@@ -141,6 +168,10 @@ export function createSqlVerificaWriter(writerDb: Db): VerificaWriter {
  */
 export function configureVerificaWriterFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const file = env.PAPERCLIP_CREA_TASK_DATABASE_URL_FILE?.trim();
+  required = Boolean(file) || env.PAPERCLIP_VERIFICA_SEPARATA?.trim() === "obbligatoria";
+  if (!file && required) {
+    throw new Error("PAPERCLIP_VERIFICA_SEPARATA=obbligatoria senza PAPERCLIP_CREA_TASK_DATABASE_URL_FILE: il server non parte");
+  }
   if (!file) {
     logger.info("Verifica separata: scrittura esclusiva non configurata, resta la regola sulla descrizione (AGE-5163)");
     return null;

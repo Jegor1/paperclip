@@ -92,17 +92,23 @@ Il server legge la Verifica da `verifica.issue_verifiche` e la scrive solo con l
 all'avvio dal file indicato in `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` (`server/src/services/verifica-store.ts`).
 Nessuna rotta accetta un URL, un ruolo o un attore dal corpo: l'attore è sempre quello autenticato (`req.actor`).
 Senza il file il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la tabella, se
-c'è, è in sola lettura.
+c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il server senza il file non parte.
+
+Con il file (o con `obbligatoria`) ogni prima scrittura è obbligatoria: la riga si scrive con la connessione
+esclusiva prima del commit del task, e se la connessione manca o fallisce (password scaduta, rete) la richiesta
+riceve **503** (`verifica_scrittura_fallita`, `verifica_scrittura_non_configurata`) e il task non nasce né cambia.
+Non c'è mai un 201/200 senza la riga autorevole. Resta un caso limite: la riga è scritta ma il commit del task
+fallisce. In quel caso la riga resta orfana, con un `issue_id` nuovo che nessun task userà.
 
 | percorso | cosa succede |
 |---|---|
-| `POST /api/companies/:id/issues` (CLI `paperclipai issue create`, `pc.crea_task`) | la sezione `## Verifica` della descrizione diventa la riga in tabella, `origine = 'crea-task'` |
-| `POST /api/issues/:id/verifica` `{testo}` | solo prima scrittura, su un task che non ne ha; 409 se c'è già |
+| `POST /api/companies/:id/issues` (CLI `paperclipai issue create`, `pc.crea_task`) | la sezione `## Verifica` della descrizione diventa la riga in tabella, `origine = 'crea-task'`, nella stessa transazione del task; 503 e nessun task se la scrittura non riesce |
+| `POST /api/issues/:id/verifica` `{testo}` | solo prima scrittura, su un task che non ne ha; 409 se c'è già; 503 e niente cambia se la scrittura non riesce |
 | `GET /api/issues/:id` e `GET /api/issues/:id/verifica` | campo `verifica` `{testo, fonte, versione, origine, scrittaIl, aggiornataIl}`; la sezione della descrizione è sempre quella della tabella |
 | `PATCH /api/issues/:id` senza la sezione | la descrizione ordinaria si salva, il server rimette in fondo la Verifica uguale |
 | `PATCH /api/issues/:id` con la sezione uguale | accettato, nessun KO |
-| `PATCH /api/issues/:id` con la sezione diversa, doppia, o con un campo `verifica`/`verification` | **403** `verifica_immutabile`, dati invariati, activity `issue.verifica_tamper_rejected` (`campo`, `proposta`, `via`, `tentatoIl`, attore), e per gli agenti un commento di sistema `VALUTAZIONE AGE-n KO gravità 2: Verifica modificata da <agente>` |
-| richiesta di modifica approvata (`/verifica/richieste`, AGE-5163) | l'approvazione scrive con la connessione esclusiva, `origine = 'modifica-approvata'`, `approvazione_id`; se la connessione non è configurata l'approvazione si ferma con 422 |
+| `PATCH /api/issues/:id` con la sezione diversa, doppia, o con un campo `verifica`/`verification` | **403** `verifica_immutabile`, dati invariati, activity `issue.verifica_tamper_rejected` (`campo`, `proposta`, `via`, `tentatoIl`, attore), e per gli agenti un commento di sistema `DEMERITO AGE-n «<agente>» gravità 2: KO Verifica modificata da <agente>` |
+| richiesta di modifica approvata (`/verifica/richieste`, AGE-5163) | l'approvazione scrive con la connessione esclusiva, `origine = 'modifica-approvata'`, `approvazione_id`. Se la connessione non è configurata (422) o fallisce, la richiesta torna in attesa e la tabella resta com'era. Dopo la scrittura in tabella la richiesta resta approvata anche se la copia nella descrizione non riesce: ogni lettura riallinea la descrizione alla tabella |
 
 Nell'interfaccia la Verifica sta in un riquadro a sola lettura sopra la descrizione (`IssueVerificaPanel`);
 l'editor della descrizione e il riassunto della chat non la contengono più.
@@ -137,7 +143,9 @@ resta quella copiata dalla migrazione.
 
 ### Registro del merito
 
-`impiegato.py` oggi attribuisce una `VALUTAZIONE … KO` a chi ha chiuso il task, e solo a task chiuso; il KO
-scritto qui va invece all'agente che ha provato a cambiare la Verifica. Finché `impiegato.py` non legge il nome
-dopo «Verifica modificata da», il commento lo riporta per esteso e l'activity `issue.verifica_tamper_rejected`
-ha `actorId` dell'agente.
+`impiegato.py` attribuisce una `VALUTAZIONE … KO` a chi ha chiuso il task, e solo a task chiuso, quindi non serve
+qui: il KO deve andare all'agente che ha provato a cambiare la Verifica, anche a task aperto. Il server perciò
+scrive il KO nel formato `DEMERITO AGE-n «<agente>» gravità 2: KO Verifica modificata da <agente>`, come commento
+di sistema (`author_agent_id` nullo). `impiegato.py` lo legge come demerito del board e lo dà all'agente nominato.
+Lo conta una volta sola per commento (`commento_id`), e il server scrive un commento per ogni tentativo respinto.
+Il commento non contiene una riga `VALUTAZIONE`, così il KO non finisce anche su chi ha chiuso il task.
