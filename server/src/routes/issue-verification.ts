@@ -84,10 +84,11 @@ export function registerIssueVerificationRoutes(
     // Prima la riga autorevole: se la connessione esclusiva manca (ed è richiesta) o fallisce, niente cambia e niente 201.
     const scrittura = await writeFirstVerifica({ issueId: issue.id, companyId: issue.companyId, testo: parsed.data.testo,
       agentId: actor.agentId ?? null, userId: actor.userId ?? null });
-    if (scrittura === "gia-presente") throw conflict("Il task ha già la sua Verifica.", { code: "verifica_presente" });
+    // "gia-presente" qui vuol dire lo stesso testo, rimasto in tabella da un tentativo la cui copia nella descrizione
+    // non era riuscita: si completa la copia. Un testo diverso è già 409 (verifica_presente_diversa).
     const base = (issue.description ?? "").replace(/\s+$/g, "");
     const nextDescription = `${base}${base ? "\n\n" : ""}${VERIFICA_HEADING}\n\n${parsed.data.testo.trim()}\n`;
-    if (scrittura === "scritta") {
+    if (scrittura !== "non-configurata") {
       // La Verifica è già scritta e vince sulla descrizione in ogni lettura: una copia nella descrizione non
       // riuscita non la annulla, si riallinea alla lettura (withAuthoritativeVerifica).
       await deps.applyDescription(issue.id, nextDescription, actor)
