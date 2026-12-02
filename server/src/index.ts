@@ -1571,6 +1571,10 @@ async function startServerWithDatabaseTeardown(
             "startup session-goal recovery resumed durable agent goals",
           );
         }
+        const aiConnectionRestored = await heartbeat.reconcileAiConnectionBlockedIssues();
+        if (aiConnectionRestored.restored > 0) {
+          logger.warn({ ...aiConnectionRestored }, "startup recovery restarted tasks blocked by an unavailable AI connection");
+        }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
         if (
           promotion.promoted > 0 ||
@@ -1809,6 +1813,10 @@ async function startServerWithDatabaseTeardown(
             .then(() => heartbeat.promoteDueScheduledRetries())
             .then(async (promotion) => {
               await heartbeat.resumeQueuedRuns();
+              const aiConnectionRestored = await heartbeat.reconcileAiConnectionBlockedIssues();
+              if (aiConnectionRestored.restored > 0) {
+                logger.warn({ ...aiConnectionRestored }, "periodic recovery restarted tasks blocked by an unavailable AI connection");
+              }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
               if (
                 promotion.promoted > 0 ||
