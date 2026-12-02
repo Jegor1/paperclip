@@ -97,8 +97,18 @@ c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il serv
 Con il file (o con `obbligatoria`) ogni prima scrittura è obbligatoria: la riga si scrive con la connessione
 esclusiva prima del commit del task, e se la connessione manca o fallisce (password scaduta, rete) la richiesta
 riceve **503** (`verifica_scrittura_fallita`, `verifica_scrittura_non_configurata`) e il task non nasce né cambia.
-Non c'è mai un 201/200 senza la riga autorevole. Resta un caso limite: la riga è scritta ma il commit del task
-fallisce. In quel caso la riga resta orfana, con un `issue_id` nuovo che nessun task userà.
+Non c'è mai un 201/200 senza la riga autorevole. Le due connessioni però non condividono il commit: se dopo la
+scrittura il task non arriva al commit (anche nella transazione di chi chiama `create`), la riga resta, e il DB non
+la lascia cancellare. Non può diventare la Verifica di un altro testo:
+
+- alla creazione, un nuovo tentativo con lo stesso `issue_id` e lo stesso testo la riusa; con un testo (o
+  un'azienda) diverso riceve **409** `verifica_presente_diversa` e la riga resta com'era. Con gli id generati dal
+  server la riga resta solo come storico, senza nessun task che la legga;
+- su un task che esiste già (prima PATCH, `POST /verifica`) la riga è la sua Verifica autorevole e ogni lettura la
+  mostra: lo stesso testo completa la copia nella descrizione, un testo diverso è una modifica (403 o 409).
+
+Le righe senza task si contano con
+`select v.issue_id from verifica.issue_verifiche v left join public.issues i on i.id = v.issue_id where i.id is null`.
 
 | percorso | cosa succede |
 |---|---|
@@ -137,6 +147,10 @@ queste due cose, da decidere con IT:
    per esempio con `LoadCredential=` di systemd;
 2. un servizio crea-task separato (altra macchina o container con il segreto di root) che implementa
    `VerificaWriter` via HTTP autenticato; nel server cambia solo `configureVerificaWriterFromEnv`.
+
+Il server lo controlla all'avvio (`assertCredentialIsolated`): con il file configurato non parte se gira con
+l'utente degli agenti (`PAPERCLIP_AGENTI_UTENTE`, di norma `agenzia`) o se il file non è suo e solo suo (0400/0600).
+Nel rilascio va messo anche `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria`, così senza il file il server non parte.
 
 Finché non c'è, il server gira senza il file: valgono la regola della descrizione e il 403 con KO, e la tabella
 resta quella copiata dalla migrazione.

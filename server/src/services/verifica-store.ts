@@ -8,10 +8,11 @@
 //
 // La sezione «## Verifica» resta anche nella descrizione salvata, sempre uguale alla Verifica autorevole: chi legge
 // la descrizione (agenti, prompt, vecchi client) la vede ancora; la toglie una migrazione successiva (contratto, punto 5).
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { userInfo } from "node:os";
 import { sql } from "drizzle-orm";
 import { createDb, type Db } from "@paperclipai/db";
-import { HttpError } from "../errors.js";
+import { conflict, HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeVerificaText, parseVerifica, replaceVerificaSection } from "./issue-verification.js";
 
@@ -97,8 +98,11 @@ export function verificaView(stored: StoredVerifica | null, description: string 
 // Scrittura esclusiva
 
 export type VerificaWriter = {
-  /** Prima scrittura (alla creazione, o su un task che non ce l'ha). false se il task ha già la sua Verifica. */
-  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null }): Promise<boolean>;
+  /**
+   * Prima scrittura (alla creazione, o su un task che non ce l'ha). Se la riga c'è già (task che ha la sua Verifica,
+   * o riga rimasta da un tentativo il cui commit non è riuscito) non la tocca e dice se il testo è lo stesso.
+   */
+  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
   /** Modifica approvata da un vendor diverso (o da Jegor). */
   updateApproved(input: { issueId: string; testo: string; approvalId: string }): Promise<void>;
 };
@@ -118,10 +122,15 @@ export function setVerificaWriter(next: VerificaWriter | null, options: { requir
 }
 
 /**
- * Prima scrittura della Verifica (creazione del task, o prima Verifica di un task che non l'aveva). Si chiama prima
- * del commit del task: se la scrittura esclusiva non riesce l'errore risale e il task non nasce (né cambia), così
- * nessuna risposta 201/200 arriva senza la riga autorevole. Senza connessione esclusiva, e se non è richiesta, il
- * server resta esplicitamente sulla regola della descrizione (AGE-5163).
+ * Prima scrittura della Verifica (creazione del task, o prima Verifica di un task che non l'aveva). Si chiama per
+ * ultima prima del commit del task: se la scrittura esclusiva non riesce l'errore risale e il task non nasce (né
+ * cambia), così nessuna risposta 201/200 arriva senza la riga autorevole. Senza connessione esclusiva, e se non è
+ * richiesta, il server resta esplicitamente sulla regola della descrizione (AGE-5163).
+ *
+ * Le due connessioni non condividono il commit: se il task non arriva al commit dopo la scrittura, la riga resta.
+ * Non la si può cancellare (il DB lo vieta), quindi non deve poter diventare la Verifica di un altro testo: un nuovo
+ * tentativo sullo stesso task con lo stesso testo la riusa ("gia-presente"), con un testo diverso riceve 409 e la
+ * riga resta com'era.
  */
 export async function writeFirstVerifica(input: {
   issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null;
@@ -131,25 +140,37 @@ export async function writeFirstVerifica(input: {
     throw new HttpError(503, "La Verifica si scrive solo con la connessione di crea-task, che su questo server non è disponibile: task non salvato.",
       { code: "verifica_scrittura_non_configurata" });
   }
+  let esito: "scritta" | "uguale" | "diversa";
   try {
-    return (await writer.insert(input)) ? "scritta" : "gia-presente";
+    esito = await writer.insert(input);
   } catch (error) {
     logger.error({ err: error, issueId: input.issueId }, "Verifica non scritta da crea-task");
     throw new HttpError(503, "La Verifica non è stata scritta con la connessione di crea-task: task non salvato. Riprova.",
       { code: "verifica_scrittura_fallita" });
   }
+  if (esito === "diversa") {
+    throw conflict("Questo task ha già una Verifica diversa, scritta da crea-task: si cambia solo con una richiesta approvata.",
+      { code: "verifica_presente_diversa" });
+  }
+  return esito === "scritta" ? "scritta" : "gia-presente";
 }
 
 export function createSqlVerificaWriter(writerDb: Db): VerificaWriter {
   return {
     async insert(input) {
+      const testo = normalizeVerificaText(input.testo);
       const result = await writerDb.execute(sql`
         insert into verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id, scritta_per_utente_id)
-        values (${input.issueId}, ${input.companyId}, ${normalizeVerificaText(input.testo)}, 'crea-task',
+        values (${input.issueId}, ${input.companyId}, ${testo}, 'crea-task',
           ${input.agentId ?? null}, ${input.userId ?? null})
         on conflict (issue_id) do nothing
         returning issue_id`);
-      return rowsOf(result).length > 0;
+      if (rowsOf(result).length > 0) return "scritta";
+      const existing = rowsOf(await writerDb.execute(sql`
+        select testo, company_id from verifica.issue_verifiche where issue_id = ${input.issueId}`))[0];
+      if (!existing) throw new Error(`Verifica di ${input.issueId}: conflitto senza riga`);
+      return String(existing.company_id) === input.companyId && normalizeVerificaText(String(existing.testo)) === testo
+        ? "uguale" : "diversa";
     },
     async updateApproved(input) {
       const result = await writerDb.execute(sql`
@@ -160,6 +181,24 @@ export function createSqlVerificaWriter(writerDb: Db): VerificaWriter {
       if (rowsOf(result).length === 0) throw new Error(`Verifica di ${input.issueId} non trovata`);
     },
   };
+}
+
+/**
+ * La credenziale esclusiva vale solo se gli agenti non la possono leggere. Il server non parte se gira con lo stesso
+ * utente di sistema degli agenti (PAPERCLIP_AGENTI_UTENTE, di norma `agenzia`: un file leggibile dal server lo
+ * leggerebbero anche loro) o se il file non è suo e solo suo (0400/0600).
+ */
+export function assertCredentialIsolated(file: string, env: NodeJS.ProcessEnv = process.env,
+  current: { uid: number; username: string } = { uid: process.getuid?.() ?? -1, username: userInfo().username }) {
+  const agentiUtente = env.PAPERCLIP_AGENTI_UTENTE?.trim() || "agenzia";
+  if (current.username === agentiUtente) {
+    throw new Error(`PAPERCLIP_CREA_TASK_DATABASE_URL_FILE: il server gira come «${agentiUtente}», lo stesso utente degli agenti, `
+      + "che leggerebbero la credenziale di crea-task. Serve un utente di sistema proprio per il server (packages/db/verifica/LEGGIMI.md)");
+  }
+  const info = statSync(file);
+  if (info.uid !== current.uid || (info.mode & 0o077) !== 0) {
+    throw new Error("PAPERCLIP_CREA_TASK_DATABASE_URL_FILE deve essere del server e leggibile solo da lui (0400 o 0600)");
+  }
 }
 
 /**
@@ -176,6 +215,7 @@ export function configureVerificaWriterFromEnv(env: NodeJS.ProcessEnv = process.
     logger.info("Verifica separata: scrittura esclusiva non configurata, resta la regola sulla descrizione (AGE-5163)");
     return null;
   }
+  assertCredentialIsolated(file, env);
   const url = readFileSync(file, "utf8").trim();
   if (!url) throw new Error("PAPERCLIP_CREA_TASK_DATABASE_URL_FILE è vuoto");
   writer = createSqlVerificaWriter(createDb(url));
