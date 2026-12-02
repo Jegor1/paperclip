@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments,
@@ -59,7 +59,7 @@ describeEmbeddedPostgres("escalationRecoveryService", () => {
     const action = await issueRecoveryActionService(db).upsertSourceScoped({
       companyId, sourceIssueId: issueId, kind: cause as never, ownerType: opts.ownerType ?? "board",
       returnOwnerAgentId: agentId, previousOwnerAgentId: agentId, cause: cause as never,
-      fingerprint: `esc:${issueId}`, evidence: kind === "disposition_exhausted" ? { terminalReason: "unchanged_source_state_exhausted" } : { previousStatus: "todo" },
+      fingerprint: `esc:${issueId}`, evidence: kind === "disposition_exhausted" ? { terminalReason: "owner_repair_failed" } : { previousStatus: "todo" },
       nextAction: "Board operator", wakePolicy: { type: "board_escalation" },
     });
     const blockedAt = new Date(now.getTime() - (opts.blockedAgo ?? 60 * MIN));
@@ -76,8 +76,8 @@ describeEmbeddedPostgres("escalationRecoveryService", () => {
         status: "completed", payload: { issueId: f.issueId }, idempotencyKey: `escalation_recovered:${f.issueId}:${i}` } as never);
     }
   }
-  function build(enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never), logger?: never) {
-    return { enqueueWakeup, svc: escalationRecoveryService(db, { enqueueWakeup, logger }) };
+  function build(enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never), logger?: never, extra: Record<string, unknown> = {}) {
+    return { enqueueWakeup, svc: escalationRecoveryService(db, { enqueueWakeup, logger, ...extra } as never) };
   }
   const issueStatus = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0]!.status;
 
@@ -264,6 +264,136 @@ describeEmbeddedPostgres("escalationRecoveryService", () => {
     await seed({ comment: false });
     const noAction = await seed();
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, noAction.issueId));
+    const { svc, enqueueWakeup } = build();
+    expect((await svc.reconcile({ now, env: {} })).restored).toBe(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  // ---- Revisione Opus 2/12 ----
+
+  it("R1: a comment by a person after the block comment keeps the task blocked; an older one does not", async () => {
+    const newer = await seed();
+    await db.insert(issueComments).values({ companyId: newer.companyId, issueId: newer.issueId, authorUserId: "user-1", body: "Lascia stare, ci penso io",
+      createdAt: new Date(now.getTime() - 10 * MIN), updatedAt: now } as never);
+    const older = await seed();
+    await db.insert(issueComments).values({ companyId: older.companyId, issueId: older.issueId, authorUserId: "user-1", body: "Vecchio commento",
+      createdAt: new Date(now.getTime() - 120 * MIN), updatedAt: now } as never);
+    const { svc, enqueueWakeup } = build();
+    const result = await svc.reconcile({ now, env: {} });
+    expect(result.restored).toBe(1);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup).toHaveBeenCalledWith(older.agentId, expect.anything());
+    expect(await issueStatus(newer.issueId)).toBe("blocked");
+  });
+
+  it("R2: an execution blocker (a reconciliation hold on a resolved action) keeps the task blocked", async () => {
+    const f = await seed();
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "uncertain_provider_action", cause: "uncertain_provider_action",
+      status: "resolved", ownerType: "board", fingerprint: `other:${f.issueId}`, evidence: { automaticRecovery: { replay: "blocked" } }, nextAction: "Reconcile", wakePolicy: { type: "board_escalation" } } as never);
+    const { svc, enqueueWakeup } = build();
+    expect((await svc.reconcile({ now, env: {} })).restored).toBe(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  it("R2: an inactive company keeps the task blocked", async () => {
+    const f = await seed();
+    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, f.companyId));
+    const { svc, enqueueWakeup } = build();
+    expect((await svc.reconcile({ now, env: {} })).restored).toBe(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  it("R2: an exceeded budget keeps the task blocked and is asked with the company, agent and project of the task", async () => {
+    const f = await seed();
+    const budgetBlock = vi.fn(async () => ({ scopeType: "agent", scopeId: f.agentId, reason: "over budget" }));
+    const { svc, enqueueWakeup } = build(undefined, undefined, { budgetBlock });
+    expect((await svc.reconcile({ now, env: {} })).restored).toBe(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(budgetBlock).toHaveBeenCalledWith(f.companyId, f.agentId, expect.objectContaining({ issueId: f.issueId }));
+  });
+
+  it("R2: refused wakes count as attempts, so the task is not retried for ever", async () => {
+    const f = await seed({ kind: "retried_dispatch", blockedAgo: 600 * MIN });
+    const enqueueWakeup = vi.fn(async () => null as never);
+    const { svc } = build(enqueueWakeup);
+    for (let pass = 0; pass < 6; pass++) await svc.reconcile({ now: new Date(now.getTime() + pass * 11 * MIN), env: {} });
+    expect(enqueueWakeup).toHaveBeenCalledTimes(3);
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
+    expect(comments.filter((c) => c.body.startsWith("Paperclip stopped restarting"))).toHaveLength(1);
+    expect(await issueStatus(f.issueId)).toBe("blocked");
+  });
+
+  it("R5: the exhausted mark is written before the closing comment, so a failing comment is not repeated", async () => {
+    const f = await seed({ kind: "retried_dispatch", blockedAgo: 600 * MIN });
+    await priorWakes(f, 3);
+    await db.execute(sql`create or replace function esc_fail_closing() returns trigger as $$ begin
+      if new.body like 'Paperclip stopped restarting%' then raise exception 'comment failed'; end if; return new; end $$ language plpgsql`);
+    await db.execute(sql`create trigger esc_fail_closing_t before insert on issue_comments for each row execute function esc_fail_closing()`);
+    try {
+      const { svc } = build();
+      await svc.reconcile({ now, env: {} });
+      const second = await svc.reconcile({ now, env: {} });
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+      expect((action!.evidence as Record<string, unknown>).autoRecoveryExhausted).toBe(true);
+      expect(second.exhausted).toBe(0);
+    } finally {
+      await db.execute(sql`drop trigger esc_fail_closing_t on issue_comments`);
+    }
+  });
+
+  it("R6: the dry run checks no more tasks than a normal pass", async () => {
+    for (let i = 0; i < 3; i++) await seed();
+    const { svc } = build();
+    const result = await svc.reconcile({ now, env: {}, dryRun: true, checkLimit: 2 });
+    expect(result.checked).toBe(2);
+  });
+
+  it("R7: a pass that stops at the restart limit does not skip the tasks left over", async () => {
+    for (let i = 0; i < 3; i++) await seed();
+    const { svc } = build();
+    const seen = new Set<string>();
+    for (let pass = 0; pass < 3; pass++) {
+      const r = await svc.reconcile({ now, env: {}, checkLimit: 3, limit: 1 });
+      r.issueIds.forEach((id) => seen.add(id));
+    }
+    expect(seen.size).toBe(3);
+  });
+
+  it("R8: expired refusals are forgotten", async () => {
+    await seed();
+    const enqueueWakeup = vi.fn().mockResolvedValueOnce(null).mockResolvedValue({ id: randomUUID() });
+    const { svc } = build(enqueueWakeup as never);
+    expect((await svc.reconcile({ now, env: {} })).refusedTracked).toBe(1);
+    expect((await svc.reconcile({ now: new Date(now.getTime() + 11 * MIN), env: {} })).refusedTracked).toBe(0);
+  });
+
+  it("L1: by default a pass restarts at most 2 tasks", async () => {
+    for (let i = 0; i < 4; i++) await seed();
+    const { svc } = build();
+    expect((await svc.reconcile({ now, env: {} })).restored).toBe(2);
+  });
+
+  it("L2: no restart while the company already has too many active runs, checked before each restart", async () => {
+    const first = await seed();
+    const second = await seed({ companyId: first.companyId });
+    const third = await seed({ companyId: first.companyId });
+    const enqueueWakeup = vi.fn(async (agentId: string) => {
+      await db.insert(heartbeatRuns).values({ companyId: first.companyId, agentId, invocationSource: "automation", status: "running", contextSnapshot: {} } as never);
+      return { id: randomUUID() } as never;
+    });
+    const { svc } = build(enqueueWakeup as never);
+    const result = await svc.reconcile({ now, env: { PAPERCLIP_ESCALATION_RECOVERY_MAX_RUNNING: "2", PAPERCLIP_ESCALATION_RECOVERY_MAX_PER_PASS: "10" } });
+    expect(result.restored).toBe(2);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
+    expect(second.issueId && third.issueId).toBeTruthy();
+    const again = await svc.reconcile({ now, env: { PAPERCLIP_ESCALATION_RECOVERY_MAX_RUNNING: "2" } });
+    expect(again.restored).toBe(0);
+  });
+
+  it("L3: an agent that the AI-connection reconciler just woke is not woken again", async () => {
+    const f = await seed();
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation", reason: "ai_connection_recovered",
+      status: "completed", payload: { issueId: randomUUID() }, idempotencyKey: `ai_connection_recovered:${randomUUID()}:x`, createdAt: new Date(now.getTime() - 30_000) } as never);
     const { svc, enqueueWakeup } = build();
     expect((await svc.reconcile({ now, env: {} })).restored).toBe(0);
     expect(enqueueWakeup).not.toHaveBeenCalled();
