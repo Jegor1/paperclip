@@ -53,6 +53,7 @@ const mockBudgetService = vi.hoisted(() => ({
 
 const mockHeartbeatService = vi.hoisted(() => ({
   cancelActiveForAgent: vi.fn(),
+  reconcileAiConnectionBlockedIssues: vi.fn(async () => ({})),
 }));
 
 const mockIssueApprovalService = vi.hoisted(() => ({
@@ -464,6 +465,37 @@ describe("agent routes adapter validation", () => {
     // the service invariant sees the removal.
     const env = ((patch.adapterConfig as Record<string, unknown>).env as Record<string, unknown> | undefined) ?? {};
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+  });
+
+  it("asks the AI-connection recovery to restart the agent's blocked tasks after an adapter change", async () => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).patch(`/api/agents/${agentId}`).send({ adapterConfig: { model: "gpt-5.4" } }),
+    );
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    await vi.waitFor(() => expect(mockHeartbeatService.reconcileAiConnectionBlockedIssues).toHaveBeenCalledWith({ agentId }));
+  });
+
+  it("still answers the PATCH when the AI-connection recovery fails", async () => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    mockHeartbeatService.reconcileAiConnectionBlockedIssues.mockRejectedValueOnce(new Error("boom"));
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).patch(`/api/agents/${agentId}`).send({ adapterConfig: { model: "gpt-5.4" } }),
+    );
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    await vi.waitFor(() => expect(mockHeartbeatService.reconcileAiConnectionBlockedIssues).toHaveBeenCalled());
+  });
+
+  it("does not run the AI-connection recovery for a change that leaves the connection alone", async () => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).patch(`/api/agents/${agentId}`).send({ title: "Nuovo titolo" }),
+    );
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockHeartbeatService.reconcileAiConnectionBlockedIssues).not.toHaveBeenCalled();
   });
 
   it("isolates CODEX_HOME when updating a codex_local agent to set its own OPENAI_API_KEY", async () => {
