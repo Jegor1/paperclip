@@ -19,7 +19,10 @@ describe("classifyEscalation", () => {
     expect(classifyEscalation({ cause: "stranded_assigned_issue", ownerType: "board", evidence: {}, lastSystemComment: NOT_INVOKABLE })).toBe("assignee_not_invokable");
     expect(classifyEscalation({ cause: "stranded_assigned_issue", ownerType: "board", evidence: {}, lastSystemComment: DISPATCH })).toBe("retried_dispatch");
     expect(classifyEscalation({ cause: "stranded_assigned_issue", ownerType: "board", evidence: {}, lastSystemComment: CONTINUATION })).toBe("retried_continuation");
-    expect(classifyEscalation({ cause: "deliberate_wait_without_target", ownerType: "board", evidence: { terminalReason: "unchanged_source_state_exhausted" }, lastSystemComment: null })).toBe("disposition_exhausted");
+    expect(classifyEscalation({ cause: "deliberate_wait_without_target", ownerType: "board", evidence: { terminalReason: "owner_repair_failed" }, lastSystemComment: null })).toBe("disposition_exhausted");
+  });
+  it("leaves a disposition that waits on purpose alone", () => {
+    expect(classifyEscalation({ cause: "deliberate_wait_without_target", ownerType: "board", evidence: { terminalReason: "unchanged_source_state_exhausted" }, lastSystemComment: null })).toBeNull();
   });
   it("returns null for anything else", () => {
     const base = { cause: "stranded_assigned_issue", ownerType: "board", evidence: {} };
@@ -51,14 +54,14 @@ describe("escalationRetryDelayMs and escalationRetryLimit", () => {
 });
 
 describe("readEscalationRecoveryConfig", () => {
-  it("defaults to 10 restarts, 200 checks, no dry run", () => {
-    expect(readEscalationRecoveryConfig({})).toEqual({ limit: 10, checkLimit: 200, dryRun: false });
+  it("defaults to 2 restarts, 200 checks, 20 running runs, no dry run", () => {
+    expect(readEscalationRecoveryConfig({})).toEqual({ limit: 2, checkLimit: 200, maxRunning: 20, dryRun: false });
   });
   it("reads the environment and ignores invalid values", () => {
-    expect(readEscalationRecoveryConfig({ PAPERCLIP_ESCALATION_RECOVERY_MAX_PER_PASS: "3", PAPERCLIP_ESCALATION_RECOVERY_MAX_CHECKED: "50", PAPERCLIP_ESCALATION_RECOVERY_DRY_RUN: "1" }))
-      .toEqual({ limit: 3, checkLimit: 50, dryRun: true });
+    expect(readEscalationRecoveryConfig({ PAPERCLIP_ESCALATION_RECOVERY_MAX_PER_PASS: "3", PAPERCLIP_ESCALATION_RECOVERY_MAX_CHECKED: "50", PAPERCLIP_ESCALATION_RECOVERY_MAX_RUNNING: "5", PAPERCLIP_ESCALATION_RECOVERY_DRY_RUN: "1" }))
+      .toEqual({ limit: 3, checkLimit: 50, maxRunning: 5, dryRun: true });
     expect(readEscalationRecoveryConfig({ PAPERCLIP_ESCALATION_RECOVERY_MAX_PER_PASS: "x", PAPERCLIP_ESCALATION_RECOVERY_DRY_RUN: "0" }))
-      .toEqual({ limit: 10, checkLimit: 200, dryRun: false });
+      .toEqual({ limit: 2, checkLimit: 200, maxRunning: 20, dryRun: false });
   });
 });
 
