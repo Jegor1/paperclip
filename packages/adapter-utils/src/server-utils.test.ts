@@ -4317,6 +4317,21 @@ describe("wake continuation comment ownership", () => {
     expect(renderPaperclipWakePrompt(payload)).toContain("FINE-RIASSUNTO");
   });
 
+  it("compact wake: an objective that is also a pending comment is printed once (real Custode wake: 300+ tokens twice) (AGE-5957 supervision)", () => {
+    const obiettivo = "OBIETTIVO-COMMENTO " + "o".repeat(900);
+    const mk = (conComment: boolean) => ({
+      reason: "issue_commented",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
+      comments: conComment ? [{ id: "c9", body: obiettivo, author: { type: "user", id: "u" } }] : [],
+      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false,
+      executionContinuation: { ...continuation([]), objective: obiettivo, objectiveSource: { kind: "comment", id: "c9", revision: "2026-12-02T20:06:19.199Z" } },
+    });
+    const una = renderPaperclipWakePrompt(mk(true), { compactWake: true });
+    expect(una.split("OBIETTIVO-COMMENTO").length - 1).toBe(1);
+    // without the pending comment the objective is still shown (it is the only place)
+    expect(renderPaperclipWakePrompt(mk(false), { compactWake: true }).split("OBIETTIVO-COMMENTO").length - 1).toBe(1);
+  });
+
   it("compact wake keeps authenticated interaction outcomes", () => {
     const prompt = renderPaperclipWakePrompt({
       reason: "issue_commented",
