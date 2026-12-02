@@ -1578,6 +1578,13 @@ async function startServerWithDatabaseTeardown(
         if (aiConnectionRestored && aiConnectionRestored.restored > 0) {
           logger.warn({ ...aiConnectionRestored }, "startup recovery restarted tasks blocked by an unavailable AI connection");
         }
+        const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
+          logger.error({ err }, "startup escalation recovery failed");
+          return null;
+        });
+        if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
+          logger.warn({ ...escalationRestored }, "startup recovery restarted tasks blocked by a board escalation");
+        }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
         if (
           promotion.promoted > 0 ||
@@ -1822,6 +1829,13 @@ async function startServerWithDatabaseTeardown(
               });
               if (aiConnectionRestored && aiConnectionRestored.restored > 0) {
                 logger.warn({ ...aiConnectionRestored }, "periodic recovery restarted tasks blocked by an unavailable AI connection");
+              }
+              const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
+                logger.error({ err }, "periodic escalation recovery failed");
+                return null;
+              });
+              if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
+                logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
               }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
               if (
