@@ -3271,6 +3271,41 @@ describe("IssueDetail", () => {
     });
   });
 
+  it("shows the Verifica apart from the editable description (AGE-5951)", async () => {
+    mockIssuesApi.get.mockResolvedValue(
+      createIssue({
+        description: "Fai la cosa.\n\n## Verifica\n\n- versione.php risponde 0.4.8",
+        verifica: {
+          testo: "- versione.php risponde 0.4.8",
+          fonte: "tabella",
+          versione: 1,
+          origine: "crea-task",
+          scrittaIl: null,
+          aggiornataIl: null,
+        },
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <IssueDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    await waitForAssertion(() => {
+      const panel = container.querySelector('[data-testid="issue-verifica"]');
+      expect(panel?.textContent).toContain("versione.php risponde 0.4.8");
+      // The editable description (here the task chat brief) no longer carries the Verifica.
+      const props = mockIssueChatThreadRender.mock.lastCall?.[0] as { issueBrief?: { description?: string } };
+      expect(props.issueBrief?.description).toBe("Fai la cosa.");
+      expect(container.textContent?.split("versione.php risponde 0.4.8")).toHaveLength(2);
+    });
+  });
+
   it("attributes an agent-created issue to the transitive responsible user with a via affordance", async () => {
     mockIssuesApi.get.mockResolvedValue(
       createIssue({

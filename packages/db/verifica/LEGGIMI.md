@@ -85,3 +85,59 @@ nella cronologia della shell e con `log_statement` nei log.
    ferma: la sola migrazione lascia l'app proprietaria delle tabelle e il confine aperto. Il risultato (le righe
    stampate) va nel task del rilascio.
 5. Ritiro: `ritira.sql` e il codice di prima; nessun dato perso.
+
+## API e UI (AGE-5951)
+
+Il server legge la Verifica da `verifica.issue_verifiche` e la scrive solo con la connessione esclusiva, aperta
+all'avvio dal file indicato in `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` (`server/src/services/verifica-store.ts`).
+Nessuna rotta accetta un URL, un ruolo o un attore dal corpo: l'attore è sempre quello autenticato (`req.actor`).
+Senza il file il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la tabella, se
+c'è, è in sola lettura.
+
+| percorso | cosa succede |
+|---|---|
+| `POST /api/companies/:id/issues` (CLI `paperclipai issue create`, `pc.crea_task`) | la sezione `## Verifica` della descrizione diventa la riga in tabella, `origine = 'crea-task'` |
+| `POST /api/issues/:id/verifica` `{testo}` | solo prima scrittura, su un task che non ne ha; 409 se c'è già |
+| `GET /api/issues/:id` e `GET /api/issues/:id/verifica` | campo `verifica` `{testo, fonte, versione, origine, scrittaIl, aggiornataIl}`; la sezione della descrizione è sempre quella della tabella |
+| `PATCH /api/issues/:id` senza la sezione | la descrizione ordinaria si salva, il server rimette in fondo la Verifica uguale |
+| `PATCH /api/issues/:id` con la sezione uguale | accettato, nessun KO |
+| `PATCH /api/issues/:id` con la sezione diversa, doppia, o con un campo `verifica`/`verification` | **403** `verifica_immutabile`, dati invariati, activity `issue.verifica_tamper_rejected` (`campo`, `proposta`, `via`, `tentatoIl`, attore), e per gli agenti un commento di sistema `VALUTAZIONE AGE-n KO gravità 2: Verifica modificata da <agente>` |
+| richiesta di modifica approvata (`/verifica/richieste`, AGE-5163) | l'approvazione scrive con la connessione esclusiva, `origine = 'modifica-approvata'`, `approvazione_id`; se la connessione non è configurata l'approvazione si ferma con 422 |
+
+Nell'interfaccia la Verifica sta in un riquadro a sola lettura sopra la descrizione (`IssueVerificaPanel`);
+l'editor della descrizione e il riassunto della chat non la contengono più.
+
+### Cosa cambia rispetto alle approvazioni cross-vendor
+
+Con AGE-5163 la Verifica era una sezione della descrizione: la proteggeva solo il controllo del server sulla
+PATCH (422), e cambiarla voleva dire una richiesta approvata da un agente di un vendor diverso, che riscriveva
+la descrizione. Adesso:
+
+- la Verifica che conta è la riga in tabella, e il DB rifiuta (42501) ogni scrittura che non arrivi dalla
+  sessione `paperclip_crea_task`: nemmeno un bug del server o un agente con accesso al DB dell'app la cambia;
+- il tentativo da API non è più un semplice errore ma una violazione: 403, registrata, con un KO gravità 2;
+- le richieste di modifica restano l'unica strada per cambiarla, con lo stesso approvatore di vendor diverso (o
+  Jegor), ma l'approvazione non scrive più la descrizione: scrive la tabella con la connessione esclusiva, e la
+  descrizione si allinea. Le richieste approvate prima di AGE-5951 restano valide come storico.
+
+### Prima di accendere la scrittura esclusiva (blocca il rilascio)
+
+La sezione «La credenziale di crea-task» vale anche per il server: il file di
+`PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` non deve essere leggibile dall'utente con cui girano gli agenti. Oggi
+server e agenti girano tutti come `agenzia`, quindi **non** basta mettere il file in `~agenzia`. Serve una di
+queste due cose, da decidere con IT:
+
+1. il server Paperclip con un utente suo (gli agenti lanciati con `agenzia`), e il file `0400` di quell'utente,
+   per esempio con `LoadCredential=` di systemd;
+2. un servizio crea-task separato (altra macchina o container con il segreto di root) che implementa
+   `VerificaWriter` via HTTP autenticato; nel server cambia solo `configureVerificaWriterFromEnv`.
+
+Finché non c'è, il server gira senza il file: valgono la regola della descrizione e il 403 con KO, e la tabella
+resta quella copiata dalla migrazione.
+
+### Registro del merito
+
+`impiegato.py` oggi attribuisce una `VALUTAZIONE … KO` a chi ha chiuso il task, e solo a task chiuso; il KO
+scritto qui va invece all'agente che ha provato a cambiare la Verifica. Finché `impiegato.py` non legge il nome
+dopo «Verifica modificata da», il commento lo riporta per esteso e l'activity `issue.verifica_tamper_rejected`
+ha `actorId` dell'agente.

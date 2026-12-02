@@ -1,5 +1,6 @@
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
+import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate, parseVerifica } from "./issue-verification.js";
+import { getVerificaWriter, withAuthoritativeVerifica } from "./verifica-store.js";
 import { recordChatHandoff, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -10623,8 +10624,23 @@ export function issueService(db: Db) {
         );
         return withRelations;
       };
-      if (dbOrTx === db) return db.transaction(persist);
-      return persist(dbOrTx as DbTransaction);
+      const created = dbOrTx === db ? await db.transaction(persist) : await persist(dbOrTx as DbTransaction);
+      // Verifica separata (AGE-5951): la scrive crea-task con la sua connessione esclusiva. Se non riesce, resta la
+      // sezione nella descrizione, protetta dalla regola di AGE-5163.
+      const verificaWriter = getVerificaWriter();
+      const verifica = parseVerifica(created.description);
+      if (verificaWriter && verifica.count === 1 && verifica.text) {
+        await verificaWriter
+          .insert({
+            issueId: created.id,
+            companyId,
+            testo: verifica.text,
+            agentId: issueData.createdByAgentId ?? null,
+            userId: issueData.createdByUserId ?? null,
+          })
+          .catch((error) => logger.error({ err: error, issueId: created.id }, "Verifica non scritta da crea-task"));
+      }
+      return created;
     },
 
     /**
@@ -11009,7 +11025,8 @@ export function issueService(db: Db) {
         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
       if (!existing) return null;
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
-      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      // Verifica separata (AGE-5951): il confronto si fa con la riga in tabella, se c'è.
+      assertVerificaOnUpdate(await withAuthoritativeVerifica(dbOrTx as Db, existing), { description: data.description, status: data.status });
       // Il blocco vale per chi porta a mano un task in lavorazione senza verifica; se nella stessa richiesta la
       // descrizione la porta, si passa (AGE-9967).
       if (data.status === "in_progress" && existing.status !== "in_progress") {
