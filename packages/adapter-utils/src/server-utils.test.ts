@@ -4181,7 +4181,8 @@ describe("wake continuation comment ownership", () => {
     // la sezione Verifica ha un tetto
     const lunga = "Brief. " + "a".repeat(1500) + "\n\n## Verifica\n" + Array.from({ length: 200 }, (_, i) => `- PROVA ${i}: condizione lunga lunga lunga`).join("\n");
     const l = capDescriptionKeepingVerification(lunga, 1000);
-    expect(l.text.length).toBeLessThan(1700);        // AGE-5957 (supervision): Verifica inside the ceiling, 1,000 characters
+    expect(l.text.length).toBeLessThan(1200);        // AGE-5957 (supervision): Verifica inside the ceiling, 600 characters
+    expect(l.text.split("## Verifica")[1].length).toBeLessThan(700);
     expect(l.text).toContain("PROVA 0:");
     expect(l.text).toContain("[Verifica troncata");
     expect(l.text).toContain("`pc`");                  // pointer to the full description

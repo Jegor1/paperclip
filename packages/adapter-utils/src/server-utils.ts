@@ -2303,7 +2303,7 @@ const COMPACT_WAKE_BODY_CHARS = 300;
 const COMPACT_WAKE_DONE_ITEMS = 3;
 const COMPACT_WAKE_DESCRIPTION_CHARS = 1000;
 // Deliberate exception (AGE-5957): the Verifica section is never cut by the prompt ceiling, but it has its own fixed ceiling
-const COMPACT_VERIFICA_CHARS = 1000;
+const COMPACT_VERIFICA_CHARS = 600;
 const COMPACT_WAKE_DONE_CHARS = 200;
 
 /** Prudent token estimate: 2.5 characters per token (the real tokenizer gives about 3 on Italian prose and JSON), so a prompt
@@ -2328,7 +2328,7 @@ export interface CompactPromptSections {
  * AGE-5957: keeps the prompt sections of a compact-wake agent within `maxTokens`, cutting in a FIXED order and stopping as soon
  * as it fits: 1) session handoff note and fresh handoff, 2) communication guide, 3) agent message bodies in the wake,
  * 4) project card (replaced by a pointer to its file), 5) the issue description beyond its `## Verifica` section.
- * Human messages and `## Verifica` are never cut (Verifica has its own fixed 1,000-character ceiling: a deliberate exception).
+ * Human messages and `## Verifica` are never cut (Verifica has its own fixed 600-character ceiling: a deliberate exception).
  */
 export function fitCompactPromptSections(
   sections: CompactPromptSections,
