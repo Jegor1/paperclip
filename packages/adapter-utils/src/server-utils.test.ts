@@ -4181,9 +4181,10 @@ describe("wake continuation comment ownership", () => {
     // la sezione Verifica ha un tetto
     const lunga = "Brief. " + "a".repeat(1500) + "\n\n## Verifica\n" + Array.from({ length: 200 }, (_, i) => `- PROVA ${i}: condizione lunga lunga lunga`).join("\n");
     const l = capDescriptionKeepingVerification(lunga, 1000);
-    expect(l.text.length).toBeLessThan(2300);
+    expect(l.text.length).toBeLessThan(1700);        // AGE-5957 (supervision): Verifica inside the ceiling, 1,000 characters
     expect(l.text).toContain("PROVA 0:");
     expect(l.text).toContain("[Verifica troncata");
+    expect(l.text).toContain("`pc`");                  // pointer to the full description
   });
 
   it("compact wake: only authorType user without a run is human; the trust frame sentence is back (AGE-5957 review 6)", () => {
@@ -4334,6 +4335,24 @@ describe("wake continuation comment ownership", () => {
     expect(mk("run-42")).not.toContain("r".repeat(1000));
     expect(mk("run-42")).toContain("[troncato]");
     expect(mk(null)).toContain("r".repeat(2000));
+  });
+
+  it("compact wake: the issue continuation summary is capped (it was 2,500+ chars of the real wake), the full wake keeps it whole (AGE-5957 supervision)", () => {
+    const corpo = "# Continuation Summary\n## Objective\nOBIETTIVO-RIASSUNTO\n" + "r".repeat(2400) + "\n## Next Action\nFINE-RIASSUNTO";
+    const payload = {
+      reason: "issue_commented",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
+      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
+      continuationSummary: { key: "k", title: "t", body: corpo, bodyTruncated: false, updatedAt: null },
+      executionContinuation: continuation([]),
+    };
+    const compatto = renderPaperclipWakePrompt(payload, { compactWake: true });
+    expect(compatto).toContain("OBIETTIVO-RIASSUNTO");
+    expect(compatto).not.toContain("FINE-RIASSUNTO");
+    expect(compatto).toContain("[continuation summary truncated");
+    expect(compatto.length).toBeLessThan(2400);
+    expect(renderPaperclipWakePrompt(payload, { compactWake: true, compactAgentBodyChars: 100 }).length).toBeLessThan(compatto.length);
+    expect(renderPaperclipWakePrompt(payload)).toContain("FINE-RIASSUNTO");
   });
 
   it("compact wake keeps authenticated interaction outcomes", () => {
