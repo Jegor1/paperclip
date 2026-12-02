@@ -345,6 +345,7 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
+import { STALE_CONTINUATION_CANCELLED_EVENT_MESSAGE } from "./stale-continuation-stop.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 
@@ -4123,7 +4124,9 @@ export function heartbeatService(
           logger.warn({ err, runId: run.id }, "could not save the messages of a stale continuation"));
         await cancelRunInternal(run.id, outerErr.code, {
           errorCode: outerErr.code,
-          eventMessage: "stale execution continuation cancelled before dispatch",
+          // This message is the stop proof read by agentExecutionsHaveStopped.
+          eventMessage: !legacyAdapterEntered && !nativeDispatchStarted
+            ? STALE_CONTINUATION_CANCELLED_EVENT_MESSAGE : "stale execution continuation cancelled",
           suppressImmediateRecovery: true,
         });
       } else if (outerErr instanceof AgentDirectoryPreparationDeferral && await finalizeAgentDirectoryBusyDeferral(run, outerErr)
