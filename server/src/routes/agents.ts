@@ -282,6 +282,7 @@ import { buildOnboardingFirstAgentInstructionsBundle } from "../services/onboard
 import { getTelemetryClient } from "../telemetry.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { agentUpdateTouchesAiConnection } from "../services/recovery/ai-connection-recovery.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
@@ -5754,7 +5755,15 @@ export function agentRoutes(
       details: summarizeAgentUpdateDetails(patchData),
     });
 
+    // AGE-5847: a new adapter or connection can unblock the tasks this agent could not start. Do not make the PATCH wait.
+    if (agentUpdateTouchesAiConnection(patchData)) {
+      void (async () => { await heartbeat.reconcileAiConnectionBlockedIssues({ agentId: agent.id }); })().catch((error) => {
+        logger.warn({ error, agentId: agent.id }, "AI-connection recovery after agent update failed");
+      });
+    }
+
     res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
+
   });
 
   router.post("/agents/:id/lifecycle/retry", async (req, res) => {
