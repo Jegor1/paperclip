@@ -518,6 +518,7 @@ import {
 import { recoveryService } from "./recovery/service.js";
 import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
 import { aiConnectionRecoveryService } from "./recovery/ai-connection-recovery.js";
+import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -1801,6 +1802,13 @@ export function heartbeatService(
   async function reconcileAiConnectionBlockedIssues(opts?: Parameters<ReturnType<typeof aiConnectionRecoveryService>["reconcile"]>[0]) {
     aiConnectionRecovery ??= aiConnectionRecoveryService(db, { enqueueWakeup });
     return aiConnectionRecovery.reconcile(opts);
+  }
+
+  // AGE-5847 part 2: tasks blocked by a board escalation (assignee not invokable, retried dispatch or continuation, exhausted disposition).
+  let escalationRecovery: ReturnType<typeof escalationRecoveryService> | null = null;
+  async function reconcileEscalationBlockedIssues(opts?: Parameters<ReturnType<typeof escalationRecoveryService>["reconcile"]>[0]) {
+    escalationRecovery ??= escalationRecoveryService(db, { enqueueWakeup });
+    return escalationRecovery.reconcile(opts);
   }
 
   async function sweepStaleIssueLocks() {
@@ -5354,6 +5362,7 @@ export function heartbeatService(
 
     reconcileStrandedAssignedIssues,
     reconcileAiConnectionBlockedIssues,
+    reconcileEscalationBlockedIssues,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 
