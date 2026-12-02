@@ -2276,7 +2276,7 @@ export function capDescriptionKeepingVerification(text: string, max: number): { 
   let verifica = text.slice(start, fine).trim();
   let vCut = false;
   if (verifica.length > COMPACT_VERIFICA_CHARS) {
-    verifica = `${verifica.slice(0, COMPACT_VERIFICA_CHARS)}\n[Verifica troncata; fetch the issue for all the conditions]`;
+    verifica = `${verifica.slice(0, COMPACT_VERIFICA_CHARS)}\n[Verifica troncata; la descrizione completa si legge con \`pc\`]`;
     vCut = true;
   }
   const testa = text.slice(0, Math.max(0, Math.min(start, max - Math.min(verifica.length, max)))).trimEnd();
@@ -2291,10 +2291,10 @@ const isHumanContinuationMessage = (message: { authorType?: string | null; creat
 
 const COMPACT_WAKE_MESSAGES = 2;
 const COMPACT_WAKE_BODY_CHARS = 300;
-const COMPACT_WAKE_DONE_ITEMS = 5;
+const COMPACT_WAKE_DONE_ITEMS = 3;
 const COMPACT_WAKE_DESCRIPTION_CHARS = 1000;
 // Deliberate exception (AGE-5957): the Verifica section is never cut by the prompt ceiling, but it has its own fixed ceiling
-const COMPACT_VERIFICA_CHARS = 1500;
+const COMPACT_VERIFICA_CHARS = 1000;
 const COMPACT_WAKE_DONE_CHARS = 200;
 
 /** Prudent token estimate: 2.5 characters per token (the real tokenizer gives about 3 on Italian prose and JSON), so a prompt
@@ -2319,7 +2319,7 @@ export interface CompactPromptSections {
  * AGE-5957: keeps the prompt sections of a compact-wake agent within `maxTokens`, cutting in a FIXED order and stopping as soon
  * as it fits: 1) session handoff note and fresh handoff, 2) communication guide, 3) agent message bodies in the wake,
  * 4) project card (replaced by a pointer to its file), 5) the issue description beyond its `## Verifica` section.
- * Human messages and `## Verifica` are never cut (Verifica has its own fixed 1,500-character ceiling: a deliberate exception).
+ * Human messages and `## Verifica` are never cut (Verifica has its own fixed 1,000-character ceiling: a deliberate exception).
  */
 export function fitCompactPromptSections(
   sections: CompactPromptSections,
@@ -3193,12 +3193,17 @@ function renderPaperclipWakePromptBody(
   }
 
   if (normalized.continuationSummary) {
+    // compact wake: the summary document is the biggest uncut part of the real wake (2,500+ chars): keep its start, 2x the agent ceiling
+    const summaryCap = agentBodyChars * 2;
+    const summaryBody = compactWake && normalized.continuationSummary.body.length > summaryCap
+      ? `${normalized.continuationSummary.body.slice(0, summaryCap)}\n[continuation summary truncated; pc.commenti for the rest]`
+      : normalized.continuationSummary.body;
     lines.push(
       "",
       "Issue continuation summary:",
-      normalized.continuationSummary.body,
+      summaryBody,
     );
-    if (normalized.continuationSummary.bodyTruncated) {
+    if (normalized.continuationSummary.bodyTruncated && summaryBody === normalized.continuationSummary.body) {
       lines.push("[continuation summary truncated]");
     }
   }
