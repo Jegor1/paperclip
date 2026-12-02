@@ -4,6 +4,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclip
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { capSessionHandoffForCompactWake } from "../session-handoff-cap.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import {
   describeSessionResetReason, shouldResetTaskSessionForWake, isCanonicalSessionIdForAdapter,
@@ -193,6 +194,18 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
+    // AGE-5957: agents with `compactWake` get a short handoff without what the wake already carries
+    compact: parseObject(agent.adapterConfig).compactWake === true
+      ? {
+          // il wake porta già i commenti nuovi e gli ultimi messaggi; il task context porta il brief
+          skipIds: [wakeCommentId,
+            ...(Array.isArray(parseObject(context.paperclipWake).commentIds) ? parseObject(context.paperclipWake).commentIds as unknown[] : []),
+            ...(Array.isArray(parseObject(parseObject(context.paperclipWake).executionContinuation).messages)
+              ? (parseObject(parseObject(context.paperclipWake).executionContinuation).messages as Array<{ id?: unknown }>).slice(-2).map((m) => m.id) : [])]
+            .filter((id): id is string => typeof id === "string" && id.length > 0),
+          skipKinds: ["original_request"],
+        }
+      : undefined,
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??
@@ -295,8 +308,10 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
     continuationSummaryBody: continuationSummary?.body ?? null,
   });
   if (sessionCompaction.rotate) {
-    context.paperclipSessionHandoffMarkdown =
-      sessionCompaction.handoffMarkdown;
+    context.paperclipSessionHandoffMarkdown = capSessionHandoffForCompactWake(
+      sessionCompaction.handoffMarkdown,
+      parseObject(agent.adapterConfig).compactWake === true,
+    );
     context.paperclipSessionRotationReason = sessionCompaction.reason;
     context.paperclipPreviousSessionId =
       previousSessionDisplayId ?? runtimeSessionIdForAdapter;

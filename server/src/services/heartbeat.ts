@@ -2334,6 +2334,7 @@ export function heartbeatService(
                   sql`nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null`))).mapWith(Boolean),
               env: projects.env,
               updatedAt: projects.updatedAt,
+              name: projects.name,
             })
             .from(projects)
             .where(
