@@ -1,7 +1,7 @@
-import { and, asc, desc, eq, gt, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  agents, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues,
+  agents, agentWakeupRequests, companies, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues,
 } from "@paperclipai/db";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -10,6 +10,8 @@ import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueService } from "../issues.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
+import { budgetService } from "../budgets.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 
 export type EscalationKind = "assignee_not_invokable" | "retried_dispatch" | "retried_continuation" | "disposition_exhausted";
@@ -32,7 +34,9 @@ export function classifyEscalation(input: {
   if (input.ownerType !== "board") return null;
   if (input.cause === "deliberate_wait_without_target") {
     const reason = record(input.evidence)?.terminalReason;
-    return typeof reason === "string" && reason.length > 0 ? "disposition_exhausted" : null;
+    // `unchanged_source_state_exhausted`: the agent waits on purpose, so a restart would only repeat the wait.
+    if (typeof reason !== "string" || reason.length === 0 || reason === "unchanged_source_state_exhausted") return null;
+    return "disposition_exhausted";
   }
   if (input.cause !== "stranded_assigned_issue") return null;
   const comment = input.lastSystemComment?.trimStart() ?? "";
@@ -67,8 +71,9 @@ export function readEscalationRecoveryConfig(env: Record<string, string | undefi
     return Number.isFinite(value) && value > 0 ? value : fallback;
   };
   return {
-    limit: positive(env.PAPERCLIP_ESCALATION_RECOVERY_MAX_PER_PASS, 10),
+    limit: positive(env.PAPERCLIP_ESCALATION_RECOVERY_MAX_PER_PASS, 2),
     checkLimit: positive(env.PAPERCLIP_ESCALATION_RECOVERY_MAX_CHECKED, 200),
+    maxRunning: positive(env.PAPERCLIP_ESCALATION_RECOVERY_MAX_RUNNING, 20),
     dryRun: ["1", "true", "yes"].includes((env.PAPERCLIP_ESCALATION_RECOVERY_DRY_RUN ?? "").toLowerCase()),
   };
 }
@@ -77,6 +82,8 @@ type Wakeup = (agentId: string, opts?: Record<string, unknown>) => Promise<unkno
 type Log = { info: (obj: Record<string, unknown>, msg: string) => void; warn: (obj: Record<string, unknown>, msg: string) => void };
 
 const RECOVERY_WAKE_REASON = "escalation_recovered";
+const TWIN_WAKE_REASON = "ai_connection_recovered";
+const TWIN_RECENT_MS = 2 * MIN;
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 const REFUSED_WAKE_COOLDOWN_MS = 10 * MIN;
 const CLOSING_COMMENT_PREFIX = "Paperclip stopped restarting this task by itself";
@@ -86,7 +93,10 @@ const CLOSING_COMMENT_PREFIX = "Paperclip stopped restarting this task by itself
  * (assignee invokable again) or after a growing wait (retried dispatch or continuation, exhausted disposition), a bounded number of times.
  * Same limits as the AI-connection reconciler: per-pass cap, one task per agent, cursor, dry run, wake before the transaction.
  */
-export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup; logger?: Log }) {
+type BudgetBlock = (companyId: string, agentId: string | null, context?: { issueId?: string | null; projectId?: string | null }) => Promise<unknown>;
+
+export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup; logger?: Log; budgetBlock?: BudgetBlock }) {
+  const budgetBlock: BudgetBlock = deps.budgetBlock ?? ((companyId, agentId, context) => budgetService(db).getInvocationBlock(companyId, agentId, context));
   const recoveryActions = issueRecoveryActionService(db);
   const issuesSvc = issueService(db);
   const treeControl = issueTreeControlService(db);
@@ -100,6 +110,25 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
         isNull(issueComments.deletedAt), sql`${issueComments.body} not like ${CLOSING_COMMENT_PREFIX + "%"}`))
       .orderBy(desc(issueComments.createdAt)).limit(1);
     return row ?? null;
+  }
+
+  /** A person wrote after the block comment: they may be handling the task, so it is left alone. */
+  async function personCommentedSince(issueId: string, since: Date) {
+    const [row] = await db.select({ id: issueComments.id }).from(issueComments)
+      .where(and(eq(issueComments.issueId, issueId), isNotNull(issueComments.authorUserId), isNull(issueComments.deletedAt),
+        gt(issueComments.createdAt, since))).limit(1);
+    return Boolean(row);
+  }
+
+  async function companyIsActive(companyId: string) {
+    const [row] = await db.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
+    return row?.status === "active";
+  }
+
+  async function activeRunCount(companyId: string) {
+    const rows = await db.execute(sql`select count(*)::int as n from heartbeat_runs
+      where company_id = ${companyId} and status in ('queued', 'running')`) as unknown as Array<{ n: number }>;
+    return Number(rows[0]?.n ?? 0);
   }
 
   async function openBlockers(companyId: string, issueId: string) {
@@ -129,14 +158,20 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
     return Boolean(row);
   }
 
-  async function agentHasRecoveryInFlight(companyId: string, agentId: string) {
+  /** One recovery restart per agent: ours or the AI-connection twin's, still queued or running, or woken by the twin in the last 2 minutes. */
+  async function agentHasRecoveryInFlight(companyId: string, agentId: string, now: Date) {
+    const reasons = [RECOVERY_WAKE_REASON, TWIN_WAKE_REASON];
     const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-      eq(agentWakeupRequests.status, "queued"), eq(agentWakeupRequests.reason, RECOVERY_WAKE_REASON))).limit(1);
+      eq(agentWakeupRequests.status, "queued"), inArray(agentWakeupRequests.reason, reasons))).limit(1);
     if (wake) return true;
+    const [recentTwin] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.reason, TWIN_WAKE_REASON), gt(agentWakeupRequests.createdAt, new Date(now.getTime() - TWIN_RECENT_MS)))).limit(1);
+    if (recentTwin) return true;
     const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), inArray(heartbeatRuns.status, ACTIVE_RUN_STATUSES),
-      sql`${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = ${RECOVERY_WAKE_REASON}`)).limit(1);
+      inArray(sql`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`, reasons))).limit(1);
     return Boolean(run);
   }
 
@@ -181,9 +216,11 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
     const now = opts.now ?? new Date();
     const limit = opts.limit ?? config.limit;
     const dryRun = opts.dryRun ?? config.dryRun;
-    const checkLimit = dryRun ? Number.MAX_SAFE_INTEGER : opts.checkLimit ?? config.checkLimit;
+    const checkLimit = opts.checkLimit ?? config.checkLimit;
+    const maxRunning = config.maxRunning;
+    for (const [id, until] of refusedUntil) if (until <= now.getTime()) refusedUntil.delete(id);
     const result = {
-      checked: 0, restored: 0, waiting: 0, skipped: 0, exhausted: 0, issueIds: [] as string[],
+      checked: 0, restored: 0, waiting: 0, skipped: 0, exhausted: 0, refusedTracked: 0, issueIds: [] as string[],
       dryRun: undefined as undefined | {
         ready: number; byKind: Partial<Record<EscalationKind, number>>;
         byAgent: Array<{ agentId: string; name: string; adapterType: string; ready: number }>;
@@ -195,7 +232,7 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
     const rows = await db.select({
       id: issues.id, companyId: issues.companyId, identifier: issues.identifier, assigneeAgentId: issues.assigneeAgentId,
       actionId: issueRecoveryActions.id, cause: issueRecoveryActions.cause, ownerType: issueRecoveryActions.ownerType,
-      evidence: issueRecoveryActions.evidence,
+      evidence: issueRecoveryActions.evidence, projectId: issues.projectId,
     }).from(issues)
       .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.sourceIssueId, issues.id),
         eq(issueRecoveryActions.companyId, issues.companyId), inArray(issueRecoveryActions.status, ["active", "escalated"]),
@@ -204,15 +241,19 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
       .where(and(eq(issues.status, "blocked"), sql`${issues.assigneeAgentId} is not null`, sql`${issues.assigneeUserId} is null`,
         sql`${issues.hiddenAt} is null`, cursor ? gt(issues.id, cursor) : undefined))
       .orderBy(asc(issues.id)).limit(checkLimit);
-    cursor = rows.length >= checkLimit ? rows[rows.length - 1]!.id : null;
 
     const agentCache = new Map<string, typeof agents.$inferSelect | null>();
     const readyCache = new Map<string, boolean>();
     const inFlightCache = new Map<string, boolean>();
     const restartedAgents = new Set<string>();
+    const companyCache = new Map<string, boolean>();
+    const overloadedCompanies = new Set<string>();
+    let lastProcessedId: string | null = null;
+    let stoppedEarly = false;
 
     for (const row of rows) {
-      if (!dryRun && result.restored >= limit) break;
+      if (!dryRun && result.restored >= limit) { stoppedEarly = true; break; }
+      lastProcessedId = row.id;
       result.checked += 1;
       const agentId = row.assigneeAgentId!;
       if ((refusedUntil.get(row.id) ?? 0) > now.getTime()) { result.waiting += 1; continue; }
@@ -222,6 +263,7 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
         if (!kind) { result.skipped += 1; continue; }
         const evidence = (row.evidence ?? {}) as Record<string, unknown>;
         if (evidence.autoRecoveryExhausted === true && evidence.autoRecoveryExhaustedCommentId === (comment?.id ?? null)) { result.skipped += 1; continue; }
+        if (comment && await personCommentedSince(row.id, comment.createdAt)) { result.skipped += 1; continue; }
 
         if (!agentCache.has(agentId)) agentCache.set(agentId, await db.select().from(agents).where(eq(agents.id, agentId)).then((r) => r[0] ?? null));
         const agent = agentCache.get(agentId);
@@ -231,20 +273,28 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
         }
         if (!readyCache.get(agentId)) { result.waiting += 1; continue; }
 
+        if (!companyCache.has(row.companyId)) companyCache.set(row.companyId, await companyIsActive(row.companyId));
+        if (!companyCache.get(row.companyId)) { result.skipped += 1; continue; }
+
         if (await openBlockers(row.companyId, row.id)
           || await hasLiveOrQueuedWork(row.companyId, row.id)
           || await hasPendingInteraction(row.companyId, row.id)
-          || await isAutomaticRecoverySuppressedByPauseHold(db, row.companyId, row.id, treeControl)) { result.skipped += 1; continue; }
+          || await isAutomaticRecoverySuppressedByPauseHold(db, row.companyId, row.id, treeControl)
+          || await getExecutionBlocker(db, row.companyId, row.id)
+          || await budgetBlock(row.companyId, agentId, { issueId: row.id, projectId: row.projectId })) { result.skipped += 1; continue; }
 
-        const done = await attemptsDone(row.companyId, agentId, row.id);
+        // Refused wakes count too, so a task whose wake is always refused is not asked for ever.
+        const refusals = Number(evidence.autoRecoveryRefusals ?? 0) || 0;
+        const done = (await attemptsDone(row.companyId, agentId, row.id)) + refusals;
         if (done >= escalationRetryLimit(kind)) {
           result.exhausted += 1;
           if (dryRun) continue;
+          // The mark first: a failing comment must not make the next pass write it again.
+          await db.update(issueRecoveryActions).set({ evidence: { ...evidence, autoRecoveryExhausted: true, autoRecoveryExhaustedCommentId: comment?.id ?? null, autoRecoveryAttempts: done }, updatedAt: now })
+            .where(eq(issueRecoveryActions.id, row.actionId));
           await issuesSvc.addComment(row.id,
             `${CLOSING_COMMENT_PREFIX}: it was restarted ${done} times and is blocked again. An operator has to decide the next step.`,
             {}, { authorType: "system" });
-          await db.update(issueRecoveryActions).set({ evidence: { ...evidence, autoRecoveryExhausted: true, autoRecoveryExhaustedCommentId: comment?.id ?? null, autoRecoveryAttempts: done }, updatedAt: now })
-            .where(eq(issueRecoveryActions.id, row.actionId));
           continue;
         }
         const dueAt = (comment?.createdAt ?? now).getTime() + escalationRetryDelayMs(kind, done);
@@ -259,8 +309,14 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
         }
 
         if (restartedAgents.has(agentId)) { result.waiting += 1; continue; }
-        if (!inFlightCache.has(agentId)) inFlightCache.set(agentId, await agentHasRecoveryInFlight(row.companyId, agentId));
+        if (!inFlightCache.has(agentId)) inFlightCache.set(agentId, await agentHasRecoveryInFlight(row.companyId, agentId, now));
         if (inFlightCache.get(agentId)) { result.waiting += 1; continue; }
+        // The load of the machine: no restart while the company already has many active runs, checked before each restart.
+        if (overloadedCompanies.has(row.companyId) || (await activeRunCount(row.companyId)) >= maxRunning) {
+          overloadedCompanies.add(row.companyId);
+          result.waiting += 1;
+          continue;
+        }
 
         const owner = { id: row.id, companyId: row.companyId, assigneeAgentId: agentId };
         if (!(await stillBlockedWithOwner(owner, row.actionId))) { result.skipped += 1; continue; }
@@ -280,6 +336,8 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
         }
         if (!wake) {
           refusedUntil.set(row.id, now.getTime() + REFUSED_WAKE_COOLDOWN_MS);
+          await db.update(issueRecoveryActions).set({ evidence: { ...evidence, autoRecoveryRefusals: refusals + 1 }, updatedAt: now })
+            .where(eq(issueRecoveryActions.id, row.actionId));
           result.skipped += 1;
           continue;
         }
@@ -301,6 +359,9 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
         log.warn({ err: error, issueId: row.id, agentId }, "escalation recovery: could not check this task, going on with the others");
       }
     }
+
+    cursor = stoppedEarly ? lastProcessedId : rows.length >= checkLimit ? rows[rows.length - 1]!.id : null;
+    result.refusedTracked = refusedUntil.size;
 
     if (dryRun) {
       const byAgent = [...readyByAgent.values()].sort((a, b) => b.ready - a.ready);
