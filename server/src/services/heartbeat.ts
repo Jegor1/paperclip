@@ -393,6 +393,8 @@ import {
   type NativeExecutionInput,
   type NativeSessionBackend,
 } from "../vendor/paperclip-runner/index.js";
+import { capSessionHandoffForCompactWake } from "./session-handoff-cap.js";
+import { loadProjectCard, projectCardFile, projectCardRoute } from "./project-cards.js";
 import { createNativeSessionHandoffLoader } from "./native-runtime/native-session-handoff.js";
 
 import { getRunLogStore, type RunLogHandle } from "./run-log-store.js";
@@ -2448,6 +2450,7 @@ export function heartbeatService(
               ).mapWith(Boolean),
               env: projects.env,
               updatedAt: projects.updatedAt,
+              name: projects.name,
             })
             .from(projects)
             .where(
@@ -2937,23 +2940,45 @@ export function heartbeatService(
       // Unlike the frozen initial communication preferences, live-call context
       // must also reach resumed turns. Rebuild it from server records each wake.
       const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
-      let taskMarkdown = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan }) + chatCompletionInstruction(context);
+      // AGE-5957: agents with `compactWake` get a capped task context (brief with `## Verifica`, no wake comment bodies,
+      // no plan body): the wake prompt and the issue itself carry the rest
+      const compactTaskContext = parseObject(agent.adapterConfig).compactWake === true;
+      const projectCardsDir = readNonEmptyString(parseObject(agent.adapterConfig).projectCardsDir);
+      const projectCardText = projectCardsDir ? loadProjectCard(projectContext?.id, projectCardsDir) : "";
+      const projectCardInContext = projectCardRoute(agent.adapterType) === "context";
+      const cardForMarkdown = projectCardInContext ? null : projectCardText || null;
+      let taskMarkdown = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, compact: compactTaskContext, projectCard: cardForMarkdown }) + chatCompletionInstruction(context);
       let taskMarkdownAssignment = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({
         ...taskMarkdownInput,
         taskPlan,
         includeWakeComments: false,
+        compact: compactTaskContext,
+        projectCard: cardForMarkdown,
       }) + chatCompletionInstruction(context);
       const taskMarkdownCompact = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({
         ...taskMarkdownInput,
         taskPlan,
         includeDescription: false,
+        compact: compactTaskContext,
+        projectCard: cardForMarkdown,
       }) + chatCompletionInstruction(context);
       const taskMarkdownAssignmentCompact = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({
         ...taskMarkdownInput,
         taskPlan,
         includeDescription: false,
         includeWakeComments: false,
+        compact: compactTaskContext,
+        projectCard: cardForMarkdown,
       }) + chatCompletionInstruction(context);
+      // AGE-5957: card of the project of the task (by project id), for agents configured with `projectCardsDir`. opencode_local
+      // composes its own budgeted prompt and takes it from the context; every other adapter gets it inside the task markdown.
+      if (projectCardInContext && projectCardText) {
+        context.paperclipProjectCard = projectCardText;
+        context.paperclipProjectCardFile = projectCardFile(projectContext?.id, projectCardsDir);
+      } else {
+        delete context.paperclipProjectCard;
+        delete context.paperclipProjectCardFile;
+      }
       if (issueRef) {
         context.paperclipIssue = {
           id: issueRef.id,
@@ -3383,6 +3408,18 @@ export function heartbeatService(
       const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
         db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
         throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
+        // AGE-5957: agents with `compactWake` get a short handoff without what the wake already carries
+        compact: parseObject(agent.adapterConfig).compactWake === true
+          ? {
+              // il wake porta già i commenti nuovi e gli ultimi messaggi; il task context porta il brief
+              skipIds: [wakeCommentId,
+                ...(Array.isArray(parseObject(context.paperclipWake).commentIds) ? parseObject(context.paperclipWake).commentIds as unknown[] : []),
+                ...(Array.isArray(parseObject(parseObject(context.paperclipWake).executionContinuation).messages)
+                  ? (parseObject(parseObject(context.paperclipWake).executionContinuation).messages as Array<{ id?: unknown }>).slice(-2).map((m) => m.id) : [])]
+                .filter((id): id is string => typeof id === "string" && id.length > 0),
+              skipKinds: ["original_request"],
+            }
+          : undefined,
       }) : undefined;
       const previousSessionParams =
         explicitResumeSessionParams ??
@@ -3902,8 +3939,10 @@ export function heartbeatService(
         continuationSummaryBody: continuationSummary?.body ?? null,
       });
       if (sessionCompaction.rotate) {
-        context.paperclipSessionHandoffMarkdown =
-          sessionCompaction.handoffMarkdown;
+        context.paperclipSessionHandoffMarkdown = capSessionHandoffForCompactWake(
+          sessionCompaction.handoffMarkdown,
+          parseObject(agent.adapterConfig).compactWake === true,
+        );
         context.paperclipSessionRotationReason = sessionCompaction.reason;
         context.paperclipPreviousSessionId =
           previousSessionDisplayId ?? runtimeSessionIdForAdapter;
