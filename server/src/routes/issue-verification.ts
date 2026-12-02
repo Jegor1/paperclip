@@ -8,8 +8,9 @@ import { agents } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { parseVerifica, validateVerificaText, VERIFICA_HEADING } from "../services/issue-verification.js";
-import { getVerificaWriter, readStoredVerifica, verificaView, withAuthoritativeVerifica } from "../services/verifica-store.js";
+import { readStoredVerifica, verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { getActorInfo } from "./authz.js";
+import { logger } from "../middleware/logger.js";
 
 const requestSchema = z.object({
   proposta: z.string().min(1),
@@ -80,18 +81,24 @@ export function registerIssueVerificationRoutes(
     const problem = validateVerificaText(parsed.data.testo);
     if (problem) throw unprocessable(`Verifica non valida, ${problem}.`, { code: "verifica_non_valida" });
     const { info, actor } = actorOf(req);
-    const writer = getVerificaWriter();
-    if (writer && !(await writer.insert({ issueId: issue.id, companyId: issue.companyId, testo: parsed.data.testo,
-      agentId: actor.agentId ?? null, userId: actor.userId ?? null }))) {
-      throw conflict("Il task ha già la sua Verifica.", { code: "verifica_presente" });
-    }
+    // Prima la riga autorevole: se la connessione esclusiva manca (ed è richiesta) o fallisce, niente cambia e niente 201.
+    const scrittura = await writeFirstVerifica({ issueId: issue.id, companyId: issue.companyId, testo: parsed.data.testo,
+      agentId: actor.agentId ?? null, userId: actor.userId ?? null });
+    if (scrittura === "gia-presente") throw conflict("Il task ha già la sua Verifica.", { code: "verifica_presente" });
     const base = (issue.description ?? "").replace(/\s+$/g, "");
     const nextDescription = `${base}${base ? "\n\n" : ""}${VERIFICA_HEADING}\n\n${parsed.data.testo.trim()}\n`;
-    await deps.applyDescription(issue.id, nextDescription, actor);
+    if (scrittura === "scritta") {
+      // La Verifica è già scritta e vince sulla descrizione in ogni lettura: una copia nella descrizione non
+      // riuscita non la annulla, si riallinea alla lettura (withAuthoritativeVerifica).
+      await deps.applyDescription(issue.id, nextDescription, actor)
+        .catch((error) => logger.error({ err: error, issueId: issue.id }, "Verifica scritta, copia nella descrizione non riuscita"));
+    } else {
+      await deps.applyDescription(issue.id, nextDescription, actor);
+    }
     await logActivity(db, {
       companyId: issue.companyId, actorType: info.actorType, actorId: info.actorId, agentId: info.agentId, runId: info.runId,
       action: "issue.verifica_written", entityType: "issue", entityId: issue.id,
-      details: { testo: parsed.data.testo.trim(), via: writer ? "crea-task" : "descrizione" },
+      details: { testo: parsed.data.testo.trim(), via: scrittura === "scritta" ? "crea-task" : "descrizione" },
     });
     res.status(201).json({ verifica: verificaView(await readStoredVerifica(db, issue.id), nextDescription) });
   });
@@ -238,6 +245,11 @@ export function registerIssueVerificationRoutes(
   });
 }
 
+/** Riga del KO gravità 2 nel formato DEMERITO del registro meriti: colpisce l'agente nominato, anche a task aperto. */
+export function verificaTamperDemerit(identifier: string, agentName: string): string {
+  return `DEMERITO ${identifier} «${agentName}» gravità 2: KO Verifica modificata da ${agentName}`;
+}
+
 /**
  * Tentativo di cambiare la Verifica fuori dalle vie ammesse (AGE-5951): si registra una volta per richiesta, con
  * attore (dall'autenticazione, mai dal corpo), task, testo proposto e ora, e per un agente si scrive il KO nel task.
@@ -268,9 +280,12 @@ export async function rejectVerificaTamper(input: {
     details: { campo: input.campo, proposta: input.proposta, via: input.via, tentatoIl: new Date().toISOString() },
   });
   if (agentName) {
+    // Il registro meriti (impiegato.py) dà una VALUTAZIONE a chi ha chiuso il task, e solo a task chiuso: il KO va
+    // a chi ha tentato, quindi la riga è un DEMERITO di sistema con il nome dell'agente, contato una volta per commento.
+    const nome = agentName.replace(/[«»\r\n]/g, "").trim();
     await input.addSystemComment(
       issue.id,
-      `VALUTAZIONE ${issue.identifier ?? issue.id} KO gravità 2: Verifica modificata da ${agentName}\n\n`
+      verificaTamperDemerit(issue.identifier ?? issue.id, nome) + "\n\n"
         + `Tentativo respinto con 403 (${input.via}): la Verifica si scrive solo alla creazione del task e si cambia solo con una richiesta approvata (AGE-5951).`,
     );
   }

@@ -17,7 +17,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { parseVerifica } from "../services/issue-verification.js";
-import { createSqlVerificaWriter, setVerificaWriter } from "../services/verifica-store.js";
+import { createSqlVerificaWriter, setVerificaWriter, type VerificaWriter } from "../services/verifica-store.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -33,6 +33,7 @@ const DESC = `Fai la cosa.\n\n## Verifica\n\n${VERIFICA}\n`;
 describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
   let db!: ReturnType<typeof createDb>;
   let writerDb!: ReturnType<typeof createDb>;
+  let realWriter!: VerificaWriter;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
@@ -46,10 +47,12 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     url.username = "paperclip_crea_task";
     url.password = "prova";
     writerDb = createDb(url.toString());
-    setVerificaWriter(createSqlVerificaWriter(writerDb));
+    realWriter = createSqlVerificaWriter(writerDb);
+    setVerificaWriter(realWriter);
   }, 30_000);
 
   afterEach(async () => {
+    setVerificaWriter(realWriter);
     await db.delete(issueComments);
     await db.delete(activityLog);
   });
@@ -159,8 +162,13 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     expect((tentativi[0].details as Record<string, unknown>).tentatoIl).toBeTruthy();
 
     const commenti = await db.select().from(issueComments).where(eq(issueComments.issueId, issue.id));
-    const ko = commenti.filter((c) => c.body.includes(`VALUTAZIONE ${issue.identifier} KO gravità 2: Verifica modificata da Furbetto`));
+    const ko = commenti.filter((c) => c.body.includes(`DEMERITO ${issue.identifier} «Furbetto» gravità 2: KO Verifica modificata da Furbetto`));
     expect(ko).toHaveLength(1);
+    // Lo legge il registro meriti (impiegato.py, regex DEMERITO): commento di sistema, agente nominato, gravità 2.
+    expect(ko[0].authorAgentId).toBeNull();
+    const demerito = /^\W*DEMERITO\s+([A-Z0-9]+-\d+)\s+«([^»]+)»(?:\s+gravit[àa]\s*([123]))?/m.exec(ko[0].body);
+    expect(demerito?.slice(1, 4)).toEqual([issue.identifier, "Furbetto", "2"]);
+    expect(ko[0].body).not.toMatch(/^\W*VALUTAZIONE\s+[A-Z0-9]+-\d+/m);
   });
 
   it("PATCH con il campo verifica nel corpo: 403 anche se la descrizione non c'è", async () => {
@@ -228,5 +236,112 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     expect(parseVerifica(await storedDescription(issue.id)).text).toBe(nuova);
     const revisioni = await db.execute(sql`select count(*)::int as n from verifica.revisioni where issue_id = ${issue.id} and campo = 'verifica'`);
     expect(revisioni[0]).toMatchObject({ n: 2 });
+  });
+
+  function failingWriter(overrides: Partial<VerificaWriter>): VerificaWriter {
+    return { insert: realWriter.insert, updateApproved: realWriter.updateApproved, ...overrides };
+  }
+
+  async function issueCount(companyId: string) {
+    return (await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId))).length;
+  }
+
+  it("creazione con la scrittura esclusiva che fallisce: 503 e nessun task", async () => {
+    const { companyId, app } = await seed();
+    const before = await issueCount(companyId);
+    setVerificaWriter(failingWriter({ insert: async () => { throw new Error("password scaduta"); } }));
+    const res = await request(app).post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Altro", description: DESC, status: "todo" });
+    expect(res.status, JSON.stringify(res.body)).toBe(503);
+    expect(res.body.details?.code ?? res.body.code).toBe("verifica_scrittura_fallita");
+    expect(await issueCount(companyId)).toBe(before);
+  });
+
+  it("creazione con la scrittura esclusiva richiesta ma assente: 503 e nessun task", async () => {
+    const { companyId, app } = await seed();
+    const before = await issueCount(companyId);
+    setVerificaWriter(null, { required: true });
+    const res = await request(app).post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Altro", description: DESC, status: "todo" });
+    expect(res.status, JSON.stringify(res.body)).toBe(503);
+    expect(res.body.details?.code ?? res.body.code).toBe("verifica_scrittura_non_configurata");
+    expect(await issueCount(companyId)).toBe(before);
+  });
+
+  it("prima Verifica via PATCH con la scrittura esclusiva che fallisce: 503 e descrizione invariata", async () => {
+    const { companyId, runId, app } = await seed();
+    const issue = { id: randomUUID() };
+    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium",
+      description: "Solo il lavoro, senza condizioni." });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
+    setVerificaWriter(failingWriter({ insert: async () => { throw new Error("connessione caduta"); } }));
+    const res = await request(app).patch(`/api/issues/${issue.id}`)
+      .send({ description: `Solo il lavoro.\n\n## Verifica\n\n${VERIFICA}\n` });
+    expect(res.status, JSON.stringify(res.body)).toBe(503);
+    expect(await storedDescription(issue.id)).toBe("Solo il lavoro, senza condizioni.");
+    expect(await storedRows(issue.id)).toHaveLength(0);
+
+    setVerificaWriter(realWriter);
+    await request(app).patch(`/api/issues/${issue.id}`)
+      .send({ description: `Solo il lavoro.\n\n## Verifica\n\n${VERIFICA}\n` }).expect(200);
+    expect((await storedRows(issue.id))[0]).toMatchObject({ testo: VERIFICA, scritta_da_db: "paperclip_crea_task" });
+  });
+
+  it("POST /verifica con la scrittura esclusiva che fallisce: 503, niente cambia", async () => {
+    const { companyId, runId, app } = await seed();
+    const issue = { id: randomUUID() };
+    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium",
+      description: "Solo il lavoro, senza condizioni." });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
+    setVerificaWriter(failingWriter({ insert: async () => { throw new Error("connessione caduta"); } }));
+    const res = await request(app).post(`/api/issues/${issue.id}/verifica`).send({ testo: VERIFICA });
+    expect(res.status, JSON.stringify(res.body)).toBe(503);
+    expect(await storedDescription(issue.id)).toBe("Solo il lavoro, senza condizioni.");
+    expect(await storedRows(issue.id)).toHaveLength(0);
+  });
+
+  async function approvalFlow(board: express.Express, issueId: string, nuova: string) {
+    const richiesta = await request(board).post(`/api/issues/${issueId}/verifica/richieste`)
+      .send({ proposta: nuova, motivo: "La release è passata a 0.4.9 e la 0.4.8 non esce più" });
+    expect(richiesta.status, JSON.stringify(richiesta.body)).toBe(201);
+    const decisa = await request(board).post(`/api/issues/${issueId}/verifica/richieste/${richiesta.body.id}/decisione`)
+      .send({ decisione: "approva", motivazione: "Il cambio di versione è documentato nel rilascio" });
+    const [approval] = await db.execute(sql`select status from approvals where id = ${richiesta.body.id}`);
+    return { decisa, approvalStatus: (approval as { status: string }).status };
+  }
+
+  it("approvazione con la scrittura esclusiva che fallisce: richiesta di nuovo in attesa, Verifica invariata", async () => {
+    const { issue, board } = await seed();
+    setVerificaWriter(failingWriter({ updateApproved: async () => { throw new Error("connessione caduta"); } }));
+    const nuova = "- versione.php risponde 0.4.9 per macOS e Windows";
+    const { decisa, approvalStatus } = await approvalFlow(board, issue.id, nuova);
+    expect(decisa.status).toBeGreaterThanOrEqual(500);
+    expect(approvalStatus).toBe("pending");
+    expect((await storedRows(issue.id))[0]).toMatchObject({ testo: VERIFICA, origine: "crea-task" });
+    expect(parseVerifica(await storedDescription(issue.id)).text).toBe(VERIFICA);
+  });
+
+  it("approvazione con errore dopo la scrittura esclusiva: richiesta approvata come la tabella, lettura allineata", async () => {
+    const { issue, board } = await seed();
+    const nuova = "- versione.php risponde 0.4.9 per macOS e Windows";
+    // la copia nella descrizione fallisce dopo updateApproved
+    await db.execute(sql.raw(`create function prova_blocca_descrizione() returns trigger language plpgsql as $$
+      begin if new.description like '%0.4.9 per macOS%' then raise exception 'errore simulato'; end if; return new; end $$`));
+    await db.execute(sql.raw(`create trigger prova_blocca_descrizione before update of description on issues
+      for each row execute function prova_blocca_descrizione()`));
+    try {
+      const { decisa, approvalStatus } = await approvalFlow(board, issue.id, nuova);
+      expect(decisa.status, JSON.stringify(decisa.body)).toBe(200);
+      expect(approvalStatus).toBe("approved");
+    } finally {
+      await db.execute(sql.raw("drop trigger prova_blocca_descrizione on issues"));
+      await db.execute(sql.raw("drop function prova_blocca_descrizione()"));
+    }
+    expect((await storedRows(issue.id))[0]).toMatchObject({ testo: nuova, origine: "modifica-approvata" });
+    // la descrizione salvata è rimasta indietro, ma ogni lettura dà la Verifica approvata
+    expect(parseVerifica(await storedDescription(issue.id)).text).toBe(VERIFICA);
+    const got = await request(board).get(`/api/issues/${issue.id}`).expect(200);
+    expect(got.body.verifica).toMatchObject({ testo: nuova, fonte: "tabella" });
+    expect(parseVerifica(got.body.description).text).toBe(nuova);
   });
 });
