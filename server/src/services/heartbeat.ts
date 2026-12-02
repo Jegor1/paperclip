@@ -517,6 +517,7 @@ import {
 
 import { recoveryService } from "./recovery/service.js";
 import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
+import { aiConnectionRecoveryService } from "./recovery/ai-connection-recovery.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -1792,6 +1793,11 @@ export function heartbeatService(
     return recovery.reconcileStrandedAssignedIssues({
       issueCreatedAtGte: await getWorktreeExecutionCutoff(),
     });
+  }
+
+  // AGE-5847: blocked tasks whose AI connection is usable again restart with the original assignee.
+  async function reconcileAiConnectionBlockedIssues(opts?: { agentId?: string; now?: Date; limit?: number }) {
+    return aiConnectionRecoveryService(db, { enqueueWakeup }).reconcile(opts);
   }
 
   async function sweepStaleIssueLocks() {
@@ -5344,6 +5350,7 @@ export function heartbeatService(
     scheduleBoundedRetry,
 
     reconcileStrandedAssignedIssues,
+    reconcileAiConnectionBlockedIssues,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 
