@@ -17,6 +17,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { parseVerifica } from "../services/issue-verification.js";
+import { issueService } from "../services/issues.js";
 import { createSqlVerificaWriter, setVerificaWriter, type VerificaWriter } from "../services/verifica-store.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -343,5 +344,73 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     const got = await request(board).get(`/api/issues/${issue.id}`).expect(200);
     expect(got.body.verifica).toMatchObject({ testo: nuova, fonte: "tabella" });
     expect(parseVerifica(got.body.description).text).toBe(nuova);
+  });
+
+  // QA su 46b832430d: la riga si scrive su un'altra connessione prima del commit del task. Se il task poi non arriva
+  // al commit la riga resta (il DB non la lascia cancellare): non deve diventare la Verifica di un testo diverso.
+  it("errore dopo la scrittura alla creazione: nessun task; lo stesso id con un testo diverso riceve 409", async () => {
+    const { companyId, app } = await seed();
+    const before = await issueCount(companyId);
+    let orphanId = "";
+    setVerificaWriter(failingWriter({
+      insert: async (input) => {
+        await realWriter.insert(input);
+        orphanId = input.issueId;
+        throw new Error("commit del task non riuscito");
+      },
+    }));
+    const res = await request(app).post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Altro", description: DESC, status: "todo" });
+    expect(res.status, JSON.stringify(res.body)).toBe(503);
+    expect(await issueCount(companyId)).toBe(before);
+    expect((await storedRows(orphanId))[0]).toMatchObject({ testo: VERIFICA });
+
+    setVerificaWriter(realWriter);
+    const altra = "- un'altra condizione, scritta dopo";
+    await expect(issueService(db).create(companyId, {
+      id: orphanId, title: "Riprova", description: `Fai la cosa.\n\n## Verifica\n\n${altra}\n`, status: "todo",
+    } as never)).rejects.toMatchObject({ status: 409, details: { code: "verifica_presente_diversa" } });
+    expect(await issueCount(companyId)).toBe(before);
+    expect((await storedRows(orphanId))[0]).toMatchObject({ testo: VERIFICA, origine: "crea-task" });
+
+    const ripreso = await issueService(db).create(companyId, {
+      id: orphanId, title: "Riprova", description: DESC, status: "todo",
+    } as never);
+    expect(ripreso.id).toBe(orphanId);
+    const got = await request(app).get(`/api/issues/${orphanId}`).expect(200);
+    expect(got.body.verifica).toMatchObject({ testo: VERIFICA, fonte: "tabella", versione: 1 });
+  });
+
+  // Sul task esistente la riga rimasta è già la Verifica autorevole (la lettura la mostra): un testo diverso è una
+  // modifica e riceve 403 come le altre; lo stesso testo completa la copia nella descrizione.
+  it("errore dopo la scrittura nella prima PATCH: la riga vale, un testo diverso riceve 403", async () => {
+    const { companyId, runId, app } = await seed();
+    const issue = { id: randomUUID() };
+    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium",
+      description: "Solo il lavoro, senza condizioni." });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
+    setVerificaWriter(failingWriter({
+      insert: async (input) => {
+        await realWriter.insert(input);
+        throw new Error("commit della PATCH non riuscito");
+      },
+    }));
+    await request(app).patch(`/api/issues/${issue.id}`)
+      .send({ description: `Solo il lavoro.\n\n## Verifica\n\n${VERIFICA}\n` }).expect(503);
+    expect(await storedDescription(issue.id)).toBe("Solo il lavoro, senza condizioni.");
+
+    setVerificaWriter(realWriter);
+    const res = await request(app).patch(`/api/issues/${issue.id}`)
+      .send({ description: "Solo il lavoro.\n\n## Verifica\n\n- un'altra condizione\n" });
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.details?.code ?? res.body.code).toBe("verifica_immutabile");
+    expect(await storedDescription(issue.id)).toBe("Solo il lavoro, senza condizioni.");
+    const got = await request(app).get(`/api/issues/${issue.id}`).expect(200);
+    expect(got.body.verifica).toMatchObject({ testo: VERIFICA, fonte: "tabella" });
+    expect((await storedRows(issue.id))[0]).toMatchObject({ testo: VERIFICA });
+
+    await request(app).patch(`/api/issues/${issue.id}`)
+      .send({ description: `Solo il lavoro.\n\n## Verifica\n\n${VERIFICA}\n` }).expect(200);
+    expect(parseVerifica(await storedDescription(issue.id)).text).toBe(VERIFICA);
   });
 });

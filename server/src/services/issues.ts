@@ -10672,8 +10672,15 @@ export function issueService(db: Db) {
             sourceTrust: issue.sourceTrust,
           });
         }
+        const [enriched] = await withIssueLabels(tx, [issue]);
+        const [withRelations] = await withIssueRelationSummaries(
+          companyId,
+          [enriched],
+          tx,
+        );
         // Verifica separata (AGE-5951): la scrive crea-task con la sua connessione esclusiva, per ultima prima del
-        // commit. Se non riesce l'errore annulla la transazione: nessun task senza la sua Verifica autorevole.
+        // commit. Se non riesce l'errore annulla la transazione: nessun task senza la sua Verifica autorevole. Una
+        // riga rimasta da un tentativo non arrivato al commit vale solo con lo stesso testo (altrimenti 409).
         const verifica = parseVerifica(issue.description);
         if (verifica.count === 1 && verifica.text) {
           await writeFirstVerifica({
@@ -10684,12 +10691,6 @@ export function issueService(db: Db) {
             userId: issueData.createdByUserId ?? null,
           });
         }
-        const [enriched] = await withIssueLabels(tx, [issue]);
-        const [withRelations] = await withIssueRelationSummaries(
-          companyId,
-          [enriched],
-          tx,
-        );
         return withRelations;
       };
       const created = dbOrTx === db ? await db.transaction(persist) : await persist(dbOrTx as DbTransaction);
