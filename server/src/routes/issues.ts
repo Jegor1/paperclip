@@ -1,7 +1,7 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
 import { assertCancelReason, assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
-import { getVerificaWriter, verificaView, withAuthoritativeVerifica } from "../services/verifica-store.js";
+import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
@@ -14633,7 +14633,8 @@ export function issueRoutes(
         Boolean(decision) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
-        reviewPolicySensitiveMutationRequested;
+        reviewPolicySensitiveMutationRequested ||
+        verificaOutcome.kind === "first";
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -14696,6 +14697,13 @@ export function issueRoutes(
 
             await persistReviewTransitionActivity(tx, updated);
 
+            if (verificaOutcome.kind === "first") {
+              // prima Verifica di un task che non l'aveva: la scrive crea-task con la sua connessione esclusiva,
+              // per ultima prima del commit; se non riesce l'errore annulla anche la nuova descrizione
+              await writeFirstVerifica({ issueId: updated.id, companyId: updated.companyId, testo: verificaOutcome.testo,
+                agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null });
+            }
+
             return updated;
           });
         } else {
@@ -14732,13 +14740,6 @@ export function issueRoutes(
       if (!issue) {
         res.status(404).json({ error: "Issue not found" });
         return;
-      }
-      if (verificaOutcome.kind === "first") {
-        // prima Verifica di un task che non l'aveva: la scrive crea-task con la sua connessione esclusiva
-        await getVerificaWriter()
-          ?.insert({ issueId: issue.id, companyId: issue.companyId, testo: verificaOutcome.testo,
-            agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null })
-          .catch((error) => logger.error({ err: error, issueId: issue!.id }, "Verifica non scritta da crea-task"));
       }
       for (const publication of postCommitActivityPublications)
         publishActivity(publication);
