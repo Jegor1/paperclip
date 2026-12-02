@@ -1649,8 +1649,11 @@ export function heartbeatService(
   }
 
   // AGE-5847: blocked tasks whose AI connection is usable again restart with the original assignee.
-  async function reconcileAiConnectionBlockedIssues(opts?: { agentId?: string; now?: Date; limit?: number }) {
-    return aiConnectionRecoveryService(db, { enqueueWakeup }).reconcile(opts);
+  // One instance for the life of the server: its cursor and caches carry over from one pass to the next.
+  let aiConnectionRecovery: ReturnType<typeof aiConnectionRecoveryService> | null = null;
+  async function reconcileAiConnectionBlockedIssues(opts?: Parameters<ReturnType<typeof aiConnectionRecoveryService>["reconcile"]>[0]) {
+    aiConnectionRecovery ??= aiConnectionRecoveryService(db, { enqueueWakeup });
+    return aiConnectionRecovery.reconcile(opts);
   }
 
   async function sweepStaleIssueLocks() {
