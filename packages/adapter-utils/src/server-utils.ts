@@ -2714,7 +2714,13 @@ function renderPaperclipWakePromptBody(
         message.updatedAt === continuation.objectiveSource.revision &&
         !message.deleted,
       );
-    const requestContext = continuationObjectiveOwnedByAssignment(continuation) || objectiveOwnedByDisplayedSource
+    // compact wake: a pending comment that IS the objective source (and is shown whole: written by a person, or short) owns the objective
+    const objectiveOwnedByPendingComment = compactWake && continuation.objectiveSource?.kind === "comment" &&
+      continuation.issueId === normalized.issue?.id &&
+      normalized.comments.some((comment) =>
+        comment.id === continuation.objectiveSource?.id &&
+        (isHumanContinuationMessage(comment) || (comment.authorType != null && comment.body.length <= agentBodyChars) || comment.authorType == null));
+    const requestContext = continuationObjectiveOwnedByAssignment(continuation) || objectiveOwnedByDisplayedSource || objectiveOwnedByPendingComment
       ? { ...requestContextBase, ...(objectiveSource ? { objectiveSource } : {}) }
       : { ...requestContextBase, objective, ...(objectiveSource ? { objectiveSource } : {}) };
     const encodeData = (data: unknown) => markdownFencedText(JSON.stringify(data, (_key, value) =>
