@@ -2302,6 +2302,7 @@ export async function buildPaperclipWakePayload(input: {
             deletedByUserId: issueComments.deletedByUserId,
             deletedByRunId: issueComments.deletedByRunId,
             sourceTrust: issueComments.sourceTrust,
+            createdByRunId: issueComments.createdByRunId,
             createdAt: issueComments.createdAt,
           })
           .from(issueComments)
@@ -2383,6 +2384,7 @@ export async function buildPaperclipWakePayload(input: {
       deletedByUserId: deletedAt ? (row.deletedByUserId ?? null) : null,
       deletedByRunId: deletedAt ? (row.deletedByRunId ?? null) : null,
       sourceTrust: row.sourceTrust ?? null,
+      createdByRunId: row.createdByRunId ?? null,
       createdAt: row.createdAt.toISOString(),
       author: row.authorAgentId
         ? { type: "agent", id: row.authorAgentId }
