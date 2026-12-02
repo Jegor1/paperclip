@@ -831,6 +831,15 @@ export interface IssueChangeReceiptEntry {
 export type IssueChanges = Record<string, IssueChangeReceiptEntry>;
 
 export interface Issue {
+  /** Verifica separata (AGE-5951): solo nelle risposte di dettaglio; si scrive solo da crea-task. */
+  verifica?: {
+    testo: string;
+    fonte: "tabella" | "descrizione";
+    versione: number | null;
+    origine: string | null;
+    scrittaIl: string | null;
+    aggiornataIl: string | null;
+  } | null;
   /** True only while the title is the provisional slice of the initial prompt. */
   titleNeedsGeneration?: boolean;
   conversationAgentId?: string | null;
