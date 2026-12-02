@@ -9,6 +9,8 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
 |---|---|
 | `src/migrations/0335_issue_verifica_separata.sql` | schema `verifica`, tabelle, trigger, copia delle Verifiche dei task aperti, elenco da ricontrollare |
 | `verifica/irrigidisci.sql` | da superuser, una volta: proprietario senza login, login `paperclip_crea_task`, permessi, guardia sui trigger, `verifica.stato_confine()` |
+| `verifica/password-crea-task.sh` | da root sulla macchina di crea-task: mette la password del login, chiesta a terminale o da stdin, mai negli argomenti |
+| `verifica/controlla-confine.sh` | passo obbligatorio del rilascio: esce 0 solo se `verifica.stato_confine()` è tutto vero |
 | `verifica/prova-confine.sh` | prova con login veri: app rifiutata, crea-task accettato, storico intero oltre i 200 caratteri |
 | `verifica/ritira.sql` | da superuser: toglie guardia e trigger su `issues`, i dati restano |
 
@@ -56,13 +58,30 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
 Gli agenti girano come utente `agenzia` e leggono tutto quello che legge lui, `config.json` di Paperclip
 compreso. La password di `paperclip_crea_task` quindi non va in nessun file leggibile da `agenzia`: sta solo
 nel servizio crea-task, su un'altra macchina o in un container con il segreto di root, e gli agenti lo chiamano
-con il loro token. `irrigidisci.sql` la riceve con `-v crea_task_password=…`.
+con il loro token.
+
+`irrigidisci.sql` crea il login senza password: finché non c'è, nessuno entra come `paperclip_crea_task`.
+La password la mette `password-crea-task.sh`, lanciato da root sulla macchina di crea-task:
+
+```
+PGHOST=<db> PGPORT=<porta> PGUSER=<superuser> PGDATABASE=<db> ./password-crea-task.sh
+```
+
+La connessione da superuser viene da `~/.pgpass` di root (o `PGSERVICE`), non da URL o `PGPASSWORD`: lo script
+rifiuta argomenti, `PGPASSWORD` e `DATABASE_URL`. La password si scrive alla richiesta senza vederla (o arriva
+da stdin, per esempio da un file di root: `./password-crea-task.sh < /run/secrets/crea-task`); `\password` di
+psql la trasforma in hash SCRAM prima di mandarla, così nel DB e nei log del server non c'è il testo in chiaro.
+Non usare mai `ALTER ROLE … PASSWORD '…'` né `psql -v …=<segreto>`: finiscono negli argomenti dei processi,
+nella cronologia della shell e con `log_statement` nei log.
 
 ## Messa in produzione (Merge & Deploy, IT)
 
 1. Copia del DB, poi la migrazione col rilascio. È SQL puro: sulla linea 2026.1023 (produzione) è la 0335,
    sulla linea 2026.1117 la stessa migrazione è la 0452. Provate tutte e due sulla copia del DB.
-2. Da superuser: `irrigidisci.sql` con il ruolo dell'app. Se il ruolo dell'app è superuser serve prima un altro
-   superuser per l'amministrazione, poi `-v declassa_app=1`.
-3. `verifica.stato_confine()` tutto `t`.
-4. Ritiro: `ritira.sql` e il codice di prima; nessun dato perso.
+2. Da superuser: `irrigidisci.sql -v app_role=<ruolo dell'app>`. Se il ruolo dell'app è superuser serve prima
+   un altro superuser per l'amministrazione, poi `-v declassa_app=1`.
+3. Sulla macchina di crea-task, da root: `password-crea-task.sh`.
+4. **Passo obbligatorio**: `controlla-confine.sh` con la connessione dell'app. Se non esce 0 il rilascio si
+   ferma: la sola migrazione lascia l'app proprietaria delle tabelle e il confine aperto. Il risultato (le righe
+   stampate) va nel task del rilascio.
+5. Ritiro: `ritira.sql` e il codice di prima; nessun dato perso.

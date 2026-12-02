@@ -1,6 +1,7 @@
 -- AGE-5947: confine di scrittura della Verifica. Si lancia UNA volta da superuser, dopo la migrazione 0335:
---   psql -v ON_ERROR_STOP=1 -v app_role=<ruolo dell'app> -v crea_task_password=<segreto> [-v declassa_app=1] -f irrigidisci.sql
--- Rilanciarlo è innocuo. Alla fine stampa verifica.stato_confine(): ogni riga deve dire OK.
+--   psql -v ON_ERROR_STOP=1 -v app_role=<ruolo dell'app> [-v declassa_app=1] -f irrigidisci.sql
+-- Rilanciarlo è innocuo. Il login paperclip_crea_task nasce senza password (non può entrare): la password si mette
+-- dopo con password-crea-task.sh, mai negli argomenti di un comando. Alla fine stampa verifica.stato_confine().
 \set ON_ERROR_STOP 1
 \if :{?declassa_app}
 \else
@@ -26,12 +27,10 @@ BEGIN
 	END IF;
 	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'paperclip_crea_task') THEN
 		CREATE ROLE paperclip_crea_task LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-			CONNECTION LIMIT 10;
+			CONNECTION LIMIT 10 PASSWORD NULL;
 	END IF;
 END
 $$;
-
-ALTER ROLE paperclip_crea_task PASSWORD :'crea_task_password';
 
 -- Nessun altro ruolo è membro di crea-task o del proprietario: SET ROLE verso di loro non è possibile.
 DO $$
@@ -151,6 +150,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
 		AND has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'UPDATE'), ''
 	UNION ALL
 	SELECT 'guardia sui trigger attiva', EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'verifica_guardia_trigger' AND evtenabled <> 'D'), ''
+	UNION ALL
+	SELECT 'crea-task ha una password SCRAM (password-crea-task.sh)', coalesce(rolpassword LIKE 'SCRAM-SHA-256$%', false), ''
+	FROM pg_authid WHERE rolname = 'paperclip_crea_task'
 $$;
 REVOKE ALL ON FUNCTION verifica.stato_confine(name) FROM PUBLIC;
 SELECT format('GRANT EXECUTE ON FUNCTION verifica.stato_confine(name) TO %I', :'app_role') \gexec
