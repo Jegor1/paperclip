@@ -4,7 +4,11 @@ import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { logActivity } from "../services/activity-log.js";
 import { issueVerificationService, type VerificationActor, type VerificationChangePayload } from "../services/issue-verification.js";
-import { badRequest } from "../errors.js";
+import { agents } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { parseVerifica, validateVerificaText, VERIFICA_HEADING } from "../services/issue-verification.js";
+import { getVerificaWriter, readStoredVerifica, verificaView, withAuthoritativeVerifica } from "../services/verifica-store.js";
 import { getActorInfo } from "./authz.js";
 
 const requestSchema = z.object({
@@ -12,6 +16,7 @@ const requestSchema = z.object({
   motivo: z.string().min(1),
   approvatoreAgentId: z.string().uuid().nullish(),
 });
+const firstWriteSchema = z.object({ testo: z.string().min(1) });
 const decisionSchema = z.object({
   decisione: z.enum(["approva", "respingi"]),
   motivazione: z.string().min(1),
@@ -39,7 +44,7 @@ export function registerIssueVerificationRoutes(
     const issue = await deps.getAccessibleResource(req, res, deps.getIssue(req.params.id as string), "Issue not found");
     if (!issue) return null;
     if (!(await deps.assertReadAllowed(req, res, issue))) return null;
-    return issue;
+    return withAuthoritativeVerifica(db, issue);
   }
 
   function actorOf(req: Request): { info: ReturnType<typeof getActorInfo>; actor: VerificationActor } {
@@ -54,7 +59,41 @@ export function registerIssueVerificationRoutes(
     const issue = await loadIssue(req, res);
     if (!issue) return;
     const info = getActorInfo(req);
-    res.json(await service.state(issue, info.actorType === "agent" ? info.agentId : null));
+    res.json({
+      ...(await service.state(issue, info.actorType === "agent" ? info.agentId : null)),
+      separata: verificaView(issue.verificaSalvata, issue.description),
+    });
+  });
+
+  // Prima scrittura su un task che non ha Verifica (richiesta di Jegor, routine, task vecchio). La scrive solo la
+  // connessione esclusiva di crea-task; dopo è immutabile e si cambia con /verifica/richieste.
+  router.post("/issues/:id/verifica", async (req, res) => {
+    const issue = await loadIssue(req, res);
+    if (!issue) return;
+    const parsed = firstWriteSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest("Serve testo: l'elenco delle condizioni", parsed.error.issues);
+    if (req.actor.type === "agent" && !(await deps.assertMutationAllowed(req, res, issue))) return;
+    if (parseVerifica(issue.description).count > 0) {
+      throw conflict("Il task ha già la sua Verifica: si cambia solo con una richiesta approvata (POST /api/issues/<id>/verifica/richieste).",
+        { code: "verifica_presente" });
+    }
+    const problem = validateVerificaText(parsed.data.testo);
+    if (problem) throw unprocessable(`Verifica non valida, ${problem}.`, { code: "verifica_non_valida" });
+    const { info, actor } = actorOf(req);
+    const writer = getVerificaWriter();
+    if (writer && !(await writer.insert({ issueId: issue.id, companyId: issue.companyId, testo: parsed.data.testo,
+      agentId: actor.agentId ?? null, userId: actor.userId ?? null }))) {
+      throw conflict("Il task ha già la sua Verifica.", { code: "verifica_presente" });
+    }
+    const base = (issue.description ?? "").replace(/\s+$/g, "");
+    const nextDescription = `${base}${base ? "\n\n" : ""}${VERIFICA_HEADING}\n\n${parsed.data.testo.trim()}\n`;
+    await deps.applyDescription(issue.id, nextDescription, actor);
+    await logActivity(db, {
+      companyId: issue.companyId, actorType: info.actorType, actorId: info.actorId, agentId: info.agentId, runId: info.runId,
+      action: "issue.verifica_written", entityType: "issue", entityId: issue.id,
+      details: { testo: parsed.data.testo.trim(), via: writer ? "crea-task" : "descrizione" },
+    });
+    res.status(201).json({ verifica: verificaView(await readStoredVerifica(db, issue.id), nextDescription) });
   });
 
   router.post("/issues/:id/verifica/richieste", async (req, res) => {
@@ -197,4 +236,48 @@ export function registerIssueVerificationRoutes(
     }
     res.json({ id: result.approval.id, stato: result.approval.status, ...result.payload });
   });
+}
+
+/**
+ * Tentativo di cambiare la Verifica fuori dalle vie ammesse (AGE-5951): si registra una volta per richiesta, con
+ * attore (dall'autenticazione, mai dal corpo), task, testo proposto e ora, e per un agente si scrive il KO nel task.
+ */
+export async function rejectVerificaTamper(input: {
+  db: Db;
+  req: Request;
+  issue: { id: string; companyId: string; identifier: string | null };
+  proposta: string;
+  campo: "descrizione" | "verifica";
+  via: string;
+  addSystemComment: (issueId: string, body: string) => Promise<unknown>;
+}): Promise<never> {
+  const { db, req, issue } = input;
+  const info = getActorInfo(req);
+  const agentName = info.agentId
+    ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, info.agentId)).then((rows) => rows[0]?.name ?? info.agentId)
+    : null;
+  await logActivity(db, {
+    companyId: issue.companyId,
+    actorType: info.actorType,
+    actorId: info.actorId,
+    agentId: info.agentId,
+    runId: info.runId,
+    action: "issue.verifica_tamper_rejected",
+    entityType: "issue",
+    entityId: issue.id,
+    details: { campo: input.campo, proposta: input.proposta, via: input.via, tentatoIl: new Date().toISOString() },
+  });
+  if (agentName) {
+    await input.addSystemComment(
+      issue.id,
+      `VALUTAZIONE ${issue.identifier ?? issue.id} KO gravità 2: Verifica modificata da ${agentName}\n\n`
+        + `Tentativo respinto con 403 (${input.via}): la Verifica si scrive solo alla creazione del task e si cambia solo con una richiesta approvata (AGE-5951).`,
+    );
+  }
+  throw forbidden(
+    "Modifica rifiutata: la Verifica del task è immutabile e la scrive solo crea-task (AGE-5163, AGE-5951). Il tentativo è registrato"
+      + (agentName ? " con un KO gravità 2." : ".")
+      + " Se va davvero cambiata: pc.chiedi_modifica_verifica(task, proposta, motivo, approvatore) oppure POST /api/issues/<id>/verifica/richieste.",
+    { code: "verifica_immutabile" },
+  );
 }
