@@ -2332,6 +2332,13 @@
       "when": 1793370164505,
       "tag": "0334_run_lookup_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 335,
+      "version": "7",
+      "when": 1793370224505,
+      "tag": "0335_issue_verifica_separata",
+      "breakpoints": true
     }
   ]
 }
