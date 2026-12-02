@@ -26,7 +26,7 @@ import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@papercli
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
 import { assertVerificaOnCreate, assertVerificaOnUpdate, parseVerifica } from "./issue-verification.js";
-import { getVerificaWriter, withAuthoritativeVerifica } from "./verifica-store.js";
+import { withAuthoritativeVerifica, writeFirstVerifica } from "./verifica-store.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -10672,6 +10672,18 @@ export function issueService(db: Db) {
             sourceTrust: issue.sourceTrust,
           });
         }
+        // Verifica separata (AGE-5951): la scrive crea-task con la sua connessione esclusiva, per ultima prima del
+        // commit. Se non riesce l'errore annulla la transazione: nessun task senza la sua Verifica autorevole.
+        const verifica = parseVerifica(issue.description);
+        if (verifica.count === 1 && verifica.text) {
+          await writeFirstVerifica({
+            issueId: issue.id,
+            companyId,
+            testo: verifica.text,
+            agentId: issueData.createdByAgentId ?? null,
+            userId: issueData.createdByUserId ?? null,
+          });
+        }
         const [enriched] = await withIssueLabels(tx, [issue]);
         const [withRelations] = await withIssueRelationSummaries(
           companyId,
@@ -10681,21 +10693,6 @@ export function issueService(db: Db) {
         return withRelations;
       };
       const created = dbOrTx === db ? await db.transaction(persist) : await persist(dbOrTx as DbTransaction);
-      // Verifica separata (AGE-5951): la scrive crea-task con la sua connessione esclusiva. Se non riesce, resta la
-      // sezione nella descrizione, protetta dalla regola di AGE-5163.
-      const verificaWriter = getVerificaWriter();
-      const verifica = parseVerifica(created.description);
-      if (verificaWriter && verifica.count === 1 && verifica.text) {
-        await verificaWriter
-          .insert({
-            issueId: created.id,
-            companyId,
-            testo: verifica.text,
-            agentId: issueData.createdByAgentId ?? null,
-            userId: issueData.createdByUserId ?? null,
-          })
-          .catch((error) => logger.error({ err: error, issueId: created.id }, "Verifica non scritta da crea-task"));
-      }
       return created;
     },
 
