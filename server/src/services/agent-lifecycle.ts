@@ -9,12 +9,18 @@ import { deleteAgentDependencies } from "./agent-deletion.js";
 import { prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
 import { prepareAgentHire, initializeAgentHire, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
 import { trackIdleWork } from "./task-admission.js";
+import { transferUnavailableAgentTasks } from "./unavailable-agent-tasks.js";
 
 export { scheduleAgentLifecycle } from "../modules/agent-lifecycle/index.js";
 export type { LifecycleDriver, LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 
 export function createAgentLifecycleEffects(hooks: BudgetServiceHooks = {}): lifecycle.LifecycleEffects {
   return {
+    beforeStatusChange(tx, companyId, agentId, before, after) {
+      return before !== after && (after === "paused" || after === "terminated")
+        ? transferUnavailableAgentTasks(tx, companyId, agentId).then(() => {})
+        : Promise.resolve();
+    },
     reportFailure(context, error) {
       // Only known codes are safe; provider errors can contain credentials or private data.
       const allowedCodes = new Set(["required_plugin_unavailable", "invalid_lifecycle_result", "harness_test_failed",

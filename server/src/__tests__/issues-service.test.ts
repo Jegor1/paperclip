@@ -4720,6 +4720,8 @@ describeEmbeddedPostgres("issueService blockers and dependency wake readiness", 
         blockerIssueIds: expect.arrayContaining([blockerA, blockerB]),
       }),
     ]);
+    expect(await svc.resumeReadyBlockedDependent(blockedIssueId)).toBe(true);
+    expect((await svc.getById(blockedIssueId))?.status).toBe("todo");
   });
 
   it("treats done blockers on a shared workspace as ready while a foreign issue is in-flight", async () => {

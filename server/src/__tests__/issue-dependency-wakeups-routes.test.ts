@@ -29,6 +29,7 @@ const mockIssueService = vi.hoisted(() => ({
   update: vi.fn(),
   getDependencyReadiness: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
+  resumeReadyBlockedDependent: vi.fn(async () => true),
   getWakeableParentAfterChildCompletion: vi.fn(),
   findMentionedAgents: vi.fn(async () => []),
 }));
@@ -246,6 +247,30 @@ describe("issue dependency wakeups in issue routes", () => {
         }),
       );
     });
+  });
+
+  it("keeps a dependent blocked and unwoken when its blockers are done but a human gate is pending", async () => {
+    const blocker = {
+      id: "issue-1", companyId: "company-1", identifier: "PAP-100", title: "Finish blocker", description: null,
+      status: "in_progress", priority: "medium", parentId: null, assigneeAgentId: "agent-1", assigneeUserId: null,
+      createdByAgentId: null, createdByUserId: null, executionWorkspaceId: null, labels: [], labelIds: [],
+    };
+    mockIssueService.getById.mockResolvedValue(blocker);
+    mockIssueService.update.mockResolvedValue({ ...blocker, status: "done" });
+    mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
+      { id: "issue-2", assigneeAgentId: "agent-2", blockerIssueIds: ["issue-1"] },
+    ]);
+    // The service refuses: issue-2 still waits for its board unblock owner or approval.
+    mockIssueService.resumeReadyBlockedDependent.mockResolvedValueOnce(false);
+
+    const res = await request(await createApp()).patch("/api/issues/issue-1").send({ status: "done" });
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => expect(mockIssueService.resumeReadyBlockedDependent).toHaveBeenCalledWith("issue-2"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mockWakeup).not.toHaveBeenCalledWith(
+      "agent-2",
+      expect.objectContaining({ reason: "issue_blockers_resolved" }),
+    );
   });
 
   it("wakes an assigned blocked issue when blockers are applied after the blocker is already done", async () => {

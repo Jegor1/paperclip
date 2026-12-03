@@ -74,6 +74,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
         };
         if (next === "ready") operation.resumeState = "ready";
         const status = compatibilityStatus(next, agent.status);
+        if (status !== agent.status) await effects.beforeStatusChange?.(tx as unknown as Db, agent.companyId, id, agent.status, status);
         const [updated] = await tx.update(agents).set({
           lifecycleHolds: holds, lifecycleState: next, lifecycleVersion: agent.lifecycleVersion + 1, lifecycleError: null,
           lifecycleOperation: operation, status,
