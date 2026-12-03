@@ -97,6 +97,8 @@ export async function resumeChain(input: {
   closed: { id: string; identifier: string | null; status: string };
   targets: ChainTarget[];
   agentStatus: (agentId: string) => Promise<string | null>;
+  isReady: (issueId: string) => Promise<boolean>;
+  setTodo: (issueId: string) => Promise<boolean>;
   addComment: (issueId: string, body: string) => Promise<{ id: string } | null>;
   onError?: (issueId: string, err: unknown) => void;
 }): Promise<Array<{ issueId: string; agentId: string; commentId: string | null; motivo: ChainTarget["motivo"] }>> {
@@ -107,6 +109,13 @@ export async function resumeChain(input: {
     if (visti.has(t.id) || t.id === input.closed.id) continue;
     visti.add(t.id);
     try {
+      // The first closed blocker is not enough when a task has several blockers.
+      // Move the task before emitting its wake, so the assignee can check it out.
+      if (t.motivo === "bloccante" && t.status === "blocked" && input.closed.status === "done") {
+        if (!(await input.isReady(t.id))) continue;
+        if (!(await input.setTodo(t.id))) continue;
+        t.status = "todo";
+      }
       const stato = t.assigneeAgentId ? await input.agentStatus(t.assigneeAgentId) : null;
       const azione = decideChainAction(t, stato, input.closed.status);
       if (!azione.comment) continue;

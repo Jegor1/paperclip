@@ -16657,6 +16657,7 @@ export function issueRoutes(
         if (becameDone) {
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
           for (const dependent of dependents) {
+            if (!(await svc.resumeReadyBlockedDependent(dependent.id))) continue;
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
               dependentIssueId: dependent.id,
@@ -16821,6 +16822,11 @@ export function issueRoutes(
               onError: (failedId, err) => logger.warn({ err, issueId: failedId }, "chain resume failed for one task"),
               targets,
               agentStatus: async (agentId) => statuses.get(agentId) ?? null,
+              isReady: async (issueId) => {
+                const readiness = await svc.getDependencyReadiness(issueId);
+                return readiness.isDependencyReady && readiness.blockerIssueIds.length > 0;
+              },
+              setTodo: (issueId) => svc.resumeReadyBlockedDependent(issueId),
               addComment: (issueId, body) =>
                 svc.addComment(issueId, body, {}, { authorType: "system" }),
             });
@@ -20359,6 +20365,7 @@ export function issueRoutes(
             currentIssue.id,
           );
           for (const dependent of dependents) {
+            if (!(await svc.resumeReadyBlockedDependent(dependent.id))) continue;
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
               dependentIssueId: dependent.id,

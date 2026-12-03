@@ -29,6 +29,7 @@ import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { pluginEnvironmentRequiresAgent, pluginForAgentEnvironment } from "./plugin-environment-driver.js";
 import { isProviderApiSetupDraft } from "./native-runtime/provider-api-placement.js";
+import { transferUnavailableAgentTasks } from "./unavailable-agent-tasks.js";
 
 export { scheduleAgentLifecycle, processAgentLifecycle } from "../modules/agent-lifecycle/index.js";
 export type { LifecycleDriver, LifecycleAgent } from "../modules/agent-lifecycle/index.js";
@@ -58,6 +59,9 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
       await notifyMuseContactVerification(tx, { companyId, agentId });
     },
     async beforeStatusChange(tx, companyId, agentId, before, after) {
+      if (before !== after && (after === "paused" || after === "terminated")) {
+        await transferUnavailableAgentTasks(tx, companyId, agentId);
+      }
       await notifyAttentionRetentionWork(tx, { companyId });
       if (before !== after) {
         await notifyStrandedAgentStatus(tx, { companyId, agentId });
