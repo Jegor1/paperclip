@@ -23,6 +23,14 @@ export const requestApprovalRevisionSchema = z.object({
 
 export type RequestApprovalRevision = z.infer<typeof requestApprovalRevisionSchema>;
 
+export const APPROVAL_WITHDRAW_REASON_MIN_LENGTH = 30;
+
+export const withdrawApprovalSchema = z.object({
+  reason: z.string().trim().min(APPROVAL_WITHDRAW_REASON_MIN_LENGTH),
+});
+
+export type WithdrawApproval = z.infer<typeof withdrawApprovalSchema>;
+
 export const resubmitApprovalSchema = z.object({
   payload: z.record(z.string(), z.unknown()).optional(),
 });
