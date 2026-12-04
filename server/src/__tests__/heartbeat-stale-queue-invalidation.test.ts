@@ -997,6 +997,53 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect(countExecuteCallsForRun(run!.id)).toBe(1);
   });
 
+  it("skips a manual wake without a task when the agent requires one and has none", async () => {
+    const { agentId } = await seedCompanyAndAgent({
+      heartbeatConfig: {
+        wakeOnDemand: true,
+        requireTaskForWake: true,
+      },
+    });
+
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "restart after outage",
+    });
+
+    expect(run).toBeNull();
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    const [wakeup] = await db
+      .select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakeup).toMatchObject({ status: "skipped", reason: "heartbeat.no_assigned_task" });
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)).toHaveLength(0);
+  });
+
+  it("starts a manual wake without a task on the agent's first assigned issue", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent({
+      heartbeatConfig: {
+        wakeOnDemand: true,
+        requireTaskForWake: true,
+      },
+    });
+    const todoIssueId = randomUUID();
+    const activeIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: todoIssueId, companyId, title: "Queued work", status: "todo", priority: "critical", assigneeAgentId: agentId },
+      { id: activeIssueId, companyId, title: "Work in progress", status: "in_progress", priority: "low", assigneeAgentId: agentId },
+    ]);
+
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+    });
+
+    expect(run).not.toBeNull();
+    expect(run!.contextSnapshot).toMatchObject({ issueId: activeIssueId, redirectedFromTaskLessWake: true });
+  });
+
   it("allows legacy generic timer wakes by default when no skip policy is set", async () => {
     const { agentId } = await seedCompanyAndAgent({
       heartbeatConfig: {
