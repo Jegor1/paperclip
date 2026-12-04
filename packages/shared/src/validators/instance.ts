@@ -16,6 +16,10 @@ function presetSchema<T extends readonly number[]>(presets: T, label: string) {
   );
 }
 
+export const MIN_GLOBAL_RUNNING_RUNS = 1;
+export const MAX_GLOBAL_RUNNING_RUNS = 64;
+export const DEFAULT_GLOBAL_RUNNING_RUNS = 12;
+
 export const backupRetentionPolicySchema = z.object({
   dailyDays: presetSchema(DAILY_RETENTION_PRESETS, "dailyDays").default(DEFAULT_BACKUP_RETENTION.dailyDays),
   weeklyWeeks: presetSchema(WEEKLY_RETENTION_PRESETS, "weeklyWeeks").default(DEFAULT_BACKUP_RETENTION.weeklyWeeks),
@@ -28,6 +32,14 @@ export const instanceGeneralSettingsSchema = z.object({
     DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
   ),
   backupRetention: backupRetentionPolicySchema.default(DEFAULT_BACKUP_RETENTION),
+  // Instance-wide cap on heartbeat runs in "running" across every agent and
+  // server process sharing the database. Per-agent limits still apply.
+  maxGlobalRunningRuns: z
+    .number()
+    .int()
+    .min(MIN_GLOBAL_RUNNING_RUNS)
+    .max(MAX_GLOBAL_RUNNING_RUNS)
+    .default(DEFAULT_GLOBAL_RUNNING_RUNS),
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),

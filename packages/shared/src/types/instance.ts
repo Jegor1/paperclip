@@ -33,6 +33,11 @@ export interface InstanceGeneralSettings {
   feedbackDataSharingPreference: FeedbackDataSharingPreference;
   backupRetention: BackupRetentionPolicy;
   /**
+   * Instance-wide cap (1..64, default 12) on heartbeat runs in "running"
+   * across all agents and server processes sharing the database.
+   */
+  maxGlobalRunningRuns: number;
+  /**
    * Execution policy. Absent/`"any"` = unrestricted; `"kubernetes"` forces the
    * Kubernetes sandbox provider and denies local/ssh execution.
    */

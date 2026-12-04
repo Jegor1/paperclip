@@ -1,6 +1,7 @@
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
+import { acquireGlobalRunAdmission } from "../heartbeat/global-run-admission.js";
 import { claimNativeReviewExecutionLock, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
 /** The run, wake, and issue lock form one reviewer admission claim. */
@@ -33,6 +34,9 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
     )).for("update");
     if (!run || run.status !== "queued" || run.wakeupRequestId !== input.run.wakeupRequestId) return null;
     if ((run.contextSnapshot as Record<string, unknown> | null)?.issueId !== issueId) return null;
+    // Same instance-wide admission as ordinary claims, taken before the
+    // execution lock is written so a refusal leaves nothing to roll back.
+    if (!(await acquireGlobalRunAdmission(tx as unknown as Db)).admitted) return null;
     const locked = await claimNativeReviewExecutionLock(tx as unknown as Db, {
       companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
       contextSnapshot: context, agentNameKey: input.agentNameKey, claimedAt: input.claimedAt,
