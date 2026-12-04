@@ -29,3 +29,9 @@
 ## Analyze
 - Lock preso per ultimo, dopo i lock di riga già tenuti dalla transazione di claim; dopo il lock si scrivono solo righe già bloccate: niente ordine inverso fra transazioni di ammissione.
 - Il lock vive fino al commit della breve transazione di claim; `executeRun` parte dopo il commit.
+
+## Revisione QA (KO del 2026-12-04, commit 90a97f4)
+
+1. Impostazioni: la pagina General mostra «Global running runs limit» con il valore corrente, campo 1..64 e Salva (disattivato fuori intervallo); test UI in `InstanceGeneralSettings.test.tsx`.
+2. Scansione della coda: le teste per agente si leggono in SQL con `GROUP BY agente, priorità` e `min(created_at)`, escludendo in SQL gli agenti che non hanno potuto fare claim. Le righe sono limitate da agenti × priorità, non dal backlog. Il risultato è identico al calcolo precedente: dentro un gruppo la run più vecchia ha sempre il rango migliore. Test di regressione: 1.001 queued di un agente saturo + 1 queued di un agente libero → partono entrambi.
+3. Corpo della PR senza firma.

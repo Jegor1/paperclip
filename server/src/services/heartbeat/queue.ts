@@ -342,7 +342,6 @@ function readNonEmptyString(value: unknown): string | null {
 
 /** Queue admission and dispatch share the service lifecycle callbacks and execution ownership. */
 const GLOBAL_QUEUE_STARVATION_MS = 15 * 60_000;
-const GLOBAL_QUEUE_SCAN_LIMIT = 1000;
 const GLOBAL_PROMOTION_MAX_ROUNDS = 128;
 
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
@@ -1924,11 +1923,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // ahead of any priority, and one claim per agent per round.
   async function readGlobalQueueHeads(excluded: ReadonlySet<string> = new Set()) {
     const cutoff = await getWorktreeExecutionCutoff();
+    // One row per (agent, issue priority) with its oldest queued run: the oldest
+    // run of a group always ranks best inside it, so this is exact and bounded by
+    // agents x priorities, never by backlog size. Agents that could not claim are
+    // filtered in SQL so a large backlog of theirs cannot hide eligible agents.
+    const excludedIds = [...excluded];
     const rows = await db
       .select({
         agentId: heartbeatRuns.agentId,
-        createdAt: heartbeatRuns.createdAt,
         priority: issues.priority,
+        createdAt: sql<Date | string>`min(${heartbeatRuns.createdAt})`,
       })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
@@ -1937,14 +1941,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(heartbeatRuns.status, "queued"),
         eq(companies.status, "active"),
         cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+        excludedIds.length > 0 ? notInArray(heartbeatRuns.agentId, excludedIds) : undefined,
       ))
-      .orderBy(asc(heartbeatRuns.createdAt))
-      .limit(GLOBAL_QUEUE_SCAN_LIMIT);
+      .groupBy(heartbeatRuns.agentId, issues.priority);
     const now = Date.now();
     const best = new Map<string, { rank: number; createdAt: number }>();
     for (const row of rows) {
-      if (excluded.has(row.agentId)) continue;
-      const createdAt = row.createdAt.getTime();
+      const createdAt = new Date(row.createdAt).getTime();
       const rank = now - createdAt >= GLOBAL_QUEUE_STARVATION_MS ? -1 : issueRunPriorityRank(row.priority);
       const current = best.get(row.agentId);
       if (!current || rank < current.rank || (rank === current.rank && createdAt < current.createdAt)) {

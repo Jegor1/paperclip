@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -231,6 +231,57 @@ describeEmbeddedPostgres("heartbeat global run limit (AGE-6398)", () => {
     expect(after.succeeded).toBe(1);
     expect(await runStatus(seeded[12]!.runId)).toBe("running");
     for (const { runId } of seeded.slice(13)) expect(await runStatus(runId)).toBe("queued");
+  }, 60_000);
+
+  it("reaches an eligible agent behind a backlog of more than 1,000 runs of a saturated agent", async () => {
+    await setGlobalLimit(5);
+    const base = Date.now() - 120_000;
+    const backlog = await insertAgentWithQueuedRun(0, new Date(base));
+    const extraWakeups: (typeof agentWakeupRequests.$inferInsert)[] = [];
+    const extraRuns: (typeof heartbeatRuns.$inferInsert)[] = [];
+    for (let index = 1; index <= 1000; index += 1) {
+      const runId = randomUUID();
+      const wakeupRequestId = randomUUID();
+      extraWakeups.push({
+        id: wakeupRequestId,
+        companyId: backlog.companyId,
+        agentId: backlog.agentId,
+        source: "on_demand",
+        triggerDetail: "manual",
+        status: "queued",
+        runId,
+        requestedByActorType: "user",
+        requestedByActorId: "board-user",
+        payload: { manualUserWake: true },
+      });
+      extraRuns.push({
+        id: runId,
+        companyId: backlog.companyId,
+        agentId: backlog.agentId,
+        invocationSource: "on_demand",
+        triggerDetail: "manual",
+        status: "queued",
+        wakeupRequestId,
+        createdAt: new Date(base + index),
+      });
+    }
+    await db.insert(agentWakeupRequests).values(extraWakeups);
+    await db.insert(heartbeatRuns).values(extraRuns);
+    const eligible = await insertAgentWithQueuedRun(1, new Date(base + 60_000));
+
+    await heartbeat.resumeQueuedRuns();
+    await waitFor(async () => gates.size === 2);
+    const counts = await statusCounts();
+    report("backlog_over_1000", { running: counts.running ?? 0, queued: counts.queued ?? 0, limit: 5 });
+    expect(await runStatus(backlog.runId)).toBe("running");
+    expect(await runStatus(eligible.runId)).toBe("running");
+    expect(counts.running).toBe(2);
+    expect(counts.queued).toBe(1000);
+    // Teardown drains executions; keep it from running the whole backlog.
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "cancelled" })
+      .where(and(eq(heartbeatRuns.agentId, backlog.agentId), eq(heartbeatRuns.status, "queued")));
   }, 60_000);
 
   it("keeps the cap across two server instances sharing the database", async () => {
