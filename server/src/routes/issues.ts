@@ -6,6 +6,7 @@ import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.j
 import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
+import { verificationApproverWork } from "../services/verification-approver-work.js";
 import { assertCancelReason, assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
@@ -3460,6 +3461,11 @@ export function issueRoutes(
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
     stalledReviewDecisionEnqueueWakeup?: (
+      agentId: string,
+      options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
+    ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
+    /** risveglio dell'approvatore di una richiesta di verifica (AGE-6371); nei test si sostituisce */
+    verificationApproverWakeup?: (
       agentId: string,
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
@@ -11191,6 +11197,14 @@ export function issueRoutes(
       svc.update(issueId, { description, actorAgentId: actor.agentId ?? null, actorUserId: actor.userId ?? null }),
     addComment: (issueId, body, actor) => svc.addComment(issueId, body, actor),
     wakeup: (agentId, options) => heartbeat.wakeup(agentId, options as any),
+    approverWork: verificationApproverWork(db, {
+      issues: svc as any,
+      wakeup: (agentId, options) => (opts.verificationApproverWakeup ?? heartbeat.wakeup)(agentId, options as any),
+    }),
+    closeIssue: async (issueId, comment) => {
+      await svc.addComment(issueId, comment, {}, { authorType: "system" });
+      await svc.update(issueId, { status: "done" });
+    },
   });
 
   router.post("/issues/:id/documents/:key/lock", async (req, res) => {
