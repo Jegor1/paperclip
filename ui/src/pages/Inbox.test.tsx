@@ -562,7 +562,7 @@ describe("Inbox toolbar", () => {
     apiMocks.approvalsList.mockResolvedValue([
       createApproval({
         id: "vc-1",
-        type: "verification_change",
+        type: "verification_change" as Approval["type"],
         requestedByAgentId: null,
         payload: {
           issueId: "issue-42",

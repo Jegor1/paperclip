@@ -1,7 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
+import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine, VERIFICATION_CHANGE_APPROVAL_TYPE } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { VerificationChangeApproval } from "../components/VerificationChangeApproval";
@@ -461,7 +461,7 @@ function ApprovalInboxRow({
   const Icon = typeIcon[approval.type] ?? defaultTypeIcon;
   const label = approvalLabel(approval.type, approval.payload as Record<string, unknown> | null);
   // Le modifiche della Verifica si decidono solo dal dettaglio, con motivazione (AGE-6372).
-  const isVerificationChange = approval.type === "verification_change";
+  const isVerificationChange = (approval.type as string) === VERIFICATION_CHANGE_APPROVAL_TYPE;
   const showResolutionButtons =
     approval.type !== "budget_override_required" &&
     !isVerificationChange &&
