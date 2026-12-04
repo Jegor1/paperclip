@@ -5,6 +5,7 @@ import { notFound } from "../errors.js";
 import { budgetService } from "./budgets.js";
 import { executionIssueCondition } from "./issue-visibility.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { boardApprovalQueueCondition } from "../lib/board-approval-queue.js";
 
 const DASHBOARD_RUN_ACTIVITY_DAYS = 14;
 
@@ -53,7 +54,7 @@ export function dashboardService(db: Db) {
       const pendingApprovals = await retryIdempotentDatabaseOperation(() => db
         .select({ count: sql<number>`count(*)` })
         .from(approvals)
-        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending")))
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), boardApprovalQueueCondition()))
         .then((rows) => Number(rows[0]?.count ?? 0)));
 
       const agentCounts: Record<string, number> = {

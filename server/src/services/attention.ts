@@ -26,7 +26,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
-import { deriveProjectUrlKey } from "@paperclipai/shared";
+import { deriveProjectUrlKey, VERIFICATION_CHANGE_APPROVAL_TYPE } from "@paperclipai/shared";
 import type {
   AttentionDecisionVerb,
   AttentionFeed,
@@ -59,6 +59,7 @@ import { executionIssueCondition } from "./issue-visibility.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import { boardApprovalQueueCondition } from "../lib/board-approval-queue.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { decisionQueueService } from "./decision-queues.js";
@@ -1140,7 +1141,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           updatedAt: approvals.updatedAt,
         })
         .from(approvals)
-        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending")))
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), boardApprovalQueueCondition()))
         .orderBy(desc(approvals.updatedAt), desc(approvals.id));
 
       const pendingApprovalIds = pendingApprovals.map((approval) => approval.id);
@@ -1189,12 +1190,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             },
           },
           whyNow: "Approval is pending a board decision.",
-          decisionVerbs: decisionVerbs(
-            { id: "approve", label: "Approve", description: "Approve the request." },
-            { id: "reject", label: "Reject", description: "Reject the request." },
-            { id: "request_revision", label: "Request revision", description: "Send the request back for changes." },
-          ),
-          inlineResolvable: approval.type !== "request_board_approval",
+          // Le modifiche della Verifica si decidono solo dal dettaglio, con motivazione (AGE-6372).
+          decisionVerbs: approval.type === VERIFICATION_CHANGE_APPROVAL_TYPE
+            ? []
+            : decisionVerbs(
+              { id: "approve", label: "Approve", description: "Approve the request." },
+              { id: "reject", label: "Reject", description: "Reject the request." },
+              { id: "request_revision", label: "Request revision", description: "Send the request back for changes." },
+            ),
+          inlineResolvable: approval.type !== "request_board_approval" && approval.type !== VERIFICATION_CHANGE_APPROVAL_TYPE,
           entryRule: "approvals.status = 'pending'",
           exitRule: "Approval leaves pending status.",
           dedupKey,
@@ -1655,6 +1659,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             eq(approvals.companyId, companyId),
             inArray(issueApprovals.issueId, reviewIssueIds),
             eq(approvals.status, "pending"),
+            boardApprovalQueueCondition(),
           ));
       const pendingApprovalByIssueId = new Map(pendingReviewApprovalRows.map((row) => [row.issueId, row.approvalId]));
       const [reviewAttentionByIssueId, reviewIssueMap, reviewImageMap] = await Promise.all([
