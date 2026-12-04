@@ -226,6 +226,36 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     await request(app).post(`/api/issues/${issue.id}/verifica`).send({ testo: "- un'altra condizione lunga abbastanza" }).expect(409);
   });
 
+  it("PATCH done chiude un task storico senza Verifica solo con PROVA verificabili", async () => {
+    const { companyId, agentId, runId, app } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Storico", status: "todo", priority: "medium",
+      description: "Controllare la versione e documentare il risultato.", assigneeAgentId: agentId,
+      createdAt: new Date("2026-11-24T23:59:59.999Z") });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
+    const res = await request(app).patch(`/api/issues/${issueId}`).send({ status: "done",
+      comment: "PROVA 1: `curl versione.php` risponde 0.4.8 e il risultato è in docs/verifica-task.md" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.status).toBe("done");
+    expect(await storedRows(issueId)).toHaveLength(0);
+  });
+
+  it("PATCH done rifiuta prove assenti, negative o duplicate e task nuovi senza Verifica", async () => {
+    const { companyId, agentId, runId, app } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Storico senza prove", status: "todo", priority: "medium",
+      description: "Controllare la versione e documentare il risultato.", assigneeAgentId: agentId,
+      createdAt: new Date("2026-11-24T23:59:59.999Z") });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
+    const url = `/api/issues/${issueId}`;
+    await request(app).patch(url).send({ status: "done" }).expect(422);
+    await request(app).patch(url).send({ status: "done", comment: "PROVA 1: `curl versione.php` fallito con errore 500 sul server" }).expect(422);
+    const proof = "PROVA 1: `curl versione.php` risponde 0.4.8 e il risultato è in docs/verifica-task.md";
+    await request(app).patch(url).send({ status: "done", comment: `${proof}\n${proof}` }).expect(422);
+    await db.update(issues).set({ createdAt: new Date("2026-11-25T00:00:00.000Z") }).where(eq(issues.id, issueId));
+    await request(app).patch(url).send({ status: "done", comment: proof }).expect(422);
+  });
+
   it("la modifica approvata passa dalla connessione esclusiva e lascia la revisione", async () => {
     const { issue, board } = await seed();
     const nuova = "- versione.php risponde 0.4.9 per macOS e Windows\n- il test X passa e fallisce sul codice di prima";
