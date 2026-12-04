@@ -95,18 +95,10 @@ describe("approval withdraw route", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.status).toBe("cancelled");
     expect(res.body.decidedByUserId).toBeNull();
-    expect(mockApprovalService.withdraw).toHaveBeenCalledWith("approval-1", "agent-requester", reason);
-    expect(mockLogActivity).toHaveBeenCalledTimes(1);
-    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      companyId: "company-1",
-      actorType: "agent",
-      actorId: "agent-requester",
-      agentId: "agent-requester",
-      action: "approval.withdrawn",
-      entityType: "approval",
-      entityId: "approval-1",
-      details: expect.objectContaining({ type: "request_board_approval", reason }),
-    }));
+    // The audit is written by svc.withdraw in the same transaction as the
+    // status change (see approval-withdraw-persistence.test.ts).
+    expect(mockApprovalService.withdraw).toHaveBeenCalledWith("approval-1", "agent-requester", reason, "run-1");
+    expect(mockLogActivity).not.toHaveBeenCalled();
   });
 
   it("rejects a withdraw from a different agent and leaves the approval untouched", async () => {

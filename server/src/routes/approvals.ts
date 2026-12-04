@@ -502,7 +502,7 @@ export function approvalRoutes(
 
     const agentId = req.actor.agentId;
     const reason = req.body.reason as string;
-    const approval = await svc.withdraw(id, agentId, reason);
+    const approval = await svc.withdraw(id, agentId, reason, req.actor.runId ?? null);
     if (!approval) {
       const current = await svc.getById(id);
       if (current?.status === "cancelled") {
@@ -512,18 +512,6 @@ export function approvalRoutes(
       res.status(409).json({ error: `Approval is ${current?.status ?? "missing"} and can no longer be withdrawn` });
       return;
     }
-
-    await logActivity(db, {
-      companyId: approval.companyId,
-      actorType: "agent",
-      actorId: agentId,
-      agentId,
-      runId: req.actor.runId ?? null,
-      action: "approval.withdrawn",
-      entityType: "approval",
-      entityId: approval.id,
-      details: { type: approval.type, reason },
-    });
 
     res.json(redactApprovalPayload(approval));
   });
