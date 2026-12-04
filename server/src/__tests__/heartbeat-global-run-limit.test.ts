@@ -26,9 +26,10 @@ import { claimQueuedNativeReviewRun } from "../services/native-runtime/native-re
 // Each execution parks until the test releases it, so claimed runs stay
 // "running" and occupy a global slot.
 const gates = vi.hoisted(() => new Map<string, () => void>());
+const parking = vi.hoisted(() => ({ enabled: true }));
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async (ctx: { runId: string }) => {
-    await new Promise<void>((resolve) => gates.set(ctx.runId, resolve));
+    if (parking.enabled) await new Promise<void>((resolve) => gates.set(ctx.runId, resolve));
     return {
       exitCode: 0,
       signal: null,
@@ -88,9 +89,12 @@ describeEmbeddedPostgres("heartbeat global run limit (AGE-6398)", () => {
   }, 60_000);
 
   afterEach(async () => {
+    // Runs promoted while draining must not park again.
+    parking.enabled = false;
     for (const release of gates.values()) release();
     gates.clear();
     await heartbeat.drainActiveRunExecutions();
+    parking.enabled = true;
     mockAdapterExecute.mockClear();
     runningProcesses.clear();
     await db.execute(sql`truncate table ${companies} cascade`);
@@ -213,6 +217,8 @@ describeEmbeddedPostgres("heartbeat global run limit (AGE-6398)", () => {
     report("release", { runId: redact(released) });
     gates.get(released)!();
     await waitFor(async () => (await runStatus(released)) === "succeeded" && gates.size === 13);
+    // Give any spurious second promotion time to show up.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     const after = await statusCounts();
     report("after_release", {
       running: after.running ?? 0,
@@ -241,6 +247,7 @@ describeEmbeddedPostgres("heartbeat global run limit (AGE-6398)", () => {
       expect(counts.running).toBe(4);
       expect(counts.queued).toBe(6);
     } finally {
+      parking.enabled = false;
       for (const release of gates.values()) release();
       await other.drainActiveRunExecutions();
     }
@@ -258,6 +265,8 @@ describeEmbeddedPostgres("heartbeat global run limit (AGE-6398)", () => {
     report("restart", { running: counts.running ?? 0, queued: counts.queued ?? 0, limit: 3 });
     expect(counts.running).toBe(3);
     expect(counts.queued).toBe(2);
+    parking.enabled = false;
+    for (const release of gates.values()) release();
     await restarted.drainActiveRunExecutions();
   }, 60_000);
 
