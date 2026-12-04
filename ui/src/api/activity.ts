@@ -9,7 +9,11 @@ export interface RunForIssue {
   runtimeMode?: "legacy" | "native";
   status: string;
   agentId: string;
+  agentName?: string;
   adapterType: string;
+  provider?: string | null;
+  model?: string | null;
+  taskPhase?: "development" | "review" | "qa" | "release" | null;
   startedAt: string | null;
   finishedAt: string | null;
   createdAt: string;

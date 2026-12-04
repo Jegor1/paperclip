@@ -57,6 +57,7 @@ import {
   resolvePaperclipRunnerNativeProviderInput,
 } from "../native-runtime/provider-profile.js";
 import { readRemoteCodexModelCliVersion } from "../native-runtime/codex-model-fallback.js";
+import { runModelSnapshot } from "./run-model-snapshot.js";
 import {
   describeRunnerdNativeSessionBackend,
   parseNativeExecutionInput,
@@ -910,6 +911,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         .update(heartbeatRuns)
         .set({
           runtimeMode: "native",
+          ...(!lockedRun.runtimeModeResolvedAt ? runModelSnapshot({
+            adapterType: agent.adapterType,
+            agentRole: agent.role,
+            config: runtimeConfig,
+            nativeProvider: nativeExecution!.provider,
+            executionState: issueContext?.executionState,
+            context,
+          }) : {}),
           runtimeModeResolverVersion:
             lockedRun.runtimeModeResolverVersion ??
             nativeRuntimeResolution.resolverVersion,
@@ -1033,6 +1042,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       .update(heartbeatRuns)
       .set({
         runtimeMode: "legacy",
+        ...(!run.runtimeModeResolvedAt ? runModelSnapshot({
+          adapterType: agent.adapterType,
+          agentRole: agent.role,
+          config: runtimeConfig,
+          executionState: issueContext?.executionState,
+          context,
+        }) : {}),
         runtimeModeResolverVersion:
           nativeRuntimeResolution.resolverVersion,
         runtimeModeReason: nativeRuntimeResolution.reason,
