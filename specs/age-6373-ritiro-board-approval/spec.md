@@ -31,3 +31,9 @@ Serve un ritiro da parte del richiedente originale, motivato e tracciato, che ch
 Copre le due condizioni di Verifica del task: test 1 (chiusura con motivazione ≥30 e audit al richiedente)
 e test 2 (altro agente respinto, `withdraw` non chiamato, nessun audit).
 Nessuna migrazione: lo stato `cancelled` esiste già in `APPROVAL_STATUSES`.
+
+## Revisione dopo KO QA (4/12)
+
+- Ritiro e audit `approval.withdrawn` stanno nella stessa transazione in `approvalRecords.withdraw`; l'evento live si pubblica dopo il commit. Se l'audit fallisce la richiesta resta `pending` e un nuovo ritiro la chiude con audit.
+- `requestRevision` aggiorna solo se `status = pending`; a zero righe risponde 422 e non sovrascrive un ritiro concorrente.
+- Test di persistenza su Postgres embedded: `server/src/__tests__/approval-withdraw-persistence.test.ts` (rossi sul commit `a4c7c10`, verdi dopo la correzione).
