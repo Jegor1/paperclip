@@ -60,7 +60,7 @@ export function ApprovalCard({
   const hasFooter = showResolutionButtons || Boolean(detailLink || onOpen);
 
   return (
-    <Card className="block border-border/70 p-4">
+    <Card className="block min-w-0 max-w-full overflow-hidden border-border/70 p-4">
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0 flex-1">
           <div className="flex items-start gap-3">
@@ -101,7 +101,7 @@ export function ApprovalCard({
         </div>
       </div>
 
-      <div className="mt-4 border-t border-border/60 pt-4">
+      <div className="mt-4 min-w-0 border-t border-border/60 pt-4">
         {isVerificationChange ? (
           <VerificationChangeApproval
             approvalId={approval.id}

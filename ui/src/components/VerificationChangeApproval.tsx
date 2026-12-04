@@ -56,7 +56,7 @@ export function VerificationChangeApproval({
   }
 
   return (
-    <div className="space-y-3 text-sm">
+    <div className="min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <span>Task</span>
         {issueId ? (
@@ -69,27 +69,27 @@ export function VerificationChangeApproval({
       </div>
       <div>
         <div className="text-xs font-medium text-foreground">Motivo</div>
-        <p className="whitespace-pre-wrap text-muted-foreground">{motivo}</p>
+        <p className="whitespace-pre-wrap break-words text-muted-foreground">{motivo}</p>
       </div>
-      <div className="grid gap-3 md:grid-cols-2">
-        <div>
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div className="min-w-0">
           <div className="text-xs font-medium text-foreground">Verifica attuale</div>
-          <pre data-testid="verifica-attuale" className="whitespace-pre-wrap rounded-md border border-border/60 bg-muted/30 p-2 text-xs">{attuale}</pre>
+          <pre data-testid="verifica-attuale" className="max-w-full overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-border/60 bg-muted/30 p-2 text-xs">{attuale}</pre>
         </div>
-        <div>
+        <div className="min-w-0">
           <div className="text-xs font-medium text-foreground">Proposta</div>
-          <pre data-testid="verifica-proposta" className="whitespace-pre-wrap rounded-md border border-border/60 bg-muted/30 p-2 text-xs">{proposta}</pre>
+          <pre data-testid="verifica-proposta" className="max-w-full overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-border/60 bg-muted/30 p-2 text-xs">{proposta}</pre>
         </div>
       </div>
       <div>
         <div className="text-xs font-medium text-foreground">Differenza</div>
-        <div className="rounded-md border border-border/60 p-2 font-mono text-xs">
+        <div className="max-w-full overflow-x-auto rounded-md border border-border/60 p-2 font-mono text-xs">
           {diff.map((line, index) => (
             <div
               key={index}
               data-diff={line.kind}
               className={cn(
-                "whitespace-pre-wrap",
+                "whitespace-pre-wrap break-words",
                 line.kind === "tolta" && "bg-red-500/10 text-red-700 line-through dark:text-red-400",
                 line.kind === "aggiunta" && "bg-green-500/10 text-green-700 dark:text-green-400",
                 line.kind === "uguale" && "text-muted-foreground",
