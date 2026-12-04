@@ -2955,6 +2955,13 @@
       "when": 1797523200000,
       "tag": "0423_global_run_admission_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 424,
+      "version": "7",
+      "when": 1797609600000,
+      "tag": "0424_run_model_snapshot",
+      "breakpoints": true
     }
   ]
 }
