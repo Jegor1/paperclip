@@ -12,6 +12,8 @@ import {
   typeLabel,
 } from "./ApprovalPayload";
 import { timeAgo } from "../lib/timeAgo";
+import { VERIFICATION_CHANGE_APPROVAL_TYPE } from "@paperclipai/shared";
+import { VerificationChangeApproval } from "./VerificationChangeApproval";
 import type { Approval, Agent } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import { Card } from "@/components/ui/card";
@@ -30,6 +32,7 @@ export function ApprovalCard({
   onApprove,
   onReject,
   onOpen,
+  onDecided,
   detailLink,
   isPending = false,
   pendingAction = null,
@@ -39,6 +42,7 @@ export function ApprovalCard({
   onApprove?: () => void;
   onReject?: () => void;
   onOpen?: () => void;
+  onDecided?: () => void;
   detailLink?: string;
   isPending?: boolean;
   pendingAction?: "approve" | "reject" | null;
@@ -47,9 +51,11 @@ export function ApprovalCard({
   const Icon = typeIcon[approval.type] ?? defaultTypeIcon;
   const kindLabel = typeLabel[approval.type] ?? approval.type;
   const subject = approvalSubject(payload);
+  const isVerificationChange = (approval.type as string) === VERIFICATION_CHANGE_APPROVAL_TYPE;
   const showResolutionButtons =
     Boolean(onApprove && onReject) &&
     approval.type !== "budget_override_required" &&
+    !isVerificationChange &&
     (approval.status === "pending" || approval.status === "revision_requested");
   const hasFooter = showResolutionButtons || Boolean(detailLink || onOpen);
 
@@ -96,11 +102,20 @@ export function ApprovalCard({
       </div>
 
       <div className="mt-4 border-t border-border/60 pt-4">
-        <ApprovalPayloadRenderer
-          type={approval.type}
-          payload={approval.payload}
-          hidePrimaryTitle={Boolean(subject)}
-        />
+        {isVerificationChange ? (
+          <VerificationChangeApproval
+            approvalId={approval.id}
+            status={approval.status}
+            payload={payload}
+            onDecided={onDecided}
+          />
+        ) : (
+          <ApprovalPayloadRenderer
+            type={approval.type}
+            payload={approval.payload}
+            hidePrimaryTitle={Boolean(subject)}
+          />
+        )}
       </div>
 
       {approval.decisionNote && (

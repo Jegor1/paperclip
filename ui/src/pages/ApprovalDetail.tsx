@@ -14,7 +14,8 @@ import { PageSkeleton } from "../components/PageSkeleton";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, ChevronRight, Sparkles } from "lucide-react";
-import type { ApprovalComment } from "@paperclipai/shared";
+import { isAgentAddressedVerificationChange, VERIFICATION_CHANGE_APPROVAL_TYPE, type ApprovalComment } from "@paperclipai/shared";
+import { VerificationChangeApproval } from "../components/VerificationChangeApproval";
 import { MarkdownBody } from "../components/MarkdownBody";
 
 export function ApprovalDetail() {
@@ -149,6 +150,8 @@ export function ApprovalDetail() {
   const linkedAgentId = typeof payload.agentId === "string" ? payload.agentId : null;
   const isActionable = approval.status === "pending" || approval.status === "revision_requested";
   const isBudgetApproval = approval.type === "budget_override_required";
+  // Modifica della Verifica: decisione dedicata con motivazione, mai approve/reject/revision generici (AGE-6372).
+  const isVerificationChange = (approval.type as string) === VERIFICATION_CHANGE_APPROVAL_TYPE;
   const TypeIcon = typeIcon[approval.type] ?? defaultTypeIcon;
   const showApprovedBanner = searchParams.get("resolved") === "approved" && approval.status === "approved";
   const primaryLinkedIssue = linkedIssues?.[0] ?? null;
@@ -220,7 +223,20 @@ export function ApprovalDetail() {
               />
             </div>
           )}
-          <ApprovalPayloadRenderer type={approval.type} payload={payload} />
+          {isVerificationChange ? (
+            <VerificationChangeApproval
+              approvalId={approval.id}
+              status={approval.status}
+              payload={payload}
+              canDecide={!isAgentAddressedVerificationChange(approval)}
+              onDecided={() => {
+                queryClient.invalidateQueries({ queryKey: queryKeys.approvals.detail(approval.id) });
+                queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(approval.companyId) });
+              }}
+            />
+          ) : (
+            <ApprovalPayloadRenderer type={approval.type} payload={payload} />
+          )}
           <button
             type="button"
             className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors mt-2"
@@ -262,7 +278,7 @@ export function ApprovalDetail() {
           </div>
         )}
         <div className="flex flex-wrap items-center gap-2">
-          {isActionable && !isBudgetApproval && (
+          {isActionable && !isBudgetApproval && !isVerificationChange && (
             <>
               <Button
                 size="sm"
@@ -287,7 +303,7 @@ export function ApprovalDetail() {
               Resolve this budget stop from the budget controls on <Link to="/costs" className="underline underline-offset-2">/costs</Link>.
             </p>
           )}
-          {approval.status === "pending" && (
+          {approval.status === "pending" && !isVerificationChange && (
             <Button
               size="sm"
               variant="outline"
@@ -297,7 +313,7 @@ export function ApprovalDetail() {
               Request revision
             </Button>
           )}
-          {approval.status === "revision_requested" && (
+          {approval.status === "revision_requested" && !isVerificationChange && (
             <Button
               size="sm"
               variant="outline"

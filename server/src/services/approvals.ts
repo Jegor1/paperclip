@@ -24,7 +24,7 @@ export function approvalRecords(db: Db) {
 
   return {
     getExistingApproval, resolveApproval,
-    list: (companyId: string, status?: string, readCondition?: SQL<boolean>) => {
+    list: (companyId: string, status?: string, readCondition?: SQL) => {
       const conditions = [eq(approvals.companyId, companyId)];
       if (status) conditions.push(eq(approvals.status, status));
       if (readCondition) conditions.push(readCondition);
