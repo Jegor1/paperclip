@@ -263,4 +263,49 @@ describeEmbeddedPostgres("Risveglio dell'approvatore delle richieste di verifica
     expect(secondo).toMatchObject({ svegliate: 0, fallite: 0 });
     expect(wakes).toHaveLength(1);
   });
+
+  it("retry dopo un risveglio riuscito: nessun altro wake, lo stato resta «svegliato»", async () => {
+    const { companyId, approverId, requester, issue } = await seed();
+    const res = await request(requester).post(`/api/issues/${issue.id}/verifica/richieste`)
+      .send({ proposta: PROPOSTA, motivo: MOTIVO, approvatoreAgentId: approverId });
+    const approvalId = res.body.id as string;
+    expect(wakes).toHaveLength(1);
+
+    for (let i = 0; i < 2; i += 1) {
+      const retry = await request(requester).post(`/api/issues/${issue.id}/verifica/richieste/${approvalId}/risveglio`).send({});
+      expect(retry.status, JSON.stringify(retry.body)).toBe(200);
+      expect(retry.body.risveglio).toMatchObject({ stato: "svegliato", tentativi: 1 });
+    }
+    expect(wakes).toHaveLength(1);
+    expect(await reviewIssues(companyId, approvalId)).toHaveLength(1);
+    expect((await approvalRow(approvalId)).payload).toMatchObject({ risveglio: { stato: "svegliato", tentativi: 1 } });
+  });
+
+  it("due ensure concorrenti: una sola richiesta, un solo task, un solo wake, stato finale «svegliato»", async () => {
+    const { companyId, requesterId, approverId, issue } = await seed();
+    const [pendente] = await db.insert(approvals).values({
+      companyId, type: "verification_change", requestedByAgentId: requesterId, status: "pending",
+      payload: {
+        issueId: issue.id, issueIdentifier: issue.identifier, attuale: VERIFICA, attualeHash: "x", proposta: PROPOSTA,
+        propostaHash: "y", motivo: MOTIVO,
+        richiedente: { agentId: requesterId, userId: null, nome: "Sviluppo Codex", vendor: ["openai"] },
+        approvatoreIndicato: { agentId: approverId, nome: "Direzione", vendor: ["anthropic"] },
+      },
+    }).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId: issue.id, approvalId: pendente!.id, linkedByAgentId: requesterId });
+    const approvalId = pendente!.id;
+    // wake lento: il secondo ensure parte mentre il primo è ancora in corso
+    const slowWakeup = async (agentId: string, options: Record<string, any>) => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return wakeup(agentId, options);
+    };
+    const work = verificationApproverWork(db, { issues: issueService(db), wakeup: slowWakeup as never });
+
+    const esiti = await Promise.all([work.ensure(approvalId), work.ensure(approvalId), work.retryPending({ now: new Date(), limit: 10 })]);
+    expect(esiti[0]?.stato === "svegliato" || esiti[1]?.stato === "svegliato").toBe(true);
+    expect(wakes).toHaveLength(1);
+    expect(await reviewIssues(companyId, approvalId)).toHaveLength(1);
+    expect(await db.select().from(issueApprovals).where(eq(issueApprovals.issueId, issue.id))).toHaveLength(1);
+    expect((await approvalRow(approvalId)).payload).toMatchObject({ risveglio: { stato: "svegliato", tentativi: 1 } });
+  });
 });

@@ -21,6 +21,10 @@ e un errore non lascia traccia.
    ripete il percorso idempotente; il giro del server (scheduler heartbeat, al massimo ogni 10 minuti) lo ripete per
    le richieste pendenti con approvatore indicato e `risveglio.stato` diverso da `svegliato` (comprese le arretrate),
    fino a 12 tentativi.
+   Ogni tentativo si riserva prima con un solo UPDATE condizionale sulla richiesta (`risveglio.stato=in_corso`,
+   `tentativi+1`): passa solo se lo stato non è `svegliato` e non c'è un altro tentativo `in_corso` da meno di 5
+   minuti. Due percorsi in parallelo svegliano una volta sola; un retry dopo `svegliato` non fa niente e ritorna lo
+   stato registrato. L'esito si scrive solo se il tentativo in corso è ancora quello riservato (QA, KO del 4/12).
 6. La decisione resta solo `POST .../richieste/:requestId/decisione` (motivazione >= 30, vendor diverso, invariato).
    Dopo la decisione il task dell'approvatore si chiude (`done`) con un commento `PROVA 1:` che cita esito e
    richiesta.
@@ -44,7 +48,8 @@ e un errore non lascia traccia.
 ## Tasks
 1. Test (rosso): richiesta da agente → task assegnato all'approvatore + wake con contesto; decisione via endpoint
    con vendor nel payload; wake che fallisce → `risveglio.stato=fallito` + attività; retry → svegliato, stesso task,
-   una sola richiesta.
+   una sola richiesta; retry ripetuto dopo `svegliato` → nessun wake in più; due `ensure` concorrenti + giro →
+   un solo task, un solo wake, stato finale `svegliato`.
 2. Servizio + rotte + scheduler (verde).
 3. Typecheck del server, suite verifica esistente, patch dist rigenerabile.
 

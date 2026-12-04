@@ -5,6 +5,8 @@
 // l'approvatore riceve UN task suo (figlio del task originale, `originId` = id della richiesta) e viene svegliato su
 // quel task, con task originale, richiesta, Verifica attuale, proposta e motivo nel contesto. L'esito del risveglio
 // resta in `approvals.payload.risveglio`; un fallimento va nel registro attività e il giro del server lo ritenta.
+// Ogni tentativo prima si riserva nella richiesta (stato «in_corso»): due percorsi in parallelo non svegliano due
+// volte, e dopo «svegliato» un nuovo tentativo non fa niente.
 // La decisione resta solo POST /api/issues/:id/verifica/richieste/:requestId/decisione.
 import { and, asc, eq, sql } from "drizzle-orm";
 import { approvals, issues, type Db } from "@paperclipai/db";
@@ -16,9 +18,11 @@ export const APPROVER_WORK_ORIGIN_KIND = "manual";
 export const APPROVER_WAKE_REASON = "verification_change_requested";
 /** tentativi di risveglio oltre i quali il giro del server smette (lo stato «fallito» resta visibile) */
 export const MAX_APPROVER_WAKE_ATTEMPTS = 12;
+/** un tentativo «in_corso» più vecchio di così è considerato interrotto (processo caduto) e si può riprendere */
+export const APPROVER_WAKE_LEASE_MS = 5 * 60_000;
 
 export type ApproverWake = {
-  stato: "svegliato" | "fallito";
+  stato: "in_corso" | "svegliato" | "fallito";
   lavoroIssueId: string | null;
   tentativi: number;
   ultimoTentativo: string;
@@ -87,17 +91,53 @@ export function verificationApproverWork(db: Db, deps: ApproverWorkDeps) {
       .then((rows) => rows[0] ?? null);
   }
 
+  /**
+   * Riserva atomica del tentativo: un solo UPDATE condizionale, quindi di due chiamate in parallelo passa una sola
+   * (l'altra trova «in_corso» e non fa niente). Niente da fare se già svegliato o se un altro tentativo è in corso
+   * da meno di APPROVER_WAKE_LEASE_MS. Ritorna il numero del tentativo riservato, o null.
+   */
+  async function reserveWake(approvalId: string, now: Date): Promise<number | null> {
+    const stato = sql`coalesce(${approvals.payload} -> 'risveglio' ->> 'stato', '')`;
+    const tentativi = sql`coalesce((${approvals.payload} -> 'risveglio' ->> 'tentativi')::int, 0)`;
+    const scadenza = new Date(now.getTime() - APPROVER_WAKE_LEASE_MS).toISOString();
+    const rows = await db
+      .update(approvals)
+      .set({
+        payload: sql`${approvals.payload} || jsonb_build_object('risveglio',
+          coalesce(${approvals.payload} -> 'risveglio', '{}'::jsonb)
+          || jsonb_build_object('stato', 'in_corso', 'tentativi', ${tentativi} + 1, 'ultimoTentativo', ${now.toISOString()}::text))`,
+        updatedAt: now,
+      })
+      .where(and(
+        eq(approvals.id, approvalId),
+        eq(approvals.status, "pending"),
+        sql`${stato} <> 'svegliato'`,
+        sql`not (${stato} = 'in_corso'
+          and (${approvals.payload} -> 'risveglio' ->> 'ultimoTentativo')::timestamptz > ${scadenza}::timestamptz)`,
+      ))
+      .returning({ payload: approvals.payload });
+    const risveglio = (rows[0]?.payload as { risveglio?: ApproverWake } | undefined)?.risveglio;
+    return risveglio ? risveglio.tentativi : null;
+  }
+
   async function saveWake(approvalId: string, risveglio: ApproverWake) {
-    // merge nel payload e solo se ancora in attesa: una decisione arrivata nel frattempo non si tocca
+    // merge nel payload solo se ancora in attesa e se il tentativo è ancora il nostro: una decisione arrivata nel
+    // frattempo, o un tentativo più recente dopo la scadenza, non si tocca
     await db
       .update(approvals)
       .set({ payload: sql`${approvals.payload} || ${JSON.stringify({ risveglio })}::jsonb`, updatedAt: new Date() })
-      .where(and(eq(approvals.id, approvalId), eq(approvals.status, "pending")));
+      .where(and(
+        eq(approvals.id, approvalId),
+        eq(approvals.status, "pending"),
+        sql`${approvals.payload} -> 'risveglio' ->> 'stato' = 'in_corso'`,
+        sql`(${approvals.payload} -> 'risveglio' ->> 'tentativi')::int = ${risveglio.tentativi}`,
+      ));
   }
 
   /**
    * Percorso idempotente: un solo task per richiesta (lo ritrova se c'è), poi il risveglio. Ritorna lo stato del
    * risveglio, o null se la richiesta non ne ha bisogno (non pendente, senza approvatore indicato, non di verifica).
+   * Se è già svegliato o un altro tentativo è in corso non sveglia di nuovo e ritorna lo stato registrato.
    */
   async function ensure(approvalId: string, requestedBy?: { actorType: "user" | "agent" | "system"; actorId: string | null }) {
     const row = await db.select().from(approvals).where(eq(approvals.id, approvalId)).then((rows) => rows[0] ?? null);
@@ -112,7 +152,12 @@ export function verificationApproverWork(db: Db, deps: ApproverWorkDeps) {
       .then((rows) => rows[0] ?? null);
     if (!original) return null;
 
-    const tentativi = (payload.risveglio?.tentativi ?? 0) + 1;
+    const tentativi = await reserveWake(approvalId, new Date());
+    if (tentativi === null) {
+      const attuale = await db.select({ payload: approvals.payload }).from(approvals).where(eq(approvals.id, approvalId))
+        .then((rows) => (rows[0]?.payload as { risveglio?: ApproverWake } | undefined)?.risveglio ?? null);
+      return attuale;
+    }
     let lavoroIssueId: string | null = null;
     let risveglio: ApproverWake;
     try {
