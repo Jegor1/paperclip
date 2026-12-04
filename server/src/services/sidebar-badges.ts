@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, not } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
 import { isHeartbeatRunVisibleInMine, type SidebarBadges } from "@paperclipai/shared";
+import { boardApprovalQueueCondition } from "../lib/board-approval-queue.js";
 
 const ACTIONABLE_APPROVAL_STATUSES = ["pending", "revision_requested"];
 const FAILED_HEARTBEAT_STATUSES = ["failed", "timed_out"];
@@ -40,6 +41,7 @@ export function sidebarBadgeService(db: Db) {
           and(
             eq(approvals.companyId, companyId),
             inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
+            boardApprovalQueueCondition(),
           ),
         )
         .then((rows) =>

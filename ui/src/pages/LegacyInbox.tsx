@@ -1,9 +1,10 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
+import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine, VERIFICATION_CHANGE_APPROVAL_TYPE } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
+import { VerificationChangeApproval } from "../components/VerificationChangeApproval";
 import { accessApi } from "../api/access";
 import { authApi } from "../api/auth";
 import { ApiError } from "../api/client";
@@ -459,8 +460,11 @@ function ApprovalInboxRow({
 }) {
   const Icon = typeIcon[approval.type] ?? defaultTypeIcon;
   const label = approvalLabel(approval.type, approval.payload as Record<string, unknown> | null);
+  // Le modifiche della Verifica si decidono solo dal dettaglio, con motivazione (AGE-6372).
+  const isVerificationChange = (approval.type as string) === VERIFICATION_CHANGE_APPROVAL_TYPE;
   const showResolutionButtons =
     approval.type !== "budget_override_required" &&
+    !isVerificationChange &&
     ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
   const showUnreadSlot = unreadState !== null;
   const showUnreadDot = unreadState === "visible" || unreadState === "fading";
@@ -546,6 +550,25 @@ function ApprovalInboxRow({
           </div>
         ) : null}
       </div>
+      {isVerificationChange ? (
+        <div className="mt-2 min-w-0 pl-0 sm:pl-14">
+          <VerificationChangeApproval
+            approvalId={approval.id}
+            status={approval.status}
+            payload={approval.payload as Record<string, unknown> | null}
+            canDecide={false}
+          />
+          {ACTIONABLE_APPROVAL_STATUSES.has(approval.status) ? (
+            <Link
+              to={`/approvals/${approval.id}`}
+              data-verifica-decidi=""
+              className="mt-2 inline-flex text-xs font-medium text-foreground underline"
+            >
+              Decidi con motivazione
+            </Link>
+          ) : null}
+        </div>
+      ) : null}
       {showResolutionButtons ? (
         <div className="mt-3 flex gap-2 sm:hidden">
           <Button
