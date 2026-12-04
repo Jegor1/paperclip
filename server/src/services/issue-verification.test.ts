@@ -93,17 +93,25 @@ describe("modifica", () => {
     });
     expect(() => assertVerificaOnUpdate(existing, { description: changed })).toThrow(/immutabile/);
   });
-  it("done senza verifica è rifiutato, con verifica passa", () => {
+  it("done senza verifica passa solo per task anteriori al 25/11", () => {
     const old = { id: "i2", description: "senza", status: "in_progress", createdAt: new Date("2026-01-01"), originKind: "manual" };
-    expect(() => assertVerificaOnUpdate(old, { status: "done" })).toThrow(/Chiusura rifiutata/);
+    expect(() => assertVerificaOnUpdate(old, { status: "done" })).not.toThrow();
+    expect(() => assertVerificaOnUpdate({ ...old, createdAt: new Date("2026-11-25T00:00:00.000Z") }, { status: "done" })).toThrow(/Chiusura rifiutata/);
     expect(() => assertVerificaOnUpdate(existing, { status: "done" })).not.toThrow();
     expect(() => assertVerificaOnUpdate({ ...old, originKind: "task_watchdog" }, { status: "done" })).not.toThrow();
   });
-  it("la prima verifica di un task vecchio è ammessa, poi è immutabile; done e verifica insieme no", () => {
+  it("la prima verifica di un task vecchio è ammessa senza approvazione, poi serve il cambio approvato", async () => {
     const old = { id: "i3", description: "senza", status: "todo", createdAt: new Date("2026-01-01"), originKind: "manual" };
+    expect(evaluateVerificaPatch(old, old.description, { description: `senza\n\n${OK}` }).kind).toBe("first");
     expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}` })).not.toThrow();
     expect(() => assertVerificaOnUpdate(old, { description: "senza\n\n## Verifica\n- TODO\n" })).toThrow(/non valida/);
-    expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}`, status: "done" })).toThrow(/Chiusura rifiutata/);
+    const written = { ...old, description: `senza\n\n${OK}` };
+    const changed = replaceVerificaSection(written.description, "- nuova condizione controllabile nel file tests/x.py");
+    expect(() => assertVerificaOnUpdate(written, { description: changed })).toThrow(/immutabile/);
+    await withApprovedVerificaChange(old.id, "- nuova condizione controllabile nel file tests/x.py", async () => {
+      expect(() => assertVerificaOnUpdate(written, { description: changed })).not.toThrow();
+    });
+    expect(() => assertVerificaOnUpdate(written, { description: changed })).toThrow(/immutabile/);
   });
 });
 
@@ -149,6 +157,25 @@ describe("prove di chiusura (caso AGE-5161)", () => {
   });
   it("con una prova per condizione passa", () => {
     expect(() => assertClosingProofs(issue, proofs)).not.toThrow();
+  });
+});
+
+describe("chiusura storica senza sezione Verifica (AGE-6400)", () => {
+  const old = { description: "Richiesta: sistemare il controllo e documentare l'esito.", status: "in_progress", originKind: "manual", createdAt: new Date("2026-11-24T23:59:59.999Z") };
+  const good = "PROVA 1: `pnpm test issue-verification` passa con 12 test verdi in server/src/services/issue-verification.test.ts";
+  it("accetta prove numerate, non vuote e verificabili ricavate dalla richiesta", () => {
+    expect(() => assertClosingProofs(old, good)).not.toThrow();
+    expect(() => assertClosingProofs(old, `${good}\nPROVA 2: docs/verifica-task.md riporta la regola e 2 esempi di chiusura`)).not.toThrow();
+  });
+  it("rifiuta prove assenti, vuote, negative, duplicate o con numeri mancanti", () => {
+    expect(() => assertClosingProofs(old, null)).toThrow(/Mancano o sono vuote/);
+    expect(() => assertClosingProofs(old, "PROVA 1: ")).toThrow(/Mancano o sono vuote/);
+    expect(() => assertClosingProofs(old, "PROVA 1: `pnpm test` fallito con errore 500 in tests/x.py")).toThrow(/fallito/);
+    expect(() => assertClosingProofs(old, `${good}\n${good}`)).toThrow(/stesso numero/);
+    expect(() => assertClosingProofs(old, "PROVA 2: `pnpm test` passa con 12 test verdi in tests/x.py")).toThrow(/1/);
+  });
+  it("rifiuta comunque il task nato dal 25/11 senza Verifica", () => {
+    expect(() => assertClosingProofs({ ...old, createdAt: new Date("2026-11-25T00:00:00.000Z") }, good)).toThrow(/task nuovo/);
   });
 });
 
