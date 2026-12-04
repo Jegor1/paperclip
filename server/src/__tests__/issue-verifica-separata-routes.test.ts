@@ -214,11 +214,15 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
       description: "Solo il lavoro, senza condizioni." });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
     expect(await storedRows(issue.id)).toHaveLength(0);
+    expect((await request(app).get(`/api/issues/${issue.id}/verifica`).expect(200)).body.verifica.presente).toBe(false);
     const first = await request(app).post(`/api/issues/${issue.id}/verifica`).send({ testo: VERIFICA });
     expect(first.status, JSON.stringify(first.body)).toBe(201);
     expect(first.body.verifica).toMatchObject({ testo: VERIFICA, fonte: "tabella", origine: "crea-task" });
     expect((await storedRows(issue.id))[0]).toMatchObject({ scritta_da_db: "paperclip_crea_task" });
     expect(parseVerifica(await storedDescription(issue.id)).text).toBe(VERIFICA);
+    const revisioni = await db.execute(sql`select campo, operazione, dopo from verifica.revisioni where issue_id = ${issue.id} and campo = 'verifica'`);
+    expect(revisioni).toMatchObject([{ campo: "verifica", operazione: "INSERT", dopo: VERIFICA }]);
+    await request(app).patch(`/api/issues/${issue.id}`).send({ description: `Solo il lavoro.\n\n## Verifica\n\n- una condizione diversa nel file tests/x.py\n` }).expect(403);
     await request(app).post(`/api/issues/${issue.id}/verifica`).send({ testo: "- un'altra condizione lunga abbastanza" }).expect(409);
   });
 
