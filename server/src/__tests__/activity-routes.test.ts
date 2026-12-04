@@ -258,7 +258,19 @@ describe("activity routes", () => {
     mockActivityService.runsForIssue.mockResolvedValue([
       {
         runId: "run-1",
+        agentId: "agent-1",
         adapterType: "codex_local",
+        provider: "openai",
+        model: "gpt-override",
+        taskPhase: "development",
+      },
+      {
+        runId: "run-2",
+        agentId: "agent-1",
+        adapterType: "codex_local",
+        provider: "openai",
+        model: "gpt-compatible",
+        taskPhase: "review",
       },
     ]);
 
@@ -269,7 +281,10 @@ describe("activity routes", () => {
     expect(mockIssueService.getByIdentifier).toHaveBeenCalledWith("PC1A2-475");
     expect(mockIssueService.getById).not.toHaveBeenCalled();
     expect(mockActivityService.runsForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1", "user-1");
-    expect(res.body).toEqual([{ runId: "run-1", adapterType: "codex_local" }]);
+    expect(res.body).toEqual([
+      { runId: "run-1", agentId: "agent-1", adapterType: "codex_local", provider: "openai", model: "gpt-override", taskPhase: "development" },
+      { runId: "run-2", agentId: "agent-1", adapterType: "codex_local", provider: "openai", model: "gpt-compatible", taskPhase: "review" },
+    ]);
   });
 
   it("requires company access before creating activity events", async () => {
