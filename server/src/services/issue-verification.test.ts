@@ -96,7 +96,7 @@ describe("modifica", () => {
   it("done senza verifica passa solo per task anteriori al 25/11", () => {
     const old = { id: "i2", description: "senza", status: "in_progress", createdAt: new Date("2026-01-01"), originKind: "manual" };
     expect(() => assertVerificaOnUpdate(old, { status: "done" })).not.toThrow();
-    expect(() => assertVerificaOnUpdate({ ...old, createdAt: new Date("2026-11-25T00:00:00.000Z") }, { status: "done" })).toThrow(/Chiusura rifiutata/);
+    expect(() => assertVerificaOnUpdate({ ...old, createdAt: new Date("2026-11-24T23:00:00.000Z") }, { status: "done" })).toThrow(/Chiusura rifiutata/);
     expect(() => assertVerificaOnUpdate(existing, { status: "done" })).not.toThrow();
     expect(() => assertVerificaOnUpdate({ ...old, originKind: "task_watchdog" }, { status: "done" })).not.toThrow();
   });
@@ -161,7 +161,7 @@ describe("prove di chiusura (caso AGE-5161)", () => {
 });
 
 describe("chiusura storica senza sezione Verifica (AGE-6400)", () => {
-  const old = { description: "Richiesta: sistemare il controllo e documentare l'esito.", status: "in_progress", originKind: "manual", createdAt: new Date("2026-11-24T23:59:59.999Z") };
+  const old = { description: "Richiesta: sistemare il controllo e documentare l'esito.", status: "in_progress", originKind: "manual", createdAt: new Date("2026-11-24T22:59:59.999Z") };
   const good = "PROVA 1: `pnpm test issue-verification` passa con 12 test verdi in server/src/services/issue-verification.test.ts";
   it("accetta prove numerate, non vuote e verificabili ricavate dalla richiesta", () => {
     expect(() => assertClosingProofs(old, good)).not.toThrow();
@@ -175,7 +175,7 @@ describe("chiusura storica senza sezione Verifica (AGE-6400)", () => {
     expect(() => assertClosingProofs(old, "PROVA 2: `pnpm test` passa con 12 test verdi in tests/x.py")).toThrow(/1/);
   });
   it("rifiuta comunque il task nato dal 25/11 senza Verifica", () => {
-    expect(() => assertClosingProofs({ ...old, createdAt: new Date("2026-11-25T00:00:00.000Z") }, good)).toThrow(/task nuovo/);
+    expect(() => assertClosingProofs({ ...old, createdAt: new Date("2026-11-24T23:00:00.000Z") }, good)).toThrow(/task nuovo/);
   });
 });
 

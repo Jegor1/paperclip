@@ -16,8 +16,8 @@ import { logger } from "../middleware/logger.js";
 export const VERIFICATION_APPROVAL_TYPE = "verification_change";
 export const VERIFICA_HEADING = "## Verifica";
 
-/** I task creati da questo momento in poi non possono essere lavorati senza verifica. I precedenti si chiudono con prove. */
-export const VERIFICA_OBBLIGATORIA_DAL = new Date(process.env.PAPERCLIP_VERIFICA_DAL ?? "2026-11-25T00:00:00.000Z");
+/** 25/11/2026 alle 00:00 Europe/Rome: i precedenti si chiudono con prove, i successivi richiedono la Verifica. */
+export const VERIFICA_OBBLIGATORIA_DAL = new Date(process.env.PAPERCLIP_VERIFICA_DAL ?? "2026-11-24T23:00:00.000Z");
 
 /** Origini dei task a cui si applica la regola. Recuperi, watchdog e simili, creati dal sistema, ne sono fuori. */
 const REGULATED_ORIGINS = new Set(["manual", "routine_execution"]);

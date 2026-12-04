@@ -231,7 +231,7 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Storico", status: "todo", priority: "medium",
       description: "Controllare la versione e documentare il risultato.", assigneeAgentId: agentId,
-      createdAt: new Date("2026-11-24T23:59:59.999Z") });
+      createdAt: new Date("2026-11-24T22:59:59.999Z") });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
     const res = await request(app).patch(`/api/issues/${issueId}`).send({ status: "done",
       comment: "PROVA 1: `curl versione.php` risponde 0.4.8 e il risultato è in docs/verifica-task.md" });
@@ -245,14 +245,14 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Storico senza prove", status: "todo", priority: "medium",
       description: "Controllare la versione e documentare il risultato.", assigneeAgentId: agentId,
-      createdAt: new Date("2026-11-24T23:59:59.999Z") });
+      createdAt: new Date("2026-11-24T22:59:59.999Z") });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
     const url = `/api/issues/${issueId}`;
     await request(app).patch(url).send({ status: "done" }).expect(422);
     await request(app).patch(url).send({ status: "done", comment: "PROVA 1: `curl versione.php` fallito con errore 500 sul server" }).expect(422);
     const proof = "PROVA 1: `curl versione.php` risponde 0.4.8 e il risultato è in docs/verifica-task.md";
     await request(app).patch(url).send({ status: "done", comment: `${proof}\n${proof}` }).expect(422);
-    await db.update(issues).set({ createdAt: new Date("2026-11-25T00:00:00.000Z") }).where(eq(issues.id, issueId));
+    await db.update(issues).set({ createdAt: new Date("2026-11-24T23:00:00.000Z") }).where(eq(issues.id, issueId));
     await request(app).patch(url).send({ status: "done", comment: proof }).expect(422);
   });
 
