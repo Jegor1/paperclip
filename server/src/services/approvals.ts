@@ -84,6 +84,32 @@ export function approvalRecords(db: Db) {
       return updated;
     },
 
+    // Withdraw a still-pending request_board_approval on behalf of the agent
+    // that requested it. Closes it as cancelled without a board decision
+    // (decidedByUserId stays null). Returns null when the guarded update
+    // matched nothing (already resolved, other requester or other type).
+    withdraw: async (id: string, requestedByAgentId: string, reason: string) => {
+      const now = new Date();
+      return db
+        .update(approvals)
+        .set({
+          status: "cancelled",
+          decisionNote: reason,
+          decidedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(approvals.id, id),
+            eq(approvals.type, "request_board_approval"),
+            eq(approvals.status, "pending"),
+            eq(approvals.requestedByAgentId, requestedByAgentId),
+          ),
+        )
+        .returning()
+        .then((rows) => rows[0] ?? null);
+    },
+
     requestRevision: async (id: string, decidedByUserId: string, decisionNote?: string | null) => {
       const existing = await getExistingApproval(id);
       assertNotVerificationChange(existing);

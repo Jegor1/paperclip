@@ -7,6 +7,7 @@ import {
   requestApprovalRevisionSchema,
   resolveApprovalSchema,
   resubmitApprovalSchema,
+  withdrawApprovalSchema,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { logger } from "../middleware/logger.js";
@@ -472,6 +473,60 @@ export function approvalRoutes(
       res.json(redactApprovalPayload(approval));
     },
   );
+
+  // The requesting agent withdraws its own still-pending request_board_approval
+  // (e.g. when it became obsolete). Not a board decision: the approval closes as
+  // cancelled with decidedByUserId left null and the audit names the agent.
+  router.post("/approvals/:id/withdraw", validate(withdrawApprovalSchema), async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
+    if (!existing) return;
+
+    if (req.actor.type !== "agent" || !req.actor.agentId || req.actor.agentId !== existing.requestedByAgentId) {
+      res.status(403).json({ error: "Only the requesting agent can withdraw this approval" });
+      return;
+    }
+    if (existing.type !== "request_board_approval") {
+      res.status(422).json({ error: "Only request_board_approval approvals can be withdrawn" });
+      return;
+    }
+    if (existing.status === "cancelled") {
+      res.json(redactApprovalPayload(existing));
+      return;
+    }
+    if (existing.status !== "pending") {
+      res.status(409).json({ error: `Approval is ${existing.status} and can no longer be withdrawn` });
+      return;
+    }
+    if (!(await assertApprovalMutationAllowedByRunContext(req, res, existing.companyId))) return;
+
+    const agentId = req.actor.agentId;
+    const reason = req.body.reason as string;
+    const approval = await svc.withdraw(id, agentId, reason);
+    if (!approval) {
+      const current = await svc.getById(id);
+      if (current?.status === "cancelled") {
+        res.json(redactApprovalPayload(current));
+        return;
+      }
+      res.status(409).json({ error: `Approval is ${current?.status ?? "missing"} and can no longer be withdrawn` });
+      return;
+    }
+
+    await logActivity(db, {
+      companyId: approval.companyId,
+      actorType: "agent",
+      actorId: agentId,
+      agentId,
+      runId: req.actor.runId ?? null,
+      action: "approval.withdrawn",
+      entityType: "approval",
+      entityId: approval.id,
+      details: { type: approval.type, reason },
+    });
+
+    res.json(redactApprovalPayload(approval));
+  });
 
   router.post("/approvals/:id/resubmit", validate(resubmitApprovalSchema), async (req, res) => {
     const id = req.params.id as string;
