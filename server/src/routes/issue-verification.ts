@@ -6,10 +6,11 @@ import { logActivity } from "../services/activity-log.js";
 import { issueVerificationService, type VerificationActor, type VerificationChangePayload } from "../services/issue-verification.js";
 import { agents } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
-import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { parseVerifica, validateVerificaText, VERIFICA_HEADING } from "../services/issue-verification.js";
 import { readStoredVerifica, verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { getActorInfo } from "./authz.js";
+import type { verificationApproverWork } from "../services/verification-approver-work.js";
 import { logger } from "../middleware/logger.js";
 
 const requestSchema = z.object({
@@ -36,6 +37,10 @@ export function registerIssueVerificationRoutes(
     applyDescription: (issueId: string, description: string, actor: VerificationActor) => Promise<unknown>;
     addComment: (issueId: string, body: string, actor: { agentId?: string; userId?: string; runId?: string | null }) => Promise<unknown>;
     wakeup: (agentId: string, options: Record<string, unknown>) => Promise<unknown>;
+    /** task dell'approvatore e suo risveglio, idempotente (AGE-6371) */
+    approverWork: ReturnType<typeof verificationApproverWork>;
+    /** chiude il task dell'approvatore dopo la decisione, con il commento di prova */
+    closeIssue: (issueId: string, comment: string) => Promise<unknown>;
   },
 ) {
   const { db } = deps;
@@ -156,26 +161,38 @@ export function registerIssueVerificationRoutes(
         info.actorType === "agent" ? { agentId: info.agentId ?? undefined, runId: info.runId } : { userId: info.actorId },
       )
       .catch(() => undefined);
-    if (payload.approvatoreIndicato) {
-      await deps
-        .wakeup(payload.approvatoreIndicato.agentId, {
-          source: "automation",
-          triggerDetail: "system",
-          reason: "verification_change_requested",
-          payload: { issueId: issue.id, approvalId: approval.id },
-          requestedByActorType: info.actorType,
-          requestedByActorId: info.actorId,
-          contextSnapshot: {
-            source: "issue.verification_change_requested",
-            issueId: issue.id,
-            taskId: issue.id,
-            approvalId: approval.id,
-            wakeReason: "verification_change_requested",
-          },
+    // L'approvatore riceve un task suo e viene svegliato su quello (AGE-6371). Un errore non perde la richiesta:
+    // resta in payload.risveglio e il giro del server (o POST .../risveglio) lo ritenta.
+    const risveglio = payload.approvatoreIndicato
+      ? await deps.approverWork
+        .ensure(approval.id, { actorType: info.actorType === "agent" ? "agent" : "user", actorId: info.actorId })
+        .catch((error) => {
+          logger.error({ err: error, approvalId: approval.id }, "lavoro dell'approvatore non preparato: lo ritenta il giro del server");
+          return null;
         })
-        .catch(() => undefined);
+      : null;
+    res.status(201).json({ id: approval.id, stato: approval.status, ...payload, ...(risveglio ? { risveglio } : {}) });
+  });
+
+  // Retry del risveglio (AGE-6371): stesso task, stessa richiesta. Lo chiedono il richiedente, l'approvatore indicato
+  // o Jegor; non decide niente.
+  router.post("/issues/:id/verifica/richieste/:requestId/risveglio", async (req, res) => {
+    const issue = await loadIssue(req, res);
+    if (!issue) return;
+    const request = (await service.requestsFor(issue.id)).find((a) => a.id === req.params.requestId);
+    if (!request) throw notFound("Richiesta di modifica non trovata su questo task");
+    if (request.status !== "pending") throw conflict(`La richiesta è già ${request.status}.`, { code: "richiesta_chiusa" });
+    const payload = request.payload as unknown as VerificationChangePayload;
+    if (!payload.approvatoreIndicato) throw unprocessable("La richiesta non ha un approvatore indicato: decide Jegor.", { code: "approvatore_mancante" });
+    const info = getActorInfo(req);
+    if (req.actor.type === "agent" && info.agentId !== request.requestedByAgentId && info.agentId !== payload.approvatoreIndicato.agentId) {
+      throw forbidden("Il risveglio lo chiedono il richiedente, l'approvatore indicato o Jegor.");
     }
-    res.status(201).json({ id: approval.id, stato: approval.status, ...payload });
+    const risveglio = await deps.approverWork.ensure(request.id, {
+      actorType: info.actorType === "agent" ? "agent" : "user",
+      actorId: info.actorId,
+    });
+    res.json({ id: request.id, stato: request.status, risveglio });
   });
 
   router.post("/issues/:id/verifica/richieste/:requestId/decisione", async (req, res) => {
@@ -223,6 +240,15 @@ export function registerIssueVerificationRoutes(
         info.actorType === "agent" ? { agentId: info.agentId ?? undefined, runId: info.runId } : { userId: info.actorId },
       )
       .catch(() => undefined);
+    await deps.approverWork
+      .closeWork({
+        companyId: issue.companyId,
+        approvalId: result.approval.id,
+        esito: decisione.esito,
+        originalRef: issue.identifier ?? issue.id,
+        close: deps.closeIssue,
+      })
+      .catch((error) => logger.error({ err: error, approvalId: result.approval.id }, "task dell'approvatore non chiuso dopo la decisione"));
     if (result.requesterAgentId) {
       await deps
         .wakeup(result.requesterAgentId, {
