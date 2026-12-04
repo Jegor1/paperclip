@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
-import { agents, approvals, companies, createDb } from "@paperclipai/db";
+import { agents, approvals, companies, createDb, issueApprovals, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { approvalListCondition } from "../lib/board-approval-queue.ts";
 import { approvalRecords } from "../services/approvals.ts";
+import { attentionService } from "../services/attention.ts";
 import { dashboardService } from "../services/dashboard.ts";
 import { sidebarBadgeService } from "../services/sidebar-badges.ts";
 
@@ -32,7 +33,9 @@ describeEmbeddedPostgres("board approval queue (AGE-6372)", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(issueApprovals);
     await db.delete(approvals);
+    await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -50,7 +53,9 @@ describeEmbeddedPostgres("board approval queue (AGE-6372)", () => {
       { id: approverId, companyId, name: "Controllore", role: "qa", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} },
       { id: requesterId, companyId, name: "Sviluppo", role: "engineer", adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} },
     ]);
-    const base = { issueId: randomUUID(), issueIdentifier: "CODA-1", attuale: "- a", proposta: "- b", motivo: "perché" };
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, identifier: "CODA-1", title: "Task con Verifica", status: "in_progress", priority: "medium" });
+    const base = { issueId, issueIdentifier: "CODA-1", attuale: "- a", proposta: "- b", motivo: "perché" };
     const ids = {
       agentAddressed: randomUUID(),
       agentAddressedRevision: randomUUID(),
@@ -65,6 +70,10 @@ describeEmbeddedPostgres("board approval queue (AGE-6372)", () => {
       { id: ids.boardAddressed, companyId, type: "verification_change", status: "pending", requestedByAgentId: requesterId, payload: { ...base, approvatoreIndicato: null } },
       { id: ids.boardApproval, companyId, type: "request_board_approval", status: "pending", requestedByAgentId: requesterId, payload: { title: "Vecchia richiesta" } },
     ]);
+    await db.insert(issueApprovals).values(
+      [ids.agentAddressed, ids.agentAddressedRevision, ids.agentAddressedDecided, ids.boardAddressed]
+        .map((approvalId) => ({ companyId, issueId, approvalId })),
+    );
     return { companyId, ids };
   }
 
@@ -93,5 +102,21 @@ describeEmbeddedPostgres("board approval queue (AGE-6372)", () => {
     expect(summary.pendingApprovals).toBe(2);
     const badges = await sidebarBadgeService(db).get(companyId);
     expect(badges.approvals).toBe(2);
+  });
+
+  it("Inbox row for a board verification change carries task link, motivo and proposta, no generic verbs", async () => {
+    const { companyId, ids } = await seed();
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const approvalIds = feed.items.filter((item) => item.sourceKind === "approval").map((item) => item.subject.id);
+    expect(approvalIds).not.toContain(ids.agentAddressed);
+    expect(approvalIds).not.toContain(ids.agentAddressedRevision);
+    const row = feed.items.find((item) => item.subject.id === ids.boardAddressed);
+    expect(row).toBeTruthy();
+    expect(row!.subject.title).toBe("Modifica della Verifica di CODA-1");
+    expect(row!.relatedIssue).toMatchObject({ identifier: "CODA-1", href: "/CODA/issues/CODA-1" });
+    expect(row!.detail).toMatchObject({ kind: "approval", summaryExcerpt: "Motivo: perché — Proposta: b" });
+    expect(row!.decisionVerbs).toEqual([]);
+    expect(row!.inlineResolvable).toBe(false);
+    expect(row!.subject.href).toBe(`/CODA/approvals/${ids.boardAddressed}`);
   });
 });
