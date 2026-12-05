@@ -24,4 +24,10 @@
   restano sull'insieme di prima.
 - L'episodio viene registrato in activity log prima della wake: una wake rinviata o fallita non genera un
   secondo commento al giro dopo.
+- Revisione QA (KO 1, AGE-7105): la wake accodata scrive un secondo marcatore
+  `issue.blocker_backlog_alarm_wake_queued`; la query esclude in SQL gli episodi con quel marcatore prima
+  del limite di 200, così la 201ª relazione arriva al giro dopo. Una wake nulla o fallita resta candidata e
+  si ritenta riusando il commento già scritto (nessun secondo commento).
+- [x] T8 Test: 201 dipendenti su tre giri (200 + 1 + 0); wake nulla, poi errore, poi accodata con un solo
+  commento. Test mirati verdi su agenzia-build (12/12).
 - Trigger e backfill troncano ai millisecondi, così la chiave d'episodio è identica tra JS e Postgres.

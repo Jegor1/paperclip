@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, lte, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, lte, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agentWakeupRequests, agents, issueRelations, issues } from "@paperclipai/db";
@@ -18,6 +18,7 @@ import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js"
 export const BACKLOG_BLOCKER_ALARM_THRESHOLD_MS = 3 * 60 * 60 * 1000;
 export const BACKLOG_BLOCKER_ALARM_WAKE_REASON = "issue_blocker_backlog_stale";
 export const BACKLOG_BLOCKER_ALARM_ACTIVITY_ACTION = "issue.blocker_backlog_alarm_emitted";
+export const BACKLOG_BLOCKER_ALARM_WAKE_QUEUED_ACTION = "issue.blocker_backlog_alarm_wake_queued";
 const BACKLOG_BLOCKER_ALARM_ACTOR_ID = "issue_blocker_backlog_alarm";
 const BACKLOG_BLOCKER_ALARM_CANDIDATE_LIMIT = 200;
 
@@ -87,6 +88,21 @@ export async function reconcileBacklogBlockerAlarms(
     eq(issues.status, "blocked"),
     isNotNull(issues.assigneeAgentId),
     visibleIssueCondition(),
+    // An episode whose wake is already queued leaves the candidate set, so it
+    // never holds a slot of the per-pass limit (backlog_entered_at is stored
+    // truncated to milliseconds, like the ISO string in the activity details).
+    notExists(
+      db
+        .select({ id: activityLog.id })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.companyId, issues.companyId),
+          eq(activityLog.action, BACKLOG_BLOCKER_ALARM_WAKE_QUEUED_ACTION),
+          eq(activityLog.entityId, sql`${issues.id}::text`),
+          sql`${activityLog.details} ->> 'blockerIssueId' = ${blocker.id}::text`,
+          sql`(${activityLog.details} ->> 'backlogEnteredAt')::timestamptz = ${blocker.backlogEnteredAt}`,
+        )),
+    ),
   ];
   if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
 
@@ -122,7 +138,7 @@ export async function reconcileBacklogBlockerAlarms(
     });
 
     const [loggedAlarm] = await db
-      .select({ id: activityLog.id })
+      .select({ details: activityLog.details })
       .from(activityLog)
       .where(and(
         eq(activityLog.companyId, candidate.companyId),
@@ -131,61 +147,93 @@ export async function reconcileBacklogBlockerAlarms(
         sql`${activityLog.details} ->> 'episodeKey' = ${episodeKey}`,
       ))
       .limit(1);
-    const [existingWake] = loggedAlarm
-      ? [loggedAlarm]
-      : await db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(and(
-          eq(agentWakeupRequests.companyId, candidate.companyId),
-          eq(agentWakeupRequests.idempotencyKey, episodeKey),
-        ))
-        .limit(1);
-    if (existingWake) {
-      result.alreadyAlarmed += 1;
-      continue;
-    }
+    const [existingWake] = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(
+        eq(agentWakeupRequests.companyId, candidate.companyId),
+        eq(agentWakeupRequests.idempotencyKey, episodeKey),
+      ))
+      .limit(1);
 
-    if (await isAutomaticRecoverySuppressedByPauseHold(db, candidate.companyId, candidate.dependentIssueId)) {
-      result.pauseHoldSkipped += 1;
-      continue;
-    }
-
-    try {
-      const backlogHours = Math.floor((now.getTime() - backlogEnteredAt.getTime()) / (60 * 60 * 1000));
-      const blockerLabel = candidate.blockerIdentifier ?? candidate.blockerIssueId;
-      const comment = await issuesSvc.addComment(
-        candidate.dependentIssueId,
-        buildAlarmComment({
-          blockerLabel,
-          blockerTitle: candidate.blockerTitle,
-          backlogHours,
-          backlogEnteredAt,
-        }),
-        {},
-        { authorType: "system" },
-      );
-      const payload = {
-        issueId: candidate.dependentIssueId,
-        commentId: comment.id,
-        blockerIssueId: candidate.blockerIssueId,
-        blockerIdentifier: candidate.blockerIdentifier,
-        backlogEnteredAt: backlogEnteredAt.toISOString(),
-        backlogHours,
-      };
-      // The episode is recorded before the wake: a deferred or failed wake must
-      // not produce a second comment on the next pass.
-      await logActivity(db, {
+    const backlogHours = Math.floor((now.getTime() - backlogEnteredAt.getTime()) / (60 * 60 * 1000));
+    const markWakeQueued = (payload: Record<string, unknown>, wakeupRequestId: string) =>
+      logActivity(db, {
         companyId: candidate.companyId,
         actorType: "system",
         actorId: BACKLOG_BLOCKER_ALARM_ACTOR_ID,
         agentId,
         runId: opts?.runId ?? null,
-        action: BACKLOG_BLOCKER_ALARM_ACTIVITY_ACTION,
+        action: BACKLOG_BLOCKER_ALARM_WAKE_QUEUED_ACTION,
         entityType: "issue",
         entityId: candidate.dependentIssueId,
-        details: { ...payload, episodeKey },
+        details: { ...payload, episodeKey, wakeupRequestId },
       });
+
+    try {
+      if (existingWake) {
+        // Wake already queued, only the marker is missing: record it so the
+        // episode leaves the candidate set.
+        await markWakeQueued(
+          {
+            issueId: candidate.dependentIssueId,
+            blockerIssueId: candidate.blockerIssueId,
+            backlogEnteredAt: backlogEnteredAt.toISOString(),
+          },
+          existingWake.id,
+        );
+        result.alreadyAlarmed += 1;
+        continue;
+      }
+
+      if (await isAutomaticRecoverySuppressedByPauseHold(db, candidate.companyId, candidate.dependentIssueId)) {
+        result.pauseHoldSkipped += 1;
+        continue;
+      }
+
+      let payload: Record<string, unknown>;
+      const loggedDetails = loggedAlarm?.details as Record<string, unknown> | null | undefined;
+      if (loggedDetails && typeof loggedDetails.commentId === "string") {
+        // The comment of this episode exists but its wake was not queued:
+        // retry the wake only.
+        payload = { ...loggedDetails, backlogHours };
+        delete payload.episodeKey;
+      } else {
+        const blockerLabel = candidate.blockerIdentifier ?? candidate.blockerIssueId;
+        const comment = await issuesSvc.addComment(
+          candidate.dependentIssueId,
+          buildAlarmComment({
+            blockerLabel,
+            blockerTitle: candidate.blockerTitle,
+            backlogHours,
+            backlogEnteredAt,
+          }),
+          {},
+          { authorType: "system" },
+        );
+        payload = {
+          issueId: candidate.dependentIssueId,
+          commentId: comment.id,
+          blockerIssueId: candidate.blockerIssueId,
+          blockerIdentifier: candidate.blockerIdentifier,
+          backlogEnteredAt: backlogEnteredAt.toISOString(),
+          backlogHours,
+        };
+        // The comment is recorded before the wake: a deferred or failed wake is
+        // retried on the next pass without a second comment.
+        await logActivity(db, {
+          companyId: candidate.companyId,
+          actorType: "system",
+          actorId: BACKLOG_BLOCKER_ALARM_ACTOR_ID,
+          agentId,
+          runId: opts?.runId ?? null,
+          action: BACKLOG_BLOCKER_ALARM_ACTIVITY_ACTION,
+          entityType: "issue",
+          entityId: candidate.dependentIssueId,
+          details: { ...payload, episodeKey },
+        });
+      }
+
       const wake = await deps.enqueueWakeup(agentId, {
         source: "automation",
         triggerDetail: "system",
@@ -202,7 +250,11 @@ export async function reconcileBacklogBlockerAlarms(
           blockerIssueId: candidate.blockerIssueId,
         },
       });
-      if (!wake) result.wakeDeferred += 1;
+      if (!wake) {
+        result.wakeDeferred += 1;
+        continue;
+      }
+      await markWakeQueued(payload, wake.id);
       result.alarmed += 1;
       result.issueIds.push(candidate.dependentIssueId);
     } catch (err) {

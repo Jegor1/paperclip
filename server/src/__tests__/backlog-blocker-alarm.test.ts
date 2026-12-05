@@ -282,7 +282,7 @@ describeEmbeddedPostgres("backlog blocker alarm", () => {
       const second = await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now: new Date(now.getTime() + HOUR) });
 
       expect(second.alarmed).toBe(0);
-      expect(second.alreadyAlarmed).toBe(1);
+      expect(second.checked).toBe(0);
       expect(calls).toHaveLength(1);
 
       // Blocker leaves backlog and comes back: a new episode.
@@ -354,6 +354,60 @@ describeEmbeddedPostgres("backlog blocker alarm", () => {
       await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now });
 
       expect(calls).toHaveLength(0);
+    });
+
+    it("reaches candidates beyond the per-pass limit on the next pass", async () => {
+      const now = new Date("2026-12-05T12:00:00.000Z");
+      const { companyId, agentId, issuePrefix, blockerIssueId } = await seedChain({
+        backlogEnteredAt: new Date(now.getTime() - 4 * HOUR),
+      });
+      for (let i = 0; i < 200; i += 1) {
+        const dependentIssueId = await insertIssue({ companyId, issuePrefix, status: "blocked", assigneeAgentId: agentId });
+        await db.insert(issueRelations).values({
+          companyId,
+          issueId: blockerIssueId,
+          relatedIssueId: dependentIssueId,
+          type: "blocks",
+        });
+      }
+      const { calls, enqueueWakeup } = fakeWakeups();
+
+      const first = await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now });
+      const second = await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now });
+      const third = await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now });
+
+      expect(first.alarmed).toBe(200);
+      expect(second.alarmed).toBe(1);
+      expect(third.alarmed).toBe(0);
+      expect(new Set(calls.map((call) => call.opts.payload.issueId)).size).toBe(201);
+      expect(calls).toHaveLength(201);
+      expect(await db.select().from(issueComments)).toHaveLength(201);
+    }, 60_000);
+
+    it("retries a wake that was not queued without posting a second comment", async () => {
+      const now = new Date("2026-12-05T12:00:00.000Z");
+      const { agentId, dependentIssueId } = await seedChain({ backlogEnteredAt: new Date(now.getTime() - 4 * HOUR) });
+      const attempts: string[] = [];
+      const enqueueWakeup = vi.fn(async (_agentId: string, opts: Record<string, any>) => {
+        attempts.push(opts.idempotencyKey);
+        if (attempts.length === 1) return null;
+        if (attempts.length === 2) throw new Error("queue unavailable");
+        return { id: randomUUID() } as any;
+      });
+
+      const first = await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now });
+      const second = await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now });
+      const third = await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now });
+      const fourth = await reconcileBacklogBlockerAlarms(db, { enqueueWakeup }, { now });
+
+      expect(first.wakeDeferred).toBe(1);
+      expect(second.failed).toBe(1);
+      expect(third.alarmed).toBe(1);
+      expect(fourth.checked).toBe(0);
+      expect(enqueueWakeup).toHaveBeenCalledTimes(3);
+      expect(enqueueWakeup.mock.calls.every(([id]) => id === agentId)).toBe(true);
+      expect(new Set(attempts).size).toBe(1);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, dependentIssueId))).toHaveLength(1);
     });
 
     it("queues a real wake through the heartbeat service", async () => {
