@@ -37,7 +37,11 @@ import {
   getIssueContinuationSummaryDocument,
 } from "../../../services/issue-continuation-summary.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
-import { decideQueuedRunStaleness, decideScheduledRetryGate } from "../domain/policy.js";
+import {
+  decideQueuedRunOwnership,
+  decideQueuedRunStaleness,
+  decideScheduledRetryGate,
+} from "../domain/policy.js";
 import type {
   QueuedRunFacts,
   ReviewParticipantFacts,
@@ -53,12 +57,14 @@ import {
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
+  DecideQueuedRunOwnershipInput,
   DispatchResolvedInteractionInput,
   DispatchResolvedInteractionOutcome,
   DueRetryRun,
   EvaluateScheduledRetryGateInput,
   ListDueRetriesInput,
   PromoteOrCancelDueRetryInput,
+  QueuedRunOwnershipReader,
   RunDispatchWriter,
   ScheduledRetryReader,
 } from "../application/ports.js";
@@ -187,7 +193,7 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter {
+): ScheduledRetryReader & RunDispatchWriter & QueuedRunOwnershipReader {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -1008,6 +1014,33 @@ export function createPostgresRunDispatchAdapter(
   }
 
   /**
+   * Decides whether a queued run's agent still owns its issue, reading the
+   * same facts as the queued-run staleness gate inside the caller's
+   * transaction (which already holds the issue lock).
+   */
+  async function decideQueuedRunOwnershipInTx(input: DecideQueuedRunOwnershipInput) {
+    const run = input.run;
+    const contextSnapshot = parseObject(run.contextSnapshot);
+    const issueId = readNonEmptyString(contextSnapshot.issueId);
+    if (!issueId) return "current_owner" as const;
+    const facts = await loadStalenessFacts(
+      {
+        runId: run.id,
+        companyId: run.companyId,
+        agentId: run.agentId,
+        responsibleUserId: run.responsibleUserId,
+        conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
+        issueId,
+        contextSnapshot,
+        scheduledRetryReason: run.scheduledRetryReason,
+      },
+      new Date(),
+      input.tx,
+    );
+    return decideQueuedRunOwnership(facts);
+  }
+
+  /**
    * Keep the existing attempt durable while the previous execution releases
    * ownership. Only an unstarted legacy conversation retry can wait here;
    * reconciliation of uncertain actions and native execution retain their gates.
@@ -1182,6 +1215,7 @@ export function createPostgresRunDispatchAdapter(
     evaluateScheduledRetryGate,
     listDueRetries,
     cancelStaleQueuedRun,
+    decideQueuedRunOwnershipInTx,
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,
   };
