@@ -15930,40 +15930,6 @@ export function issueRoutes(
           });
         };
 
-        // Blocco annullato (AGE-7104): wake each blocked dependent once; the
-        // relation stays until the dependent's assignee decides.
-        const addBlockerCancelledWakeups = async (blocker: {
-          id: string;
-          companyId: string;
-        }) => {
-          if (typeof svc.listBlockedDependentsForCancelledBlocker !== "function") return;
-          const planned = await planIssueBlockerCancelledWakes(db, {
-            companyId: blocker.companyId,
-            cancelledBlockerIssueId: blocker.id,
-            dependents: await svc.listBlockedDependentsForCancelledBlocker(blocker.id),
-            findExisting: findExistingIssueBlockerCancelledWake,
-            onLookupError: (err, dependentIssueId) =>
-              logger.warn({ err, issueId: dependentIssueId }, "failed to check existing blocker-cancelled wake"),
-          });
-          for (const wake of planned) {
-            addWakeup(wake.agentId, {
-              source: "automation",
-              triggerDetail: "system",
-              reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
-              payload: wake.payload,
-              idempotencyKey: wake.idempotencyKey,
-              requestedByActorType: actor.actorType,
-              requestedByActorId: actor.actorId,
-              contextSnapshot: {
-                ...wake.payload,
-                taskId: wake.dependentIssueId,
-                wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
-                source: "issue.blocker_cancelled",
-              },
-            });
-          }
-        };
-
         if (executionStageWakeup && deferWakeForGoal !== true) {
           addWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup);
         } else if (
@@ -19646,39 +19612,6 @@ export function issueRoutes(
             },
           });
         };
-        // Blocco annullato (AGE-7104): wake each blocked dependent once; the
-        // relation stays until the dependent's assignee decides.
-        const addBlockerCancelledWakeups = async (blocker: {
-          id: string;
-          companyId: string;
-        }) => {
-          if (typeof svc.listBlockedDependentsForCancelledBlocker !== "function") return;
-          const planned = await planIssueBlockerCancelledWakes(db, {
-            companyId: blocker.companyId,
-            cancelledBlockerIssueId: blocker.id,
-            dependents: await svc.listBlockedDependentsForCancelledBlocker(blocker.id),
-            findExisting: findExistingIssueBlockerCancelledWake,
-            onLookupError: (err, dependentIssueId) =>
-              logger.warn({ err, issueId: dependentIssueId }, "failed to check existing blocker-cancelled wake"),
-          });
-          for (const wake of planned) {
-            addWakeup(wake.agentId, {
-              source: "automation",
-              triggerDetail: "system",
-              reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
-              payload: wake.payload,
-              idempotencyKey: wake.idempotencyKey,
-              requestedByActorType: actor.actorType,
-              requestedByActorId: actor.actorId,
-              contextSnapshot: {
-                ...wake.payload,
-                taskId: wake.dependentIssueId,
-                wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
-                source: "issue.blocker_cancelled",
-              },
-            });
-          }
-        };
 
         if (commentDecisionStageWakeup) {
           addWakeup(
@@ -19814,12 +19747,6 @@ export function issueRoutes(
               blockedTransitionAt: dependent.blockedTransitionAt,
             });
           }
-        }
-
-        const becameCancelled =
-          issueBeforeCommentDecision.status !== "cancelled" && currentIssue.status === "cancelled";
-        if (becameCancelled) {
-          await addBlockerCancelledWakeups(currentIssue);
         }
 
         const becameTerminal =
