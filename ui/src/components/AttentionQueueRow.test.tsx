@@ -128,6 +128,13 @@ function buildItem(overrides: Partial<AttentionItem> = {}): AttentionItem {
     decideByAttribution: overrides.decideByAttribution ?? null,
     snoozedUntil: overrides.snoozedUntil ?? null,
     trainingExampleId: overrides.trainingExampleId ?? null,
+    audience: overrides.audience ?? { kind: "company", userId: null, reason: "none" },
+    stale: overrides.stale ?? null,
+    required: overrides.required ?? false,
+    changeFingerprint: overrides.changeFingerprint ?? "approval:approval-1",
+    closeModes: overrides.closeModes ?? [],
+    obligationKey: overrides.obligationKey ?? null,
+    obligationLeadId: overrides.obligationLeadId ?? null,
   };
 }
 
@@ -307,7 +314,7 @@ describe("AttentionQueueRow", () => {
     // The dropdown trigger + item live in a portal; invoke the handler contract
     // directly via the rendered menu after opening is environment-flaky in
     // jsdom, so assert the wiring by locating the trigger exists.
-    const trigger = container?.querySelector('[aria-label="Row actions"]');
+    const trigger = container?.querySelector('[aria-label="Close…"]');
     expect(trigger).toBeTruthy();
   });
 
@@ -576,7 +583,7 @@ describe("AttentionQueueRow", () => {
     expect(actionArea?.getAttribute("class")).toContain("justify-between");
     expect(decisionActions?.parentElement?.getAttribute("class")).toContain("@xl:justify-end");
 
-    const rowMenu = container?.querySelector('[aria-label="Row actions"]');
+    const rowMenu = container?.querySelector('[aria-label="Close…"]');
     expect(rowMenu?.closest('[data-attention-menu="true"]')).toBeTruthy();
     expect(rowMenu?.closest('[data-attention-actions="true"]')).toBeNull();
 

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useLocalAiLogin } from "./useLocalAiLogin";
 import { LocalProviderLoginInstructions } from "../AdapterLoginChrome";
 
-const api = vi.hoisted(() => ({ startLocalLogin: vi.fn(), checkLocalLogin: vi.fn(), submitLocalLoginCallback: vi.fn(), cancelLocalLogin: vi.fn(), connectLocal: vi.fn() }));
+const api = vi.hoisted(() => ({ startLocalLogin: vi.fn(), checkLocalLogin: vi.fn(), submitLocalLoginCode: vi.fn(), cancelLocalLogin: vi.fn(), connectLocal: vi.fn() }));
 vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: api }));
 let root: ReturnType<typeof createRoot>;
 let host: HTMLDivElement;
@@ -14,7 +14,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   api.startLocalLogin.mockImplementation(async () => ({ sessionId: "attempt-1", expiresAt: "2099-01-01T00:00:00Z" }));
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://auth.openai.com/codex/device", code: "ABCD-12345" });
-  api.submitLocalLoginCallback.mockResolvedValue({ ok: true });
+  api.submitLocalLoginCode.mockResolvedValue({ ok: true });
   api.cancelLocalLogin.mockResolvedValue({});
   api.connectLocal.mockResolvedValue({ connectionId: "connection", grantId: "grant" });
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
@@ -54,7 +54,7 @@ it.each(["anthropic", "openai"] as const)("waits for the %s authorization card b
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://example.test/authorize", code: "ABCD-12345" });
   window.dispatchEvent(new Event("focus"));
   await vi.waitFor(() => expect(host.querySelector('a[href="https://example.test/authorize"]')).not.toBeNull());
-  if (provider === "anthropic") expect(host.querySelector('input[aria-label="Authorization code"]')).not.toBeNull();
+  if (provider === "anthropic") expect(host.querySelector('input[aria-label="Full localhost callback URL"]')).not.toBeNull();
   else expect(host.textContent).toContain("ABCD-12345");
   const retry = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Restart sign-in");
   expect(retry).toBeTruthy();
@@ -105,20 +105,19 @@ it("explicit retry can replace an attempt opened in another authentication host"
   expect(api.startLocalLogin).toHaveBeenLastCalledWith("company", expect.objectContaining({ restart: true }));
 });
 
-it("submits the complete Claude localhost callback through the owned local attempt", async () => {
+it("submits a Claude browser code through the owned local attempt", async () => {
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://claude.ai/oauth/authorize?client_id=test" });
   flushSync(() => root.render(<Harness provider="anthropic" />));
   await vi.waitFor(() => expect(host.querySelector('input[aria-label="Full localhost callback URL"]')).not.toBeNull());
   const input = host.querySelector('input[aria-label="Full localhost callback URL"]') as HTMLInputElement;
-  const callback = "http://localhost:47123/callback?code=fixture-code&state=fixture-state";
   flushSync(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, callback);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "fixture-code");
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
   flushSync(() => Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Submit code")?.click());
   await vi.waitFor(() => expect(api.submitLocalLoginCode).toHaveBeenCalledWith("company", "attempt-1", "fixture-code"));
   await vi.waitFor(() => expect(host.textContent).toContain("Finishing sign-in"));
-  expect(host.querySelector('input[aria-label="Authorization code"]')).toBeNull();
+  expect(host.querySelector('input[aria-label="Full localhost callback URL"]')).toBeNull();
   expect(host.textContent).not.toContain("claude auth login");
 });
 
@@ -127,8 +126,8 @@ it("submits a pasted Claude code once and waits for verification without another
   api.submitLocalLoginCode.mockReturnValue(new Promise<void>(resolve => { finishSubmit = resolve; }));
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://claude.ai/oauth/authorize?client_id=test" });
   flushSync(() => root.render(<Harness provider="anthropic" />));
-  await vi.waitFor(() => expect(host.querySelector('input[aria-label="Authorization code"]')).not.toBeNull());
-  const input = host.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+  await vi.waitFor(() => expect(host.querySelector('input[aria-label="Full localhost callback URL"]')).not.toBeNull());
+  const input = host.querySelector('input[aria-label="Full localhost callback URL"]') as HTMLInputElement;
   flushSync(() => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "old-code");
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -144,7 +143,7 @@ it("submits a pasted Claude code once and waits for verification without another
   await vi.waitFor(() => expect(api.submitLocalLoginCode).toHaveBeenCalledWith("company", "attempt-1", "pasted-code#state"));
   expect(api.submitLocalLoginCode).toHaveBeenCalledTimes(1);
   expect(host.textContent).toContain("Finishing sign-in");
-  expect(host.querySelector('input[aria-label="Authorization code"]')).toBeNull();
+  expect(host.querySelector('input[aria-label="Full localhost callback URL"]')).toBeNull();
   expect(api.connectLocal).not.toHaveBeenCalled();
   finishSubmit();
   api.checkLocalLogin.mockResolvedValue({ status: "ready" });

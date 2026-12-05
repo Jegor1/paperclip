@@ -122,8 +122,8 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
       setError(null);
     },
     retry: () => { restartRequested.current = true; cancelCurrent(); setGeneration((value) => value + 1); },
-    submitCallback: async (callbackUrl: string) => {
-      if (!companyId || !attempt) throw new Error("Start sign-in before submitting a callback URL.");
+    submitCode: async (browserCode: string) => {
+      if (!companyId || !attempt) throw new Error("Start sign-in before submitting a code.");
       try {
         await aiConnectionsApi.submitLocalLoginCode(companyId, attempt.sessionId, browserCode);
         setError(null);

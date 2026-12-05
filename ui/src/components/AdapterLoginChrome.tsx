@@ -769,7 +769,7 @@ export function LocalProviderLoginInstructions({ adapterType, login, hostedRedir
 }) {
   const onboardingSignIn = useContext(OnboardingSignInMark);
   const [showCommand, setShowCommand] = useState(false);
-  const [callbackUrl, setCallbackUrl] = useState("");
+  const [browserCode, setBrowserCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [codeSubmitted, setCodeSubmitted] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
