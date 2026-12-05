@@ -34,17 +34,22 @@ Requisiti:
 
 ## Percorsi che annullano un issue (censimento)
 
-| Percorso | Coperto qui |
-|---|---|
-| `PATCH /issues/:id` (route) | sì |
-| `POST /issues/:id/comments` con decisione di stato (route) | sì |
-| `native-runtime/status-decision-committer.ts` (`toStatus` cancelled) | no, follow-up |
-| `issue-tree-control.ts` `cancelIssueStatusesForHold` (annullo a cascata) | no, follow-up |
-| `decisions.ts` effetto cancel / `update_issue_status` | no, follow-up |
-| `pipelines.ts` ritiro dei casi | no, follow-up |
-| status card (`services/status-cards.ts`, `routes/status-cards.ts`, `index.ts`) | no, follow-up |
-| plugin `issues.update`, `recovery-actions/resolve` | no, follow-up |
+La wake parte da `issueService.update`: ogni transizione da un altro stato a `cancelled` mette in
+coda l'azione post-commit `wake_cancelled_blocker_dependents`, eseguita da
+`executeIssuePostCommitActions` dopo il commit (subito se `update` apre la propria transazione,
+altrimenti dal chiamante che ha passato la coda). La route non ha più logica propria.
 
-Tutti passano da `issueService.update`, che non ha accesso a heartbeat. Il follow-up proposto è un
-backstop periodico (stessa chiave di idempotenza R5) nella riconciliazione, insieme alla
-correzione 2 di AGE-7079.
+| Percorso | Come arriva la wake |
+|---|---|
+| `PATCH /issues/:id` (route) | `update` sul db, azione eseguita a fine `update` |
+| `POST /issues/:id/comments` con decisione di stato (route) | idem |
+| `decisions.ts` effetto cancel | coda `postCommitIssueActions`, già eseguita dopo il commit |
+| `issue-tree-control.ts` `cancelIssueStatusesForHold` (annullo a cascata) | idem (test di regressione) |
+| `pipelines.ts` ritiro dei casi | idem |
+| `native-runtime/status-decision-committer.ts` (`toStatus` cancelled) | ora passa la coda e la esegue dopo il commit |
+| status card, plugin `issues.update`, `recovery-actions/resolve` | `update` sul db o con coda già eseguita |
+
+Chiamanti con transazione esterna senza coda (verificati): nessuno imposta `cancelled`
+(`wake-queue`, `connection-intent-delivery`, `chat-channels`, `issue-thread-interactions`,
+`execution-workspaces`, `email-channels`, `native-*` diversi dal committer impostano `todo`,
+`blocked`, `in_progress`, `in_review`, `done` o ripristinano lo stato precedente, che non è un annullo nuovo).

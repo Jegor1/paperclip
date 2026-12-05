@@ -131,3 +131,59 @@ export async function planIssueBlockerCancelledWakes(
   }
   return planned;
 }
+
+type BlockerCancelledWakeOptions = {
+  source: "automation";
+  triggerDetail: "system";
+  reason: string;
+  payload: Record<string, unknown>;
+  idempotencyKey: string;
+  requestedByActorType: "agent" | "user" | "system";
+  requestedByActorId: string | null;
+  contextSnapshot: Record<string, unknown>;
+};
+
+/**
+ * Post-commit side of every transition to cancelled (see the
+ * `wake_cancelled_blocker_dependents` post-commit action in issues.ts): one
+ * «blocco annullato» wake per blocked dependent still holding the relation.
+ */
+export async function wakeCancelledBlockerDependents(
+  db: Db,
+  input: {
+    companyId: string;
+    blockerIssueId: string;
+    requestedByActorType: "agent" | "user" | "system";
+    requestedByActorId: string | null;
+    listDependents: (blockerIssueId: string) => Promise<
+      Array<{ id: string; assigneeAgentId: string; blockerCancelledAt?: Date | string | null }>
+    >;
+    wakeup: (agentId: string, opts: BlockerCancelledWakeOptions) => Promise<unknown>;
+    findExisting?: typeof findExistingIssueBlockerCancelledWake;
+  },
+) {
+  const planned = await planIssueBlockerCancelledWakes(db, {
+    companyId: input.companyId,
+    cancelledBlockerIssueId: input.blockerIssueId,
+    dependents: await input.listDependents(input.blockerIssueId),
+    findExisting: input.findExisting,
+  });
+  for (const wake of planned) {
+    await input.wakeup(wake.agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+      payload: wake.payload,
+      idempotencyKey: wake.idempotencyKey,
+      requestedByActorType: input.requestedByActorType,
+      requestedByActorId: input.requestedByActorId,
+      contextSnapshot: {
+        ...wake.payload,
+        taskId: wake.dependentIssueId,
+        wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+        source: "issue.blocker_cancelled",
+      },
+    });
+  }
+  return planned;
+}

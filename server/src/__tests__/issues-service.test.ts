@@ -4781,7 +4781,7 @@ describeEmbeddedPostgres("issueService blockers and dependency wake readiness", 
 
     expect(await svc.listBlockedDependentsForCancelledBlocker(blockerA)).toEqual([]);
 
-    await svc.update(blockerA, { status: "cancelled" });
+    await db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(eq(issues.id, blockerA));
     const dependents = await svc.listBlockedDependentsForCancelledBlocker(blockerA);
 
     expect(dependents.map((dependent) => dependent.id).sort()).toEqual([dependentOne, dependentTwo].sort());
