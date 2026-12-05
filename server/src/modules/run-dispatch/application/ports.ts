@@ -1,4 +1,4 @@
-import type { GateDecision } from "../domain/policy.js";
+import type { GateDecision, OwnershipOutcome } from "../domain/policy.js";
 import type {
   CancelStaleQueuedRunOutcome,
   PromoteScheduledRetryOutcome,
@@ -26,6 +26,29 @@ export type EvaluateScheduledRetryGateInput = {
 export interface ScheduledRetryReader {
   evaluateScheduledRetryGate(input: EvaluateScheduledRetryGateInput): Promise<GateDecision>;
   listDueRetries(input: ListDueRetriesInput): Promise<DueRetryRun[]>;
+}
+
+/** The queued-run columns the ownership decision reads. */
+export type QueuedRunOwnershipSubject = {
+  id: string;
+  companyId: string;
+  agentId: string;
+  responsibleUserId: string | null;
+  runtimeMode: string | null;
+  resultJson: Record<string, unknown> | null;
+  contextSnapshot: Record<string, unknown> | null;
+  scheduledRetryReason: string | null;
+};
+
+export type DecideQueuedRunOwnershipInput = {
+  /** Wake admission's transaction; it already holds the issue lock. */
+  tx: unknown;
+  run: QueuedRunOwnershipSubject;
+};
+
+/** Ownership of a queued run that has not claimed the issue execution lock yet. */
+export interface QueuedRunOwnershipReader {
+  decideQueuedRunOwnershipInTx(input: DecideQueuedRunOwnershipInput): Promise<OwnershipOutcome>;
 }
 
 export type PromoteOrCancelDueRetryInput = {
