@@ -3,7 +3,8 @@ import { registerIssueVerificationRoutes } from "./issue-verification.js";
 import { assertCancelReason, assertClosingProofs } from "../services/issue-verification.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
-import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery } from "../services/workspace-restore-recovery-state.js";
+import { listExecutionHolds } from "../services/recovery/recovery-gaps.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
 import type { IssuePrivacyConstraints } from "@paperclipai/shared";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
@@ -9549,11 +9550,8 @@ export function issueRoutes(
       trigger: "read_projection",
       actor: getActorInfo(req),
     });
-    const retainedHolds = await db.select().from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-      sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
-      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
-    )).orderBy(desc(issueRecoveryActions.createdAt));
+    // Every hold `getExecutionBlocker` counts is listed, so the board can see and resolve what blocks the task (AGE-6911).
+    const retainedHolds = await listExecutionHolds(db, issue.companyId, issue.id);
     res.json({
       active,
       actions: [...(active ? [active] : []), ...retainedHolds

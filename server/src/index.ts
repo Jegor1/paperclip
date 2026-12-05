@@ -1585,6 +1585,13 @@ async function startServerWithDatabaseTeardown(
         if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
           logger.warn({ ...escalationRestored }, "startup recovery restarted tasks blocked by a board escalation");
         }
+        const gapsHandled = await heartbeat.reconcileRecoveryGaps().catch((err: unknown) => {
+          logger.error({ err }, "startup recovery-gaps pass failed");
+          return null;
+        });
+        if (gapsHandled && (gapsHandled.released > 0 || gapsHandled.escalated > 0 || gapsHandled.owned > 0 || gapsHandled.reowned > 0 || gapsHandled.closed > 0)) {
+          logger.warn({ ...gapsHandled }, "startup recovery closed gaps in internal recovery");
+        }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
         if (
           promotion.promoted > 0 ||
@@ -1836,6 +1843,13 @@ async function startServerWithDatabaseTeardown(
               });
               if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
                 logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
+              }
+              const gapsHandled = await heartbeat.reconcileRecoveryGaps().catch((err: unknown) => {
+                logger.error({ err }, "periodic recovery-gaps pass failed");
+                return null;
+              });
+              if (gapsHandled && (gapsHandled.released > 0 || gapsHandled.escalated > 0 || gapsHandled.owned > 0 || gapsHandled.reowned > 0 || gapsHandled.closed > 0)) {
+                logger.warn({ ...gapsHandled }, "periodic recovery closed gaps in internal recovery");
               }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
               if (
