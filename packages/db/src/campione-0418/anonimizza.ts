@@ -5,6 +5,14 @@
 // - ID: ogni UUID diventa un UUID derivato con HMAC; attori non UUID diventano «anon-<hash>».
 // La chiave è casuale per ogni esecuzione e non lascia mai la memoria: il campione non è reversibile.
 import { createHmac, randomBytes } from "node:crypto";
+import {
+  ISSUE_ORIGIN_KINDS,
+  ISSUE_PRIORITIES,
+  ISSUE_REVIEW_POLICIES,
+  ISSUE_STATUSES,
+  ISSUE_SURFACE_VISIBILITIES,
+  ISSUE_WORK_MODES,
+} from "@paperclipai/shared";
 import { isVerificaHeading } from "./verifica.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -13,10 +21,27 @@ const LOWER = "abcdefghijklmnopqrstuvwxyz";
 const UPPER = LOWER.toUpperCase();
 const DIGITS = "0123456789";
 
-/** Valori brevi e tecnici che non contengono dati personali e servono alla migrazione o alla lettura. */
+/**
+ * Chiavi i cui valori possono restare in chiaro, ma solo se il valore è in CODICI_TECNICI (elenco chiuso).
+ * Qualsiasi altro valore sotto queste chiavi (es. testo libero in `unblockDescriptor.action` o `reason`)
+ * viene anonimizzato come testo: nessun valore libero passa in chiaro per il solo nome della chiave.
+ */
 const CHIAVI_CON_VALORE_TECNICO = new Set([
   "status", "priority", "workMode", "work_mode", "visibility", "originKind", "origin_kind", "action",
   "actorType", "actor_type", "entityType", "entity_type", "source", "kind", "type", "reason", "_source",
+  "reviewPolicy", "review_policy",
+]);
+export const CODICI_TECNICI: ReadonlySet<string> = new Set<string>([
+  ...ISSUE_STATUSES,
+  ...ISSUE_PRIORITIES,
+  ...ISSUE_WORK_MODES,
+  ...ISSUE_ORIGIN_KINDS,
+  ...ISSUE_SURFACE_VISIBILITIES,
+  ...ISSUE_REVIEW_POLICIES,
+  // tipi di attore ed entità
+  "agent", "user", "system", "board", "issue", "comment", "project", "goal", "company", "approval",
+  // azioni di activity_log usate dalla migrazione 0418
+  "issue.created", "issue.updated",
 ]);
 const ATTORI_DI_SISTEMA = new Set(["system", "board", "local-board", "watchdog", "scheduler"]);
 
@@ -108,7 +133,7 @@ export class Anonimizzatore {
     if (typeof valore !== "string") return valore;
     if (UUID_RE.test(valore)) return this.id(valore);
     if (ISO_TS_RE.test(valore)) return valore;
-    if (chiave && CHIAVI_CON_VALORE_TECNICO.has(chiave) && /^[a-z0-9_.:-]{1,64}$/i.test(valore)) return valore;
+    if (chiave && CHIAVI_CON_VALORE_TECNICO.has(chiave) && CODICI_TECNICI.has(valore)) return valore;
     if (chiave && /(user|actor)_?id$/i.test(chiave)) return this.attore(valore);
     return this.testo(valore);
   }

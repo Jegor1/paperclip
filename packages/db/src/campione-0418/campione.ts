@@ -32,7 +32,7 @@ export const CASI = [
   { caso: 1, codice: "verifica_normale_aperto", criterio: "aperto, una sola sezione «## Verifica» non vuota, nessuna intestazione nei blocchi di codice, descrizione mai modificata dopo la creazione" },
   { caso: 2, codice: "due_sezioni", criterio: "aperto, almeno due sezioni «## Verifica» fuori dai blocchi di codice" },
   { caso: 3, codice: "sezione_vuota", criterio: "aperto, sezione «## Verifica» presente ma vuota" },
-  { caso: 4, codice: "intestazione_in_codice", criterio: "aperto, «## Verifica» dentro un blocco di codice recintato (la migrazione deve ignorarla)" },
+  { caso: 4, codice: "intestazione_in_codice", criterio: "aperto, «## Verifica» solo dentro un blocco di codice recintato, nessuna sezione reale (la migrazione deve ignorarla)" },
   { caso: 5, codice: "aperto_senza_verifica", criterio: "aperto, nessuna sezione «## Verifica» né dentro né fuori dai blocchi di codice" },
   { caso: 6, codice: "chiuso_con_verifica", criterio: "done o cancelled con sezione «## Verifica» non vuota (la migrazione non deve copiarla)" },
   { caso: 7, codice: "aperto_modificato", criterio: "aperto, una sezione «## Verifica» non vuota, almeno un issue.updated con details._previous.description dopo la creazione" },
@@ -84,7 +84,8 @@ function compatibile(caso: number, c: Candidato): boolean {
     case 1: return aperto && sezioni === 1 && !!testo && intestazioniInCodice === 0 && c.modifiche === 0;
     case 2: return aperto && sezioni >= 2;
     case 3: return aperto && sezioni >= 1 && testo === "";
-    case 4: return aperto && intestazioniInCodice >= 1;
+    // Solo casi puri: con una sezione reale la migrazione la copierebbe e non si proverebbe che ignora il codice.
+    case 4: return aperto && sezioni === 0 && intestazioniInCodice >= 1;
     case 5: return aperto && sezioni === 0 && intestazioniInCodice === 0;
     case 6: return !aperto && sezioni >= 1 && !!testo;
     case 7: return aperto && sezioni === 1 && !!testo && (c.modifiche ?? 0) > 0;
