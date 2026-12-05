@@ -100,6 +100,12 @@ describe("modifica (AGE-6934: vale la Verifica canonica)", () => {
     expect(() => assertVerificaOnUpdate(existing, { status: "done" })).not.toThrow();
     expect(() => assertVerificaOnUpdate({ ...old, originKind: "task_watchdog" }, { status: "done" })).not.toThrow();
   });
+  it("done con verifica canonica vuota o senza condizioni è rifiutato come senza verifica", () => {
+    for (const verifica of ["", "testo libero senza elenco di condizioni"]) {
+      const vuota = { ...existing, verifica, status: "todo" };
+      expect(() => assertVerificaOnUpdate(vuota, { status: "done" })).toThrow(/Chiusura rifiutata/);
+    }
+  });
   it("la prima verifica non si scrive dalla descrizione: serve la richiesta approvata", () => {
     const old = { id: "i3", description: "senza", verifica: null, status: "todo", createdAt: new Date("2026-01-01"), originKind: "manual" };
     expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}` })).toThrow(/direttamente/);

@@ -182,6 +182,14 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     await expect(crea`DELETE FROM verifica.issue_verifiche WHERE issue_id = ${issueId}`).rejects.toMatchObject({ code: "42501" });
   });
 
+  it("una sezione «## Verifica» vuota alla nascita non diventa canonica", async () => {
+    const { companyId, agentId } = await nuovoTask();
+    for (const descrizione of ["Fai.\n\n## Verifica\n\n## Note\nniente", "Fai.\n\n## Verifica\n   \n"]) {
+      const id = await seedIssue(app, companyId, agentId, "todo", descrizione);
+      expect(await crea`SELECT 1 FROM verifica.issue_verifiche WHERE issue_id = ${id}`).toHaveLength(0);
+    }
+  });
+
   it("decisione approvata, canonico, descrizione e storico nella stessa transazione di crea-task", async () => {
     const { companyId, agentId, issueId } = await nuovoTask();
     const [richiesta] = await app`INSERT INTO approvals (company_id, type, requested_by_agent_id, status, payload)

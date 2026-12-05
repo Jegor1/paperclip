@@ -166,6 +166,22 @@ describePostgres("Verifica canonica via API (AGE-6934)", () => {
     expect((await canonico(issueId))?.testo).toBe(VERIFICA);
   });
 
+  it("sezione «## Verifica» vuota alla creazione: niente canonico e l'agente non chiude senza PROVA", async () => {
+    const created = await request(await board())
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Vuota", description: "Fai la cosa.\n\n## Verifica\n\n## Note\nniente", status: "todo", assigneeAgentId: claude });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const issueId = created.body.id as string;
+    expect(await canonico(issueId)).toBeNull();
+    const client = await agent(claude, issueId);
+    const state = await request(client).get(`/api/issues/${issueId}/verifica`);
+    expect(state.body.verifica.presente).toBe(false);
+    const chiusura = await request(client).patch(`/api/issues/${issueId}`).send({ status: "done", comment: "Fatto, tutto a posto." });
+    expect(chiusura.status, JSON.stringify(chiusura.body)).toBe(422);
+    expect(JSON.stringify(chiusura.body)).toContain("verifica_mancante_per_done");
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("todo");
+  });
+
   it("errore dopo l'INSERT del task (etichetta inesistente) → 422 e nessun canonico né storico orfano", async () => {
     const verificaFallita = VERIFICA.replace("1.2.3", "6.6.6");
     const res = await request(await board()).post(`/api/companies/${companyId}/issues`).send({

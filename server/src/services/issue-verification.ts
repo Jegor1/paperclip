@@ -282,11 +282,16 @@ export function verificaDaScrivereAllaCreazione(description: string | null | und
   return parsed.count === 1 && parsed.text ? parsed.text : null;
 }
 
+/** Una Verifica senza condizioni (vuota, solo testo libero) non dice quando il task è fatto: per chiudere vale come assente. */
+function haVerificaChiudibile(verifica: string | null): boolean {
+  return verifica !== null && verificaItems(verifica).length > 0;
+}
+
 /**
  * Aggiornamento di un task esistente (AGE-6934):
  *  - con una Verifica canonica, la descrizione deve riportarla identica: né testo diverso, né cancellazione, né duplicati;
  *  - senza Verifica canonica non la si scrive dalla descrizione (prima scrittura diretta): serve una richiesta approvata;
- *  - `done` solo con la Verifica canonica.
+ *  - `done` solo con una Verifica canonica che abbia almeno una condizione.
  */
 export function assertVerificaOnUpdate(existing: IssueLike, patch: { description?: string | null; status?: string }) {
   const regulated = isRegulated(existing.originKind);
@@ -312,7 +317,7 @@ export function assertVerificaOnUpdate(existing: IssueLike, patch: { description
       }
     }
   }
-  if (patch.status === "done" && existing.status !== "done" && regulated && existing.verifica === null) {
+  if (patch.status === "done" && existing.status !== "done" && regulated && !haVerificaChiudibile(existing.verifica)) {
     throw unprocessable(
       "Chiusura rifiutata: il task non ha la verifica, quindi non si può dire quando è fatto (regola di Jegor, AGE-5163). "
         + "Prima la verifica (richiesta approvata da un agente di un vendor diverso, o da Jegor), "
@@ -751,7 +756,7 @@ export function assertCancelReason(issue: { originKind?: string | null; status: 
 /** Le prove si contano sulla Verifica canonica (`verifica`), non sulla descrizione (AGE-6934). */
 export function assertClosingProofs(issue: { verifica: string | null; originKind?: string | null; status: string }, commentBody: string | null | undefined) {
   if (!isRegulated(issue.originKind) || issue.status === "done") return;
-  if (issue.verifica === null) return; // lo segnala assertVerificaOnUpdate
+  if (!haVerificaChiudibile(issue.verifica)) return; // lo segnala assertVerificaOnUpdate
   const dup = duplicateClosingProofs(commentBody);
   if (dup.length > 0) {
     throw unprocessable(

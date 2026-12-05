@@ -154,7 +154,8 @@ DECLARE
 	s record;
 BEGIN
 	SELECT * INTO s FROM verifica.estrai_sezione(NEW.description);
-	IF s.testo IS NULL THEN
+	-- Una sezione vuota non diventa canonica: il task resta senza Verifica e non si chiude finché non ne ha una approvata.
+	IF s.testo IS NULL OR btrim(s.testo, E' \t\r\n') = '' THEN
 		RETURN NULL;
 	END IF;
 	INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id, scritta_per_utente_id)
