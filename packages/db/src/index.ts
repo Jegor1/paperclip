@@ -42,5 +42,15 @@ export { loadWithoutEmbeddedPostgresExitHooks } from "./embedded-postgres-lifecy
 export { issueRelations } from "./schema/issue_relations.js";
 export { issueReferenceMentions } from "./schema/issue_reference_mentions.js";
 export * from "./schema/index.js";
+export { issueVerifiche, verificaRevisioni, verificaDaRicontrollare, verificaSchema } from "./verifica-schema.js";
+export {
+  CREA_TASK_ROLE,
+  VERIFICA_OWNER_ROLE,
+  CREA_TASK_GRANTS,
+  applyVerificaBoundary,
+  creaTaskConnectionString,
+  ensureCreaTaskRole,
+  scramSha256Verifier,
+} from "./verifica-boundary.js";
 
 export { signalDatabaseWork, subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "./work-signals.js";

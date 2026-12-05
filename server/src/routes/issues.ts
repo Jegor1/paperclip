@@ -1,6 +1,7 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes } from "./issue-verification.js";
 import { assertCancelReason, assertClosingProofs } from "../services/issue-verification.js";
+import { verificaCanonica } from "../services/verifica-crea-task.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
@@ -10889,8 +10890,6 @@ export function issueRoutes(
     getAccessibleResource: getAccessibleResource as any,
     assertReadAllowed: (req, res, issue) => assertIssueReadAllowed(req, res, issue as any),
     assertMutationAllowed: (req, res, issue) => assertAgentIssueMutationAllowed(req, res, issue as any, { allowVisibleIssueWrite: true }),
-    applyDescription: (issueId, description, actor) =>
-      svc.update(issueId, { description, actorAgentId: actor.agentId ?? null, actorUserId: actor.userId ?? null }),
     addComment: (issueId, body, actor) => svc.addComment(issueId, body, actor),
     wakeup: (agentId, options) => heartbeat.wakeup(agentId, options as any),
   });
@@ -13688,7 +13687,7 @@ export function issueRoutes(
             .limit(1);
           closingBody = recent[0]?.body ?? null;
         }
-        if (req.body.status === "done") assertClosingProofs(existing, closingBody);
+        if (req.body.status === "done") assertClosingProofs({ ...existing, verifica: await verificaCanonica(db, existing.id) }, closingBody);
         else assertCancelReason(existing, closingBody);
       }
       const isClosed = isClosedIssueStatus(existing.status);

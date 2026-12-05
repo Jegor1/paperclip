@@ -51,7 +51,9 @@ DO $$
 DECLARE r record;
 BEGIN
 	EXECUTE 'ALTER SCHEMA verifica OWNER TO paperclip_verifica_owner';
-	FOR r IN SELECT c.relname, c.relkind FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind IN ('r', 'S') LOOP
+	FOR r IN SELECT c.relname, c.relkind FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind IN ('r', 'S')
+		-- le sequenze di una colonna (bigserial) seguono la tabella: cambiarle a parte è un errore
+		AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i')) LOOP
 		EXECUTE format('ALTER %s verifica.%I OWNER TO paperclip_verifica_owner',
 			CASE r.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, r.relname);
 	END LOOP;
@@ -84,6 +86,9 @@ GRANT SELECT ON verifica.revisioni, verifica.da_ricontrollare TO paperclip_crea_
 GRANT EXECUTE ON FUNCTION verifica.estrai_sezione(text) TO paperclip_crea_task;
 GRANT USAGE ON SCHEMA public TO paperclip_crea_task;
 GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_approvals TO paperclip_crea_task;
+-- AGE-6934: nella stessa transazione crea-task chiude la richiesta approvata e riallinea la descrizione.
+GRANT UPDATE (status, payload, decision_note, decided_by_user_id, decided_at, updated_at) ON public.approvals TO paperclip_crea_task;
+GRANT UPDATE (description, updated_at) ON public.issues TO paperclip_crea_task;
 
 -- Il ruolo dell'app non deve poter scavalcare permessi e trigger. Da superuser lo fa tutto: si declassa
 -- solo con -v declassa_app=1 e solo se resta un altro superuser con login.
@@ -148,6 +153,18 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
 	SELECT 'crea-task può scrivere la Verifica',
 		has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'INSERT')
 		AND has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'UPDATE'), ''
+	UNION ALL
+	SELECT 'crea-task può chiudere la richiesta e riallineare la descrizione (AGE-6934)',
+		has_column_privilege('paperclip_crea_task', 'public.approvals', 'status', 'UPDATE')
+		AND has_column_privilege('paperclip_crea_task', 'public.issues', 'description', 'UPDATE'), ''
+	UNION ALL
+	SELECT 'crea-task senza altri permessi di scrittura',
+		NOT (has_table_privilege('paperclip_crea_task', 'public.issues', 'INSERT')
+			OR has_table_privilege('paperclip_crea_task', 'public.issues', 'DELETE')
+			OR has_column_privilege('paperclip_crea_task', 'public.issues', 'status', 'UPDATE')
+			OR has_table_privilege('paperclip_crea_task', 'public.approvals', 'INSERT')
+			OR has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'DELETE')
+			OR has_table_privilege('paperclip_crea_task', 'verifica.revisioni', 'INSERT')), ''
 	UNION ALL
 	SELECT 'guardia sui trigger attiva', EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'verifica_guardia_trigger' AND evtenabled <> 'D'), ''
 	UNION ALL

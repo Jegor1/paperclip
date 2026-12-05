@@ -1,5 +1,6 @@
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
+import { assertVerificaOnCreate, assertVerificaOnUpdate, verificaDaScrivereAllaCreazione } from "./issue-verification.js";
+import { scriviVerificaAllaCreazione, verificaCanonica } from "./verifica-crea-task.js";
 import { recordChatHandoff, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -10421,6 +10422,17 @@ export function issueService(db: Db) {
         );
 
         const [issue] = await tx.insert(issues).values(values).returning();
+        // AGE-6934: la Verifica canonica nasce con il task, scritta dalla connessione crea-task prima del COMMIT.
+        const verificaIniziale = verificaDaScrivereAllaCreazione(issue.description);
+        if (verificaIniziale !== null) {
+          await scriviVerificaAllaCreazione({
+            issueId: issue.id,
+            companyId: issue.companyId,
+            testo: verificaIniziale,
+            agentId: issueData.createdByAgentId ?? null,
+            userId: issueData.createdByUserId ?? null,
+          });
+        }
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
         if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
           await tx.insert(issueAccessGrants).values({
@@ -10871,7 +10883,12 @@ export function issueService(db: Db) {
         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
       if (!existing) return null;
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
-      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      if (data.description !== undefined || data.status === "done") {
+        assertVerificaOnUpdate(
+          { ...existing, verifica: await verificaCanonica(dbOrTx, existing.id) },
+          { description: data.description, status: data.status },
+        );
+      }
       // AGE-5208: il vincolo «verifica prima del lavoro» è solo su done: qui non si blocca (faceva fallire i giri).
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
