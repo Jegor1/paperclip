@@ -267,6 +267,22 @@ describe("decideScheduledRetryGate", () => {
 });
 
 describe("decideQueuedRunStaleness", () => {
+  // AGE-7228: the named approver of a pending verification change is not the
+  // assignee, but its wake is the only path that can decide the request.
+  it("admits the pending verification approver and still cancels anyone else", () => {
+    const approverWake = {
+      ...baseStalenessFacts(),
+      issueAssigneeAgentId: "requester",
+      wakeReason: "verification_change_requested",
+    } satisfies QueuedRunFacts;
+    expect(decideQueuedRunStaleness({ ...approverWake, isPendingVerificationApproverWake: true }, NOW))
+      .toEqual({ stale: false });
+    expect(decideQueuedRunStaleness(approverWake, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+    expect(decideQueuedRunStaleness({ ...approverWake, isPendingVerificationApproverWake: false }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+  });
+
   it("is not stale when every rule passes", () => {
     expect(decideQueuedRunStaleness(baseStalenessFacts(), NOW)).toEqual({
       stale: false,
