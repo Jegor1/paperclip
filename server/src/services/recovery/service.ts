@@ -1060,6 +1060,14 @@ export type StrandedRecoveryOutcome = {
   continuationRefused?: boolean;
 };
 
+function buildRetriedRecoveryNoticeSeed(input: Parameters<typeof buildNoRunningExecutionNoticeSeed>[0]) {
+  const notice = buildNoRunningExecutionNoticeSeed(input);
+  const prefix = input.status === "todo"
+    ? "Paperclip automatically retried dispatch for this assigned `todo` issue"
+    : "Paperclip automatically retried continuation for this assigned `in_progress` issue";
+  return { ...notice, body: `${prefix}, but it still has no live execution path. ${notice.body}` };
+}
+
 export function recoveryService(
   db: Db,
   deps: {
@@ -5257,6 +5265,7 @@ export function recoveryService(
             previousStatus: issue.status as StrandedPreviousStatus,
             latestRun,
             comment:
+              "Paperclip cannot safely continue automatic recovery because the original assignee is not invokable. " +
               `${agent && agent.companyId === issue.companyId ? agent.name : "The assigned agent"} can't run right now, so Paperclip stopped this task instead of retrying it. ` +
               "It is still assigned to them. To continue, resume or fix the agent, or assign the task to someone else.",
           });
@@ -6033,7 +6042,7 @@ export function recoveryService(
             issue,
             previousStatus: "todo",
             latestRun,
-            notice: buildNoRunningExecutionNoticeSeed({
+            notice: buildRetriedRecoveryNoticeSeed({
               status: "todo",
               workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
             }),
@@ -6079,7 +6088,7 @@ export function recoveryService(
             issue,
             previousStatus: "todo",
             latestRun,
-            notice: buildNoRunningExecutionNoticeSeed({
+            notice: buildRetriedRecoveryNoticeSeed({
               status: "todo",
               workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
             }),
@@ -6320,7 +6329,7 @@ export function recoveryService(
               issue,
               previousStatus: "in_progress",
               latestRun,
-              notice: buildNoRunningExecutionNoticeSeed({
+              notice: buildRetriedRecoveryNoticeSeed({
                 status: "in_progress",
                 attempts: consecutive,
                 workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
@@ -6383,7 +6392,7 @@ export function recoveryService(
           previousStatus: "in_progress",
           latestRun,
           notice: recoveryOutcome.retryExhausted
-            ? buildNoRunningExecutionNoticeSeed({
+            ? buildRetriedRecoveryNoticeSeed({
                 status: "in_progress",
                 workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
               })
