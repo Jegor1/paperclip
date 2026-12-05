@@ -150,6 +150,8 @@ export type QueuedRunFacts = {
   isInteractionWake: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /** Verified from a pending verification change on this issue that names the run's agent as approver (AGE-7228). */
+  isPendingVerificationApproverWake?: boolean;
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
@@ -174,6 +176,7 @@ type OwnershipFacts = {
   isInteractionWake?: boolean;
   isCurrentReviewParticipant?: boolean;
   isAuthorizedSourceScopedRecovery?: boolean;
+  isPendingVerificationApproverWake?: boolean;
 };
 
 type OwnershipOutcome = "current_owner" | "reassigned";
@@ -189,6 +192,7 @@ function decideIssueOwnership(facts: OwnershipFacts): OwnershipOutcome {
   if (facts.isInteractionWake) return "current_owner";
   if (facts.isCurrentReviewParticipant) return "current_owner";
   if (facts.isAuthorizedSourceScopedRecovery) return "current_owner";
+  if (facts.isPendingVerificationApproverWake) return "current_owner";
   return "reassigned";
 }
 
@@ -579,6 +583,7 @@ export function decideQueuedRunStaleness(
       facts.reviewParticipant.participantIsAgent &&
       facts.reviewParticipant.participantAgentId === facts.runAgentId,
     isAuthorizedSourceScopedRecovery: facts.isAuthorizedSourceScopedRecovery,
+    isPendingVerificationApproverWake: facts.isPendingVerificationApproverWake,
   });
   if (ownership === "reassigned") {
     return {

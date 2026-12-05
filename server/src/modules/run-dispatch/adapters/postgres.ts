@@ -24,6 +24,10 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-
 import { connectionContinuationPendingResponse } from "../../../services/satisfied-connection-intents.js";
 import { collectDispositionRepairSourceState } from "../../../services/recovery/disposition-repair.js";
 import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../../services/recovery/legacy-continuation.js";
+import {
+  VERIFICATION_APPROVER_WAKE_REASON,
+  isPendingVerificationApprover,
+} from "../../../services/verification-approver-wake.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { issueService } from "../../../services/issues.js";
@@ -581,6 +585,12 @@ export function createPostgresRunDispatchAdapter(
             .limit(1)
             .then((rows) => Boolean(rows[0]))
         : false;
+    // A deferred wake is rebuilt without its approvalId, so prove the approver
+    // from the pending request itself rather than from the run context.
+    const isPendingVerificationApproverWake =
+      issue && wakeReason === VERIFICATION_APPROVER_WAKE_REASON && issue.assigneeAgentId !== input.agentId
+        ? await isPendingVerificationApprover(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId })
+        : false;
 
     const retryReasonKind = classifyRetryReasonKind(retryReason);
     // Dependency edges can change after scheduled promotion without changing
@@ -610,6 +620,7 @@ export function createPostgresRunDispatchAdapter(
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
       isAuthorizedSourceScopedRecovery,
+      isPendingVerificationApproverWake,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),

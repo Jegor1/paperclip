@@ -12,6 +12,7 @@ import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
   LEGACY_DISPOSITION_REPAIR_INSTRUCTION, type LegacyDispositionEpisode,
 } from "./legacy-continuation.js";
+import { reconcileStrandedVerificationApprovers } from "../verification-approver-wake.js";
 import { hasLiveLegacyController } from "../legacy-controller-lease.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { isWaitingConversation, settleConversationTurn, deliverConversationComments } from "../agent-conversations.js";
@@ -4461,9 +4462,17 @@ export function recoveryService(
       recentProgressExempted: 0,
       operatorCancelExempted: 0,
       onboardingFirstTaskExempted: 0,
+      verificationApproverRewoken: 0,
       skipped: 0,
       issueIds: [] as string[],
     };
+
+    // A pending verification change counts as a durable wait for the
+    // requester below; keep that wait honest by re-waking a lost approver.
+    if (!opts?.issueCreatedAtGte) {
+      const approvers = await reconcileStrandedVerificationApprovers(db, { enqueueWakeup: deps.enqueueWakeup });
+      result.verificationApproverRewoken = approvers.woken;
+    }
 
     const candidateIssueIds = candidates.map((issue) => issue.id);
     const unfinishedGoalBindings = new Set<string>();
