@@ -31,6 +31,8 @@ const CASI_FIXTURE = {
   6: descr("## Verifica\n- chiuso ma con verifica"),
   7: descr("## Verifica\n- dopo le modifiche di Pellegrinotti"),
 } as const;
+// Caso 4 «misto»: «## Verifica» nel codice ma anche una sezione reale. Non prova l'esclusione del codice.
+const MISTO_4 = descr("```md\n## Verifica\n- nel codice\n```\n\n## Verifica\n- sezione reale");
 
 describe("anonimizzazione", () => {
   it("preserva struttura, intestazioni Verifica e lunghezza; toglie i testi", () => {
@@ -63,6 +65,27 @@ describe("anonimizzazione", () => {
     expect(JSON.stringify(d)).not.toContain("AGE-12");
   });
 
+  it("nei dettagli resta in chiaro solo un elenco chiuso di codici", () => {
+    const a = new Anonimizzatore();
+    const d = a.dettagli({
+      unblockDescriptor: { action: "Mariangela", kind: "Pellegrinotti" },
+      reason: "Pellegrinotti",
+      status: "todo",
+      priority: "high",
+      action: "issue.updated",
+      source: "valore-libero",
+    }) as { unblockDescriptor: { action: string; kind: string }; reason: string; status: string; priority: string; action: string; source: string };
+    const json = JSON.stringify(d);
+    expect(json).not.toContain("Mariangela");
+    expect(json).not.toContain("Pellegrinotti");
+    expect(json).not.toContain("valore-libero");
+    expect(d.unblockDescriptor.action).toHaveLength("Mariangela".length);
+    expect(d.reason).toHaveLength("Pellegrinotti".length);
+    expect(d.status).toBe("todo");
+    expect(d.priority).toBe("high");
+    expect(d.action).toBe("issue.updated");
+  });
+
   it("cartella di uscita solo nel polmone", () => {
     expect(() => cartellaNelPolmone("/tmp/fuori", "/home/agenzia/polmone")).toThrow();
     expect(() => cartellaNelPolmone("/home/agenzia/polmone/../x", "/home/agenzia/polmone")).toThrow();
@@ -78,6 +101,7 @@ describeEmbedded("campione 0418 su Postgres embedded", () => {
   const agente = randomUUID();
   const utente = "utente-reale-42";
   const ids: Record<number, string> = {};
+  let misto4 = "";
   const originali: string[] = [];
   const limiti: Limiti = { pagina: 5, maxIssue: 60, maxAttivitaPerPagina: 200, maxStoricoPerIssue: 50 };
 
@@ -106,6 +130,8 @@ describeEmbedded("campione 0418 su Postgres embedded", () => {
     const quando = () => new Date(t0 + (k += 1) * 60_000);
     // Il caso raro (codice) è il più vecchio: la selezione deve arrivarci a pagine.
     ids[4] = await issue(company, CASI_FIXTURE[4], "todo", quando());
+    // Il misto è più recente del caso 4 puro: la selezione lo incontra prima e deve scartarlo.
+    misto4 = await issue(company, MISTO_4, "todo", quando());
     for (const caso of [1, 2, 3, 5, 6, 7] as const) {
       ids[caso] = await issue(company, CASI_FIXTURE[caso], caso === 6 ? "done" : "in_progress", quando());
     }
@@ -117,7 +143,7 @@ describeEmbedded("campione 0418 su Postgres embedded", () => {
     for (let i = 1; i <= 3; i += 1) {
       await attivita(ids[7]!, "issue.updated", { description: CASI_FIXTURE[7], _previous: { description: `versione ${i} di ${NOME}` } }, new Date(creato7.getTime() + i * 1000));
     }
-    await attivita(ids[1]!, "issue.updated", { status: "in_progress", _previous: { status: "todo" } }, new Date(t0 + 999_000));
+    await attivita(ids[1]!, "issue.updated", { status: "in_progress", unblockDescriptor: { action: "Mariangela" }, reason: "Pellegrinotti", _previous: { status: "todo" } }, new Date(t0 + 999_000));
     await attivita(ids[6]!, "issue.updated", { status: "done", _previous: { status: "in_progress" } }, new Date(t0 + 999_000));
     // Altra azienda: solo un caso, per la diagnosi.
     await sql`insert into issues (company_id, title, description, status) values (${companyParziale}, 'x', ${CASI_FIXTURE[5]}, 'todo')`;
@@ -135,6 +161,8 @@ describeEmbedded("campione 0418 su Postgres embedded", () => {
     const scelti = Object.fromEntries([...sel.scelti].map(([n, c]) => [n, c.id]));
     expect(scelti).toMatchObject(rari);
     expect(sel.scelti.get(5)!.lettura).toMatchObject({ sezioni: 0, intestazioniInCodice: 0 });
+    expect(Object.values(scelti)).not.toContain(misto4);
+    expect(sel.scelti.get(4)!.lettura).toMatchObject({ sezioni: 0 });
     expect(sel.scelti.size).toBe(7);
     expect(sel.issueLette).toBeLessThanOrEqual(limiti.maxIssue);
     expect(sel.pagine).toBeGreaterThan(1);
