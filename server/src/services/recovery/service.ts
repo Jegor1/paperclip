@@ -4,6 +4,10 @@ import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.j
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
+import {
+  DEFERRED_WAKE_HOLDER_RUN_STATUSES,
+  isDeferredWakeLiveExecutionPath,
+} from "./deferred-wake-liveness.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting } from "../execution-recovery-attempt.js";
@@ -1101,6 +1105,66 @@ export function recoveryService(
     return { consecutive, latestFinishedAt };
   }
 
+  // A deferred wake is only a live path while a holder run can promote it or
+  // while it is fresh; an orphaned one must not hide stranded work (AGE-7073).
+  async function hasLiveDeferredWake(
+    companyId: string,
+    issueId: string,
+    agentId?: string | null,
+  ) {
+    const wakes = await db
+      .select({
+        companyId: agentWakeupRequests.companyId,
+        agentId: agentWakeupRequests.agentId,
+        createdAt: agentWakeupRequests.createdAt,
+      })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+          agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
+        ),
+      );
+    if (wakes.length === 0) return false;
+    const [issue, holderRuns] = await Promise.all([
+      db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          assigneeAgentId: issues.assigneeAgentId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+        .then((rows) => rows[0] ?? null),
+      db
+        .select({
+          companyId: heartbeatRuns.companyId,
+          agentId: heartbeatRuns.agentId,
+          status: heartbeatRuns.status,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            inArray(heartbeatRuns.status, [...DEFERRED_WAKE_HOLDER_RUN_STATUSES]),
+            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          ),
+        ),
+    ]);
+    if (!issue) return false;
+    const now = new Date();
+    return wakes.some((wake) =>
+      isDeferredWakeLiveExecutionPath({
+        wake: { ...wake, issueId },
+        issue,
+        holderRuns: holderRuns.map((run) => ({ ...run, issueId })),
+        now,
+      }),
+    );
+  }
+
   async function hasActiveExecutionPath(
     companyId: string,
     issueId: string,
@@ -1122,19 +1186,7 @@ export function recoveryService(
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
-      db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, companyId),
-            eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
-            agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
+      hasLiveDeferredWake(companyId, issueId, agentId),
       db
         .select({ id: nativeRunFinalizations.runId })
         .from(nativeRunFinalizations)

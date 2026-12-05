@@ -12041,6 +12041,69 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
   });
 
+  describe("deferred wakes as execution paths (AGE-7073)", () => {
+    async function seedDeferredWake(input: { companyId: string; agentId: string; issueId: string; ageMs: number }) {
+      const createdAt = new Date(Date.now() - input.ageMs);
+      const id = randomUUID();
+      await db.insert(agentWakeupRequests).values({
+        id, companyId: input.companyId, agentId: input.agentId, source: "assignment", triggerDetail: "system",
+        reason: "issue_assigned", payload: { issueId: input.issueId }, status: "deferred_issue_execution",
+        requestedAt: createdAt, createdAt, updatedAt: createdAt,
+      });
+      return id;
+    }
+
+    it("recovers stranded work whose only path is a deferred wake older than 10 minutes without a holder run", async () => {
+      const { companyId, agentId, issueId } = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "failed" });
+      await seedDeferredWake({ companyId, agentId, issueId, ageMs: 11 * 60_000 });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(1);
+      expect(result.issueIds).toEqual([issueId]);
+    });
+
+    it("leaves stranded work alone while its deferred wake is younger than 10 minutes", async () => {
+      const { companyId, agentId, issueId } = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "failed" });
+      await seedDeferredWake({ companyId, agentId, issueId, ageMs: 9 * 60_000 });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(0);
+      expect(result.issueIds).not.toContain(issueId);
+    });
+
+    it("leaves stranded work alone while an old deferred wake has a scheduled_retry holder", async () => {
+      const { companyId, agentId, issueId } = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "failed" });
+      await seedDeferredWake({ companyId, agentId, issueId, ageMs: 60 * 60_000 });
+      await db.insert(heartbeatRuns).values({
+        id: randomUUID(), companyId, agentId, invocationSource: "automation", triggerDetail: "system",
+        status: "scheduled_retry", scheduledRetryAt: new Date(Date.now() + 60 * 60_000), scheduledRetryAttempt: 1,
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
+      });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(0);
+      expect(result.issueIds).not.toContain(issueId);
+    });
+
+    it("recovers stranded work when the only deferred wake belongs to an ex-assignee", async () => {
+      const { companyId, issueId } = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "failed" });
+      const exAssigneeId = randomUUID();
+      await db.insert(agents).values({
+        id: exAssigneeId, companyId, name: "ExAssignee", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      await seedDeferredWake({ companyId, agentId: exAssigneeId, issueId, ageMs: 60_000 });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(1);
+      expect(result.issueIds).toEqual([issueId]);
+    });
+  });
+
   it("does not run generic continuation recovery for a paused unfinished session goal", async () => {
     const { companyId, agentId, issueId, runId } =
       await seedStrandedIssueFixture({
