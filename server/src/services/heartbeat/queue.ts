@@ -203,7 +203,10 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   treeControlSvc: Pick<ReturnType<typeof issueTreeControlService>, "getActivePauseHoldGate">;
   budgets: Pick<ReturnType<typeof budgetService>, "getInvocationBlock">;
   instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">;
-  runDispatch: Pick<ReturnType<typeof createRunDispatch>, "cancelStaleQueuedRun">;
+  runDispatch: Pick<
+    ReturnType<typeof createRunDispatch>,
+    "cancelStaleQueuedRun" | "decideQueuedRunOwnership"
+  >;
   wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "createAdmissionTransactionScope" | "admitWakeBehindIssueExecution">;
   activeRunExecutions: Set<string>;
   activeRunExecutionPromises: Set<Promise<void>>;
@@ -1192,6 +1195,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           },
           "claimQueuedRun: withheld queued run at the execution gate",
         );
+        // The reassigned run never started, so nothing else will release the
+        // issue for the new assignee. Promote its deferred wake after commit,
+        // as the other pre-start cancellations in this claim do.
+        if (staleness.outcome === "cancelled" && staleness.errorCode === "issue_assignee_changed") {
+          await releaseIssueExecutionAndPromote(run, {
+            suppressImmediateRecovery: true, deferredPostCommitEffects,
+          });
+        }
         return null;
       }
     }
@@ -3674,17 +3685,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // claimed running run. If zero rows matched, leave
           // `activeExecutionRun` populated so the defer path runs
           // normally against the now-running holder.
-          if (
-            activeExecutionRun &&
-            activeExecutionRun.status !== "running" &&
-            issue.assigneeAgentId &&
-            activeExecutionRun.agentId !== issue.assigneeAgentId
-          ) {
-            await notifyInstructionCollection(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
-            await notifyExternalAgentSettlement(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
-            await notifyCancelledWorkspacePreservation(tx, { companyId: activeExecutionRun.companyId, runId: activeExecutionRun.id });
-            await notifyUnsafeWorkspaceExportRunChange(tx, activeExecutionRun);
-            await notifyChatRunMilestones(tx, { companyId: activeExecutionRun.companyId, issueId: issue.id });
+          const releaseReassignedHolder = async (
+            holder: typeof heartbeatRuns.$inferSelect,
+          ) => {
             const cancelled = await tx
               .update(heartbeatRuns)
               .set({
@@ -3697,32 +3700,50 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               })
               .where(
                 and(
-                  eq(heartbeatRuns.id, activeExecutionRun.id),
-                  eq(heartbeatRuns.status, activeExecutionRun.status),
+                  eq(heartbeatRuns.id, holder.id),
+                  eq(heartbeatRuns.status, holder.status),
                 ),
               )
               .returning();
-            if (cancelled.length > 0) {
-              cancelledRunsToEmit.push(cancelled[0]);
-              if (activeExecutionRun.wakeupRequestId) {
-                await tx
-                  .update(agentWakeupRequests)
-                  .set({
-                    status: "cancelled",
-                    finishedAt: new Date(),
-                    error:
-                      "Execution lock released after issue reassigned to a different agent",
-                    updatedAt: new Date(),
-                  })
-                  .where(
-                    eq(
-                      agentWakeupRequests.id,
-                      activeExecutionRun.wakeupRequestId,
-                    ),
-                  );
-              }
-              activeExecutionRun = null;
+            if (cancelled.length === 0) return false;
+            cancelledRunsToEmit.push(cancelled[0]);
+            await notifyInstructionCollection(tx, { companyId: holder.companyId, runId: holder.id });
+            await notifyExternalAgentSettlement(tx, { companyId: holder.companyId, runId: holder.id });
+            await notifyCancelledWorkspacePreservation(tx, { companyId: holder.companyId, runId: holder.id });
+            await notifyUnsafeWorkspaceExportRunChange(tx, cancelled[0]);
+            await notifyChatRunMilestones(tx, { companyId: holder.companyId, issueId: issue.id });
+            if (holder.wakeupRequestId) {
+              await tx
+                .update(agentWakeupRequests)
+                .set({
+                  status: "cancelled",
+                  finishedAt: new Date(),
+                  error:
+                    "Execution lock released after issue reassigned to a different agent",
+                  updatedAt: new Date(),
+                })
+                .where(eq(agentWakeupRequests.id, holder.wakeupRequestId));
             }
+            return true;
+          };
+
+          // A queued holder is judged by the claim gate's ownership rule, so
+          // a review participant or an authorized recovery keeps its lock.
+          const isReassignedHolder = async (
+            holder: typeof heartbeatRuns.$inferSelect,
+          ) =>
+            holder.status !== "queued" ||
+            (await runDispatch.decideQueuedRunOwnership({ tx, run: holder })) === "reassigned";
+
+          if (
+            activeExecutionRun &&
+            activeExecutionRun.status !== "running" &&
+            issue.assigneeAgentId &&
+            activeExecutionRun.agentId !== issue.assigneeAgentId &&
+            (await isReassignedHolder(activeExecutionRun)) &&
+            (await releaseReassignedHolder(activeExecutionRun))
+          ) {
+            activeExecutionRun = null;
           }
 
           if (!activeExecutionRun && issue.executionRunId) {
@@ -3759,8 +3780,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .limit(1)
               .then((rows) => rows[0] ?? null);
 
+            // A queued run has not claimed the lock yet, so the stale-holder
+            // check above never saw it. Adopting a former assignee's queued
+            // run would park this wake behind a run the claim gate is about
+            // to cancel, with nobody left to wake the new assignee (AGE-6889).
+            // The ownership rule is the claim gate's own, so reviewers,
+            // interaction wakes and authorized recoveries are still adopted.
             if (legacyRun) {
               if (await cancelStaleScheduledRetry(legacyRun)) {
+                activeExecutionRun = null;
+              } else if (
+                legacyRun.status === "queued" &&
+                (await runDispatch.decideQueuedRunOwnership({
+                  tx,
+                  run: legacyRun,
+                })) === "reassigned" &&
+                (await releaseReassignedHolder(legacyRun))
+              ) {
                 activeExecutionRun = null;
               } else {
                 activeExecutionRun = legacyRun;
