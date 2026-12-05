@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { open } from "node:fs/promises";
-import { constants } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { get } from "node:http";
 import path from "node:path";
-import { runSetupTokenLogin } from "@paperclipai/adapter-claude-local/server";
 import { runDeviceLogin } from "@paperclipai/adapter-codex-local/server";
 import { ensureCommandResolvable, resolveCommandForLogs } from "@paperclipai/adapter-utils/server-utils";
 import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
@@ -12,7 +12,7 @@ export type LocalBrowserLoginState = {
   code?: string;
   outcome?: "success" | "failure";
   error?: string;
-  submitCode?: (code: string) => void;
+  submitCallback?: (url: string) => Promise<void>;
   abort: () => void;
 };
 
@@ -46,11 +46,82 @@ _, status = os.waitpid(pid, 0)
 sys.exit(os.waitstatus_to_exitcode(status))
 `;
 
-/** Run the same browser-code login used by sandbox connections on the local host. */
+// Claude prints a fallback URL that redirects to a code page. Its browser
+// launch receives a different URL whose redirect is the live loopback listener.
+// Keep that URL in the private attempt home; never parse provider terminal text.
+const PYTHON_BROWSER_HELPER = String.raw`#!/usr/bin/env python3
+import os, sys
+if len(sys.argv) != 2 or len(sys.argv[1]) > 8192:
+    sys.exit(1)
+file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "__BROWSER_URL_FILE__")
+fd = os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+try:
+    os.write(fd, sys.argv[1].encode("utf-8"))
+finally:
+    os.close(fd)
+`;
+
+function expectedCallback(authorizationUrl: string) {
+  const auth = new URL(authorizationUrl);
+  if (auth.protocol !== "https:" || ![
+    "https://claude.com/cai/oauth/authorize",
+    "https://claude.ai/oauth/authorize",
+  ].includes(auth.origin + auth.pathname) || auth.username || auth.password || auth.hash ||
+      auth.searchParams.getAll("state").length !== 1 ||
+      auth.searchParams.getAll("redirect_uri").length !== 1 ||
+      auth.searchParams.get("code_challenge_method") !== "S256")
+    throw new Error("Invalid browser authorization URL");
+  const state = auth.searchParams.get("state");
+  const redirect = new URL(auth.searchParams.get("redirect_uri")!);
+  if (!state || state.length > 512 || redirect.protocol !== "http:" ||
+      !["localhost", "127.0.0.1"].includes(redirect.hostname) ||
+      !redirect.port || redirect.pathname !== "/callback" || redirect.search || redirect.hash ||
+      redirect.username || redirect.password)
+    throw new Error("Invalid browser authorization URL");
+  return { port: redirect.port, state };
+}
+
+/** Validate every byte before constructing a loopback-only request. */
+export function localCallbackTarget(input: string, authorizationUrl: string): URL {
+  if (input.length > 8192 || !/^http:\/\/(?:localhost|127\.0\.0\.1):[0-9]{2,5}\/callback\?/u.test(input))
+    throw new Error("Invalid callback URL");
+  const { port, state } = expectedCallback(authorizationUrl);
+  const callback = new URL(input);
+  if (callback.protocol !== "http:" || !["localhost", "127.0.0.1"].includes(callback.hostname) ||
+      callback.port !== port || callback.pathname !== "/callback" || callback.hash ||
+      callback.username || callback.password || callback.searchParams.getAll("code").length !== 1 ||
+      callback.searchParams.getAll("state").length !== 1 ||
+      [...callback.searchParams.keys()].some((key) => key !== "code" && key !== "state") ||
+      callback.searchParams.get("state") !== state)
+    throw new Error("Invalid callback URL");
+  const code = callback.searchParams.get("code");
+  if (!code || code.length > 4096) throw new Error("Invalid callback URL");
+  const target = new URL(`http://127.0.0.1:${port}/callback`);
+  target.searchParams.set("code", code);
+  target.searchParams.set("state", state);
+  return target;
+}
+
+async function deliverLocalCallback(target: URL) {
+  await new Promise<void>((resolve, reject) => {
+    const request = get(target, { timeout: 5000 }, (response) => {
+      response.resume();
+      if (response.statusCode && response.statusCode >= 200 && response.statusCode < 400) resolve();
+      else reject(new Error("Callback delivery failed"));
+    });
+    request.on("timeout", () => request.destroy(new Error("Callback delivery timed out")));
+    request.on("error", reject);
+  });
+}
+
+/** Run a provider sign-in in the private home of one managed connection attempt. */
 export function startLocalBrowserLogin(provider: "anthropic" | "openai", home: string): LocalBrowserLoginState {
   const controller = new AbortController();
   const state: LocalBrowserLoginState = { abort: () => controller.abort() };
-  const args = provider === "anthropic" ? ["setup-token"] : ["login", "--device-auth"];
+  const args = provider === "anthropic" ? ["auth", "login", "--claudeai"] : ["login", "--device-auth"];
+  const browserHelper = path.join(home, "paperclip-browser");
+  const browserUrlFileName = `browser-authorization-${randomUUID()}`;
+  const browserUrlFile = path.join(home, browserUrlFileName);
   let child: ChildProcessWithoutNullStreams | null = null;
   const driver = {
     async start(_command: string, onData: (chunk: string) => void): Promise<{ exitCode: number | null }> {
@@ -80,7 +151,7 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai", home: s
         OPENAI_API_KEY: "", CODEX_API_KEY: "",
         CLAUDE_CONFIG_DIR: provider === "anthropic" ? home : process.env.CLAUDE_CONFIG_DIR,
         CODEX_HOME: provider === "openai" ? home : process.env.CODEX_HOME,
-        BROWSER: "true",
+        BROWSER: provider === "anthropic" ? browserHelper : "true",
       };
       return new Promise((resolve, reject) => {
         child = spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, executable, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -100,29 +171,48 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai", home: s
     async readFile(file: string) { const { readLocalAiCredentialFile } = await import("./local-ai-credential-file.js"); return Buffer.from(await readLocalAiCredentialFile(file)); },
   };
   if (provider === "anthropic") {
-    let deliverCode: ((code: string) => void) | undefined;
-    const codeReady = new Promise<string>((resolve) => { deliverCode = resolve; });
-    state.submitCode = (code) => { deliverCode?.(code); deliverCode = undefined; };
-    void runSetupTokenLogin(driver, {
-      timeoutMs: 300_000, signal: controller.signal,
-      onPrompt: (prompt) => { state.authorizationUrl = prompt.url; },
-      provideCode: (signal) => new Promise<string>((resolve, reject) => {
-        const abort = () => reject(new Error("Local sign-in cancelled"));
-        if (signal.aborted) { abort(); return; }
-        signal.addEventListener("abort", abort, { once: true });
-        codeReady.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-      }),
-      onCredential: async (bytes) => {
-        const file = await open(path.join(home, ".credentials.json"),
-          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-        try {
-          await file.writeFile(JSON.stringify({ claudeAiOauth: { accessToken: bytes.toString("utf8") } }));
-        } finally {
-          await file.close();
+    state.submitCallback = async (input) => {
+      if (!state.authorizationUrl || state.outcome) throw new Error("Sign-in is no longer waiting for a callback");
+      await deliverLocalCallback(localCallbackTarget(input, state.authorizationUrl));
+    };
+    controller.signal.addEventListener("abort", () => driver.stop(), { once: true });
+    void (async () => {
+      try {
+        await writeFile(browserHelper, PYTHON_BROWSER_HELPER.replace("__BROWSER_URL_FILE__", browserUrlFileName), { mode: 0o700 });
+        let finished = false;
+        const processResult = driver.start("", () => {}).then(
+          (result) => { finished = true; return result; },
+          () => { finished = true; return { exitCode: null }; },
+        );
+        const deadline = Date.now() + 10_000;
+        while (!finished && !controller.signal.aborted && Date.now() < deadline) {
+          let size = 0;
+          try { size = (await stat(browserUrlFile)).size; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+          if (size > 0) {
+            if (size > 8192) break;
+            const url = await readFile(browserUrlFile, "utf8");
+            expectedCallback(url);
+            state.authorizationUrl = url;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
         }
-      },
-    }).then((result) => { state.outcome = result.outcome === "success" ? "success" : "failure"; })
-      .catch(() => { state.outcome = "failure"; });
+        if (!state.authorizationUrl) {
+          state.error = "Claude did not provide a localhost sign-in link. Start sign-in again.";
+          driver.stop();
+        }
+        const timeout = setTimeout(() => driver.stop(), 300_000);
+        try {
+          const result = await processResult;
+          state.outcome = state.authorizationUrl && result.exitCode === 0 ? "success" : "failure";
+        } finally { clearTimeout(timeout); }
+      } catch {
+        state.error = "Claude browser sign-in could not start. Start sign-in again.";
+        driver.stop();
+        state.outcome = "failure";
+      }
+    })();
   } else {
     void runDeviceLogin(driver, {
       timeoutMs: 300_000, signal: controller.signal,

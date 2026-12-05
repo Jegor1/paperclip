@@ -12268,8 +12268,8 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "post",
   path: "/api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
-  tags: ["ai-connections"], summary: "Submit the browser code for an owned local Claude sign-in",
-  body: z.object({ browserCode: browserCodeSchema }),
+  tags: ["ai-connections"], summary: "Submit the full localhost callback URL for an owned local Claude sign-in",
+  body: z.object({ callbackUrl: z.string().max(8192) }),
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
 });
 

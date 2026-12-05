@@ -1,4 +1,7 @@
 import { parseObject } from "../adapters/utils.js";
+import { registerIssueVerificationRoutes } from "./issue-verification.js";
+import { assertCancelReason, assertClosingProofs } from "../services/issue-verification.js";
+import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
@@ -10880,6 +10883,18 @@ export function issueRoutes(
     },
   );
 
+  registerIssueVerificationRoutes(router, {
+    db,
+    getIssue: (id) => svc.getById(id) as any,
+    getAccessibleResource: getAccessibleResource as any,
+    assertReadAllowed: (req, res, issue) => assertIssueReadAllowed(req, res, issue as any),
+    assertMutationAllowed: (req, res, issue) => assertAgentIssueMutationAllowed(req, res, issue as any, { allowVisibleIssueWrite: true }),
+    applyDescription: (issueId, description, actor) =>
+      svc.update(issueId, { description, actorAgentId: actor.agentId ?? null, actorUserId: actor.userId ?? null }),
+    addComment: (issueId, body, actor) => svc.addComment(issueId, body, actor),
+    wakeup: (agentId, options) => heartbeat.wakeup(agentId, options as any),
+  });
+
   router.post("/issues/:id/documents/:key/lock", async (req, res) => {
     const id = req.params.id as string;
     const issue = await getAccessibleResource(
@@ -13657,6 +13672,25 @@ export function issueRoutes(
           : issueWriteAuthorizationReason(req, true);
 
       const actor = getActorInfo(req);
+      if (
+        ((req.body.status === "done" && existing.status !== "done") ||
+          (req.body.status === "cancelled" && existing.status !== "cancelled")) &&
+        req.actor.type !== "board"
+      ) {
+        // prova di chiusura (AGE-5163) e motivo di annullamento (AGE-5208): nel commento di questa richiesta, o nell'ultimo commento di chi chiude
+        let closingBody: string | null = typeof req.body.comment === "string" ? req.body.comment : null;
+        if (!closingBody && actor.agentId) {
+          const recent = await db
+            .select({ body: issueComments.body })
+            .from(issueComments)
+            .where(and(eq(issueComments.issueId, existing.id), eq(issueComments.authorAgentId, actor.agentId)))
+            .orderBy(desc(issueComments.createdAt))
+            .limit(1);
+          closingBody = recent[0]?.body ?? null;
+        }
+        if (req.body.status === "done") assertClosingProofs(existing, closingBody);
+        else assertCancelReason(existing, closingBody);
+      }
       const isClosed = isClosedIssueStatus(existing.status);
       const isBlocked = existing.status === "blocked";
       const normalizedAssigneeAgentId =
@@ -15790,6 +15824,56 @@ export function issueRoutes(
                 childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
               },
             });
+          }
+        }
+
+        if (becameTerminal) {
+          // Catena autonoma (AGE-5208): chi aspettava questo task, e il padre, riprende subito.
+          try {
+            const targets = await listChainTargets(db, {
+              id: issue.id,
+              companyId: issue.companyId,
+              parentId: issue.parentId ?? null,
+            });
+            const statuses = await agentStatuses(
+              db,
+              targets.map((t) => t.assigneeAgentId).filter((x): x is string => !!x),
+            );
+            const toWake = await resumeChain({
+              closed: { id: issue.id, identifier: issue.identifier ?? null, status: issue.status },
+              onError: (failedId, err) => logger.warn({ err, issueId: failedId }, "chain resume failed for one task"),
+              targets,
+              agentStatus: async (agentId) => statuses.get(agentId) ?? null,
+              addComment: (issueId, body) =>
+                svc.addComment(issueId, body, {}, { authorType: "system" }),
+            });
+            for (const w of toWake) {
+              if (wakeups.has(`${w.agentId}:${w.issueId}`)) continue;
+              addWakeup(w.agentId, {
+                source: "automation",
+                triggerDetail: "system",
+                reason: "issue_commented",
+                payload: {
+                  issueId: w.issueId,
+                  ...(w.commentId ? { commentId: w.commentId } : {}),
+                  mutation: "chain_resume",
+                },
+                requestedByActorType: "system",
+                requestedByActorId: "issue_chain_resume",
+                contextSnapshot: {
+                  issueId: w.issueId,
+                  taskId: w.issueId,
+                  ...(w.commentId ? { commentId: w.commentId, wakeCommentId: w.commentId } : {}),
+                  source: "issue.chain_resume",
+                  wakeReason: "issue_commented",
+                  closedIssueId: issue.id,
+                  closedIssueStatus: issue.status,
+                  chainRole: w.motivo,
+                },
+              });
+            }
+          } catch (err) {
+            logger.warn({ err, issueId: issue.id }, "chain resume after issue close failed");
           }
         }
 
