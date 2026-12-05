@@ -4808,6 +4808,40 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["acpx_handshake_timeout", "acpx_connection_close"] as const)(
+    "returns an errored agent to idle after scheduling a retry for %s",
+    async (errorCode) => {
+      mockAdapterExecute.mockResolvedValueOnce({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        errorCode,
+        errorMessage: errorCode,
+        provider: "test",
+        model: "test-model",
+      });
+
+      const { agentId, runId } = await seedQueuedIssueRunFixture();
+      await db.update(agents)
+        .set({ status: "error", errorReason: "Previous run failed" })
+        .where(eq(agents.id, agentId));
+      const heartbeat = heartbeatService(db);
+
+      await heartbeat.resumeQueuedRuns();
+      await waitForRunToSettle(heartbeat, runId);
+      await heartbeat.waitForRunExecutionDrain(runId);
+
+      const [retryRun] = await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.retryOfRunId, runId));
+      const [agent] = await db.select().from(agents)
+        .where(eq(agents.id, agentId));
+
+      expect(await heartbeat.getRun(runId)).toMatchObject({ status: "failed", errorCode });
+      expect(retryRun).toMatchObject({ status: "scheduled_retry", scheduledRetryAttempt: 1 });
+      expect(agent).toMatchObject({ status: "idle", errorReason: null });
+    },
+  );
+
   it("schedules bounded retries for failed accepted interaction continuation wakes", async () => {
     const { companyId, agentId, runId, wakeupRequestId, issueId } =
       await seedQueuedIssueRunFixture();
