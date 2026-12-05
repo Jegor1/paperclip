@@ -475,6 +475,7 @@ import {
 } from "./recovery/stranded-notice.js";
 
 import { recoveryService } from "./recovery/service.js";
+import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -967,6 +968,39 @@ export function heartbeatService(
   const recovery = recoveryService(db, {
     enqueueWakeup,
     liveRunExecutions,
+    promoteOrphanDeferredWake: async (input) => {
+      const outcome = await promoteOrphanDeferredWake(db, input, {
+        resolveResponsibleUserId: async (seed) => {
+          const issueContext = await getIssueExecutionContext(seed.companyId, seed.issueId);
+          return resolveResponsibleUserIdForRunSeed({
+            companyId: seed.companyId,
+            contextSnapshot: seed.contextSnapshot,
+            issueContext,
+            routineEnvContext: await getRoutineEnvForExecutionIssue(seed.companyId, issueContext),
+            requestedByActorType: seed.requestedByActorType,
+            requestedByActorId: seed.requestedByActorId,
+            source: seed.source as WakeupOptions["source"],
+            triggerDetail: seed.triggerDetail as WakeupOptions["triggerDetail"],
+          });
+        },
+        resolveSessionBefore: ({ agent, taskKey }) => resolveSessionBeforeForWakeup(agent, taskKey),
+      });
+      if (outcome.kind === "promoted") {
+        publishLiveEvent({
+          companyId: outcome.run.companyId,
+          type: "heartbeat.run.queued",
+          payload: {
+            runId: outcome.run.id,
+            agentId: outcome.run.agentId,
+            invocationSource: outcome.run.invocationSource,
+            triggerDetail: outcome.run.triggerDetail,
+            wakeupRequestId: outcome.run.wakeupRequestId,
+          },
+        });
+        await startNextQueuedRunForAgent(outcome.run.agentId);
+      }
+      return outcome;
+    },
     settleExplicitContinuationRetry: releaseIssueExecutionAndPromote,
     scheduleRecoveryRetry: async (runId) => {
       const [run] = await db
