@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AGE-5947: prova del confine di scrittura della Verifica, su un DB di prova con la migrazione 0335.
+# AGE-5947: prova del confine di scrittura della Verifica, su un DB di prova con la migrazione 0418.
 #   URL_APP=postgres://<app>@…/db URL_CREA=postgres://paperclip_crea_task@…/db URL_ADMIN=postgres://<superuser>@…/db \
 #   ./prova-confine.sh [prima|dopo]
 # «prima»: solo migrazione (vale il trigger). «dopo»: anche irrigidisci.sql (permessi, guardia, crea-task).

@@ -7,7 +7,7 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
 
 | oggetto | cosa fa |
 |---|---|
-| `src/migrations/0335_issue_verifica_separata.sql` | schema `verifica`, tabelle, trigger, copia delle Verifiche dei task aperti, elenco da ricontrollare |
+| `src/migrations/0418_issue_verifica_separata.sql` | schema `verifica`, tabelle, trigger, copia delle Verifiche dei task aperti, elenco da ricontrollare |
 | `verifica/irrigidisci.sql` | da superuser, una volta: proprietario senza login, login `paperclip_crea_task`, permessi, guardia sui trigger, `verifica.stato_confine()` |
 | `verifica/password-crea-task.sh` | da root sulla macchina di crea-task: mette la password del login, chiesta a terminale o da stdin, mai negli argomenti |
 | `verifica/controlla-confine.sh` | passo obbligatorio del rilascio: esce 0 solo se `verifica.stato_confine()` è tutto vero |
@@ -76,8 +76,9 @@ nella cronologia della shell e con `log_statement` nei log.
 
 ## Messa in produzione (Merge & Deploy, IT)
 
-1. Copia del DB, poi la migrazione col rilascio. È SQL puro: sulla linea 2026.1023 (produzione) è la 0335,
-   sulla linea 2026.1117 la stessa migrazione è la 0452. Provate tutte e due sulla copia del DB.
+1. Copia del DB, poi la migrazione col rilascio. È SQL puro: nel ramo `develop` precedente era la 0335,
+   dopo l'integrazione con `master` è la 0418; sulla linea 2026.1117 è la 0452. Provate la migrazione
+   della linea da rilasciare sulla copia del DB.
 2. Da superuser: `irrigidisci.sql -v app_role=<ruolo dell'app>`. Se il ruolo dell'app è superuser serve prima
    un altro superuser per l'amministrazione, poi `-v declassa_app=1`.
 3. Sulla macchina di crea-task, da root: `password-crea-task.sh`.
