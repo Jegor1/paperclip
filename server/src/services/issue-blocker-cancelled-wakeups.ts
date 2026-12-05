@@ -160,30 +160,58 @@ export async function wakeCancelledBlockerDependents(
     >;
     wakeup: (agentId: string, opts: BlockerCancelledWakeOptions) => Promise<unknown>;
     findExisting?: typeof findExistingIssueBlockerCancelledWake;
+    onWakeError?: (err: unknown, dependentIssueId: string, attempt: number) => void;
+    maxAttempts?: number;
+    retryDelayMs?: number;
   },
 ) {
+  const findExisting = input.findExisting ?? findExistingIssueBlockerCancelledWake;
+  const maxAttempts = Math.max(1, input.maxAttempts ?? 3);
+  const retryDelayMs = input.retryDelayMs ?? 250;
   const planned = await planIssueBlockerCancelledWakes(db, {
     companyId: input.companyId,
     cancelledBlockerIssueId: input.blockerIssueId,
     dependents: await input.listDependents(input.blockerIssueId),
-    findExisting: input.findExisting,
+    findExisting,
   });
-  for (const wake of planned) {
-    await input.wakeup(wake.agentId, {
-      source: "automation",
-      triggerDetail: "system",
-      reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
-      payload: wake.payload,
-      idempotencyKey: wake.idempotencyKey,
-      requestedByActorType: input.requestedByActorType,
-      requestedByActorId: input.requestedByActorId,
-      contextSnapshot: {
-        ...wake.payload,
-        taskId: wake.dependentIssueId,
-        wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
-        source: "issue.blocker_cancelled",
-      },
-    });
+  const delivered: typeof planned = [];
+  let pending = planned;
+  // Each dependent is isolated: a failed wake never prevents the others.
+  // Failed ones are retried; a retry first checks the idempotency key, so a
+  // wake recorded before the error is not sent twice.
+  for (let attempt = 1; attempt <= maxAttempts && pending.length > 0; attempt += 1) {
+    const failed: typeof planned = [];
+    for (const wake of pending) {
+      try {
+        if (attempt > 1 && await findExisting(db, { companyId: input.companyId, idempotencyKey: wake.idempotencyKey })) {
+          delivered.push(wake);
+          continue;
+        }
+        await input.wakeup(wake.agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+          payload: wake.payload,
+          idempotencyKey: wake.idempotencyKey,
+          requestedByActorType: input.requestedByActorType,
+          requestedByActorId: input.requestedByActorId,
+          contextSnapshot: {
+            ...wake.payload,
+            taskId: wake.dependentIssueId,
+            wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+            source: "issue.blocker_cancelled",
+          },
+        });
+        delivered.push(wake);
+      } catch (err) {
+        input.onWakeError?.(err, wake.dependentIssueId, attempt);
+        failed.push(wake);
+      }
+    }
+    pending = failed;
+    if (pending.length > 0 && attempt < maxAttempts && retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+    }
   }
-  return planned;
+  return { planned, delivered, failed: pending };
 }
