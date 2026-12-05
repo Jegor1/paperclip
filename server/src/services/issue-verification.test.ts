@@ -9,12 +9,14 @@ import {
   validateVerificaText,
   vendorsOfAgent,
   vendorsOverlap,
+  nasceConVerifica,
+  verificaDaScrivereAllaCreazione,
   verificaHash,
-  withApprovedVerificaChange,
 } from "./issue-verification.js";
 
 const OK = "## Verifica\n\n- versione.php risponde 0.4.8 per macOS e Windows\n- il test X passa e fallisce sul codice di prima\n";
 const DESC = `Fai la cosa.\n\n${OK}\n## Note\nniente`;
+const CANONICA = parseVerifica(OK).text;
 
 describe("parseVerifica", () => {
   it("legge la sezione fino al titolo successivo", () => {
@@ -69,8 +71,8 @@ describe("creazione", () => {
   });
 });
 
-describe("modifica", () => {
-  const existing = { id: "i1", description: DESC, status: "in_progress", createdAt: new Date(), originKind: "manual" };
+describe("modifica (AGE-6934: vale la Verifica canonica)", () => {
+  const existing = { id: "i1", description: DESC, verifica: CANONICA, status: "in_progress", createdAt: new Date(), originKind: "manual" };
   it("lascia passare modifiche che non toccano la verifica", () => {
     expect(() => assertVerificaOnUpdate(existing, { description: DESC.replace("Fai la cosa.", "Fai un'altra cosa.") })).not.toThrow();
     expect(() => assertVerificaOnUpdate(existing, { status: "in_review" })).not.toThrow();
@@ -83,35 +85,57 @@ describe("modifica", () => {
     expect(() => assertVerificaOnUpdate(existing, { description: null })).toThrow(/immutabile/);
     expect(() => assertVerificaOnUpdate(existing, { description: DESC.replace("## Verifica", "## Verifica (v2)") })).toThrow(/immutabile/);
   });
-  it("accetta il cambio solo se è quello approvato", async () => {
+  it("il confronto è con il canonico, non con la descrizione salvata", () => {
+    const manipolata = { ...existing, description: DESC.replace("0.4.8", "0.4.9") };
+    expect(() => assertVerificaOnUpdate(manipolata, { description: manipolata.description })).toThrow(/immutabile/);
+    expect(() => assertVerificaOnUpdate(manipolata, { description: DESC })).not.toThrow();
+  });
+  it("nessun cambio passa dalla descrizione, neanche quello che sarà approvato", () => {
     const changed = replaceVerificaSection(DESC, "- nuova condizione molto precisa qui");
     expect(() => assertVerificaOnUpdate(existing, { description: changed })).toThrow(/immutabile/);
-    await withApprovedVerificaChange("i1", "- nuova condizione molto precisa qui", async () => {
-      expect(() => assertVerificaOnUpdate(existing, { description: changed })).not.toThrow();
-      expect(() => assertVerificaOnUpdate(existing, { description: DESC.replace("0.4.8", "0.4.9") })).toThrow(/immutabile/);
-    });
-    expect(() => assertVerificaOnUpdate(existing, { description: changed })).toThrow(/immutabile/);
   });
-  it("done senza verifica è rifiutato, con verifica passa", () => {
-    const old = { id: "i2", description: "senza", status: "in_progress", createdAt: new Date("2026-01-01"), originKind: "manual" };
+  it("done senza verifica canonica è rifiutato, con verifica passa", () => {
+    const old = { id: "i2", description: "senza", verifica: null, status: "in_progress", createdAt: new Date("2026-01-01"), originKind: "manual" };
     expect(() => assertVerificaOnUpdate(old, { status: "done" })).toThrow(/Chiusura rifiutata/);
+    expect(() => assertVerificaOnUpdate({ ...old, description: DESC }, { status: "done" })).toThrow(/Chiusura rifiutata/);
     expect(() => assertVerificaOnUpdate(existing, { status: "done" })).not.toThrow();
     expect(() => assertVerificaOnUpdate({ ...old, originKind: "task_watchdog" }, { status: "done" })).not.toThrow();
   });
-  it("la prima verifica di un task vecchio è ammessa, poi è immutabile; done e verifica insieme no", () => {
-    const old = { id: "i3", description: "senza", status: "todo", createdAt: new Date("2026-01-01"), originKind: "manual" };
-    expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}` })).not.toThrow();
-    expect(() => assertVerificaOnUpdate(old, { description: "senza\n\n## Verifica\n- TODO\n" })).toThrow(/non valida/);
-    expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}`, status: "done" })).toThrow(/Chiusura rifiutata/);
+  it("done con verifica canonica vuota o senza condizioni è rifiutato come senza verifica", () => {
+    for (const verifica of ["", "testo libero senza elenco di condizioni"]) {
+      const vuota = { ...existing, verifica, status: "todo" };
+      expect(() => assertVerificaOnUpdate(vuota, { status: "done" })).toThrow(/Chiusura rifiutata/);
+    }
+  });
+  it("la prima verifica non si scrive dalla descrizione: serve la richiesta approvata", () => {
+    const old = { id: "i3", description: "senza", verifica: null, status: "todo", createdAt: new Date("2026-01-01"), originKind: "manual" };
+    expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}` })).toThrow(/direttamente/);
+    try { assertVerificaOnUpdate(old, { description: `senza\n\n${OK}` }); } catch (e) {
+      expect((e as { details?: { code?: string } }).details?.code).toBe("verifica_prima_scrittura_diretta");
+    }
+    expect(() => assertVerificaOnUpdate(old, { description: "senza, con altro testo" })).not.toThrow();
+  });
+  it("alla creazione si scrive solo una sezione unica e non vuota", () => {
+    expect(verificaDaScrivereAllaCreazione(DESC)).toBe(CANONICA);
+    expect(verificaDaScrivereAllaCreazione("solo testo")).toBeNull();
+    expect(verificaDaScrivereAllaCreazione(`${OK}\n${OK}`)).toBeNull();
+  });
+  it("nasce da crea-task ogni task con almeno una sezione, anche vuota o doppia; non una sezione dentro un blocco di codice", () => {
+    expect(nasceConVerifica(DESC)).toBe(true);
+    expect(nasceConVerifica(`${OK}\n${OK}`)).toBe(true);
+    expect(nasceConVerifica("Fai.\n\n## Verifica\n\n## Note")).toBe(true);
+    expect(nasceConVerifica("solo testo")).toBe(false);
+    expect(nasceConVerifica(null)).toBe(false);
+    expect(nasceConVerifica("```\n## Verifica\n- x\n```")).toBe(false);
   });
 });
 
 describe("task nuovi arrivati senza verifica", () => {
   it("non si lavorano finché non ce l'hanno; i vecchi sì", () => {
-    const fresh = { description: "richiesta di Jegor", status: "todo", createdAt: new Date("2099-01-01"), originKind: "manual", identifier: "AGE-1" };
+    const fresh = { description: "richiesta di Jegor", verifica: null, status: "todo", createdAt: new Date("2099-01-01"), originKind: "manual", identifier: "AGE-1" };
     expect(() => assertVerificaBeforeWork(fresh)).toThrow(/senza verifica/);
     expect(() => assertVerificaBeforeWork({ ...fresh, createdAt: new Date("2026-11-01") })).not.toThrow();
-    expect(() => assertVerificaBeforeWork({ ...fresh, description: DESC })).not.toThrow();
+    expect(() => assertVerificaBeforeWork({ ...fresh, verifica: CANONICA })).not.toThrow();
   });
 });
 
@@ -138,7 +162,7 @@ describe("vendor", () => {
 });
 
 describe("prove di chiusura (caso AGE-5161)", () => {
-  const issue = { description: DESC, status: "in_progress", originKind: "manual" };
+  const issue = { description: DESC, verifica: CANONICA, status: "in_progress", originKind: "manual" };
   const proofs = "PROVA 1: curl versione.php -> 0.4.8 macOS e Windows\nPROVA 2: pytest tests/x.py passa, fallisce su commit a1b2c3";
   it("chiusura senza commento o con commento generico è rifiutata", () => {
     expect(() => assertClosingProofs(issue, null)).toThrow(/prova di ogni condizione/);
@@ -149,10 +173,14 @@ describe("prove di chiusura (caso AGE-5161)", () => {
   it("con una prova per condizione passa", () => {
     expect(() => assertClosingProofs(issue, proofs)).not.toThrow();
   });
+  it("le condizioni si contano sul canonico, non su una descrizione manipolata (AGE-6934)", () => {
+    const manipolata = { ...issue, description: "## Verifica\n\n- versione.php risponde 0.4.8 per macOS e Windows\n" };
+    expect(() => assertClosingProofs(manipolata, "PROVA 1: curl versione.php -> 0.4.8 macOS e Windows")).toThrow(/2/);
+  });
 });
 
 describe("prove di chiusura", () => {
-  const issue = { description: DESC, originKind: "manual", status: "in_progress" };
+  const issue = { description: DESC, verifica: CANONICA, originKind: "manual", status: "in_progress" };
   it("rifiuta la chiusura senza una prova per condizione (caso AGE-5161)", () => {
     expect(() => assertClosingProofs(issue, "Fatto, tutto ok")).toThrow(/prova di ogni condizione/);
     expect(() => assertClosingProofs(issue, "PROVA 1: curl versione.php dice 0.4.8 per mac e win")).toThrow(/2/);
@@ -171,7 +199,7 @@ describe("prove di chiusura", () => {
 import { badClosingProofs } from "./issue-verification.js";
 
 describe("chiusura vera (AGE-5208)", () => {
-  const issue = { description: DESC, originKind: "manual", status: "in_progress" };
+  const issue = { description: DESC, verifica: CANONICA, originKind: "manual", status: "in_progress" };
   const ok2 = "PROVA 2: pytest tests/x passa, su HEAD~1 fallisce (log in /lavori/AGE-1)";
   const rifiuti: Array<[string, string]> = [
     ["non passato", "PROVA 1: il controllo di versione.php è non passato per macOS 0.4.8"],
@@ -223,7 +251,7 @@ import { assertCancelReason, duplicateClosingProofs } from "./issue-verification
 import { readFileSync } from "node:fs";
 
 describe("chiusura vera: revisione (AGE-5208)", () => {
-  const issue = { description: DESC, originKind: "manual", status: "in_progress" };
+  const issue = { description: DESC, verifica: CANONICA, originKind: "manual", status: "in_progress" };
   it("ammette la prova di un controllo che rifiuta (4xx, rifiutato, codice di prima)", () => {
     for (const riga of [
       "PROVA 1: il PATCH senza prove fallisce con 422 (`curl -X PATCH /api/issues/1`)",

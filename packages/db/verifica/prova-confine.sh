@@ -47,14 +47,28 @@ if [ "$FASE" = dopo ]; then
 	deve_fallire "app: chiama la funzione dello storico" "$URL_APP" "SELECT verifica.registra_revisione('$ISSUE', '$COMPANY', 'verifica', 'INSERT', NULL, 'finto')"
 	deve_fallire "app: replica di sessione" "$URL_APP" "SET session_replication_role = replica"
 	deve_fallire "app: ALTER TABLE della Verifica" "$URL_APP" "ALTER TABLE verifica.issue_verifiche DISABLE TRIGGER issue_verifiche_scrittura"
-	deve_riuscire "crea-task: INSERT Verifica" "$URL_CREA" "INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine) VALUES ('$ISSUE', '$COMPANY', '- ${LUNGO} condizione uno', 'crea-task')"
-	deve_riuscire "crea-task: UPDATE Verifica oltre il carattere 200" "$URL_CREA" "UPDATE verifica.issue_verifiche SET testo = '- ${LUNGO} condizione due', origine = 'modifica-approvata' WHERE issue_id = '$ISSUE'"
-	uguale "Verifica: versione e autore" "$(q "$URL_ADMIN" "SELECT versione || ' ' || scritta_da_db || ' ' || aggiornata_da_db FROM verifica.issue_verifiche WHERE issue_id = '$ISSUE'")" "2 paperclip_crea_task paperclip_crea_task"
-	uguale "storico Verifica: prima e dopo interi" "$(q "$URL_ADMIN" "SELECT right(prima, 14) || '|' || right(dopo, 14) || '|' || length(dopo) || '|' || db_session_user FROM verifica.revisioni WHERE issue_id = '$ISSUE' AND campo = 'verifica' ORDER BY id DESC LIMIT 1")" "condizione uno|condizione due|267|paperclip_crea_task"
+	# AGE-6934: la Verifica nasce solo con il task (trigger issues_verifica_alla_nascita), nella sua transazione.
+	deve_fallire "crea-task: INSERT Verifica senza task nuovo né approvazione" "$URL_CREA" "INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine) VALUES ('$ISSUE', '$COMPANY', '- ${LUNGO} condizione uno', 'crea-task')"
+	deve_fallire "superuser: INSERT «creazione» fuori dal trigger" "$URL_ADMIN" "INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine) VALUES ('$ISSUE', '$COMPANY', '- finta', 'creazione')"
+	deve_riuscire "app: task annullato con rollback dopo l'INSERT" "$URL_APP" "BEGIN; INSERT INTO issues (company_id, title, description) VALUES ('$COMPANY', 'prova rollback $FASE', E'x\\n\\n## Verifica\\n\\n- ${LUNGO} condizione uno'); ROLLBACK"
+	uguale "rollback: nessun canonico né storico orfano" "$(q "$URL_ADMIN" "SELECT count(*) FROM verifica.revisioni r WHERE r.campo = 'verifica' AND r.dopo LIKE '% condizione uno' AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.id = r.issue_id)")" "0"
+	ISSUE=$(q "$URL_APP" "INSERT INTO issues (company_id, title, description) VALUES ('$COMPANY', 'prova nascita $FASE', E'x\\n\\n## Verifica\\n\\n- ${LUNGO} condizione uno') RETURNING id" | head -1)
+	uguale "nascita: canonico nella stessa transazione del task" "$(q "$URL_ADMIN" "SELECT origine || ' ' || versione || ' ' || right(testo, 14) FROM verifica.issue_verifiche WHERE issue_id = '$ISSUE'")" "creazione 1 condizione uno"
+	# AGE-6934 (0336): crea-task cambia la Verifica solo con un'approvazione verification_change approvata, legata al
+	# task e con la stessa proposta; la decisione, il canonico e la descrizione stanno nella stessa transazione.
+	deve_fallire "crea-task: UPDATE Verifica senza approvazione" "$URL_CREA" "UPDATE verifica.issue_verifiche SET testo = '- ${LUNGO} condizione due', origine = 'modifica-approvata' WHERE issue_id = '$ISSUE'"
+	APPROVAZIONE=$(q "$URL_APP" "INSERT INTO approvals (company_id, type, status, payload) VALUES ('$COMPANY', 'verification_change', 'pending', jsonb_build_object('proposta', '- ${LUNGO} condizione due')) RETURNING id" | head -1)
+	deve_riuscire "app: lega la richiesta al task" "$URL_APP" "INSERT INTO issue_approvals (company_id, issue_id, approval_id) VALUES ('$COMPANY', '$ISSUE', '$APPROVAZIONE')"
+	deve_fallire "crea-task: UPDATE Verifica con richiesta ancora in attesa" "$URL_CREA" "UPDATE verifica.issue_verifiche SET testo = '- ${LUNGO} condizione due', origine = 'modifica-approvata', approvazione_id = '$APPROVAZIONE', motivo = 'prova del confine' WHERE issue_id = '$ISSUE'"
+	deve_riuscire "crea-task: approva, aggiorna oltre il carattere 200 e riallinea la descrizione in una transazione" "$URL_CREA" "BEGIN; UPDATE approvals SET status = 'approved', decided_at = now(), updated_at = now() WHERE id = '$APPROVAZIONE'; UPDATE verifica.issue_verifiche SET testo = '- ${LUNGO} condizione due', origine = 'modifica-approvata', approvazione_id = '$APPROVAZIONE', motivo = 'prova del confine' WHERE issue_id = '$ISSUE'; UPDATE issues SET description = description || ' riallineata', updated_at = now() WHERE id = '$ISSUE'; COMMIT"
+	uguale "Verifica: versione e autore" "$(q "$URL_ADMIN" "SELECT versione || ' ' || scritta_da_db || ' ' || aggiornata_da_db FROM verifica.issue_verifiche WHERE issue_id = '$ISSUE'")" "2 $(q "$URL_APP" "SELECT session_user") paperclip_crea_task"
+	uguale "storico Verifica: prima e dopo interi, motivo e approvazione" "$(q "$URL_ADMIN" "SELECT right(prima, 14) || '|' || right(dopo, 14) || '|' || length(dopo) || '|' || db_session_user || '|' || motivo || '|' || approvazione_id FROM verifica.revisioni WHERE issue_id = '$ISSUE' AND campo = 'verifica' ORDER BY id DESC LIMIT 1")" "condizione uno|condizione due|267|paperclip_crea_task|prova del confine|$APPROVAZIONE"
+	deve_fallire "crea-task: riusa la stessa approvazione" "$URL_CREA" "UPDATE verifica.issue_verifiche SET testo = '- ${LUNGO} condizione tre', approvazione_id = '$APPROVAZIONE' WHERE issue_id = '$ISSUE'"
 	deve_fallire "crea-task: DELETE Verifica" "$URL_CREA" "DELETE FROM verifica.issue_verifiche WHERE issue_id = '$ISSUE'"
 	deve_fallire "crea-task: cambia issue_id" "$URL_CREA" "UPDATE verifica.issue_verifiche SET issue_id = gen_random_uuid() WHERE issue_id = '$ISSUE'"
 	deve_fallire "crea-task: UPDATE storico" "$URL_CREA" "UPDATE verifica.revisioni SET dopo = 'x' WHERE issue_id = '$ISSUE'"
-	deve_fallire "crea-task: UPDATE descrizione" "$URL_CREA" "UPDATE issues SET description = 'x' WHERE id = '$ISSUE'"
+	deve_fallire "crea-task: UPDATE stato del task" "$URL_CREA" "UPDATE issues SET status = 'done' WHERE id = '$ISSUE'"
+	deve_fallire "crea-task: INSERT task" "$URL_CREA" "INSERT INTO issues (company_id, title) VALUES ('$COMPANY', 'x')"
 	uguale "stato del confine" "$(q "$URL_APP" "SELECT bool_and(ok) FROM verifica.stato_confine(session_user)")" "t"
 fi
 

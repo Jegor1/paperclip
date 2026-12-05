@@ -1,15 +1,17 @@
 // Verifica dei task (AGE-5163, regola di Jegor del 25/11/2026).
 //
-// Ogni task ha la sua verifica ("quando si può considerare fatto"). La verifica sta nella sezione
-// «## Verifica» della descrizione del task, ed è immutabile: il server rifiuta ogni scrittura che la cambia,
-// da qualsiasi via (PATCH, API diretta, MCP, import). Si cambia solo con una richiesta motivata approvata da
-// un agente il cui modello è di un vendor diverso da quello di chi chiede (o da Jegor, board).
-// Niente schema nuovo: le richieste sono righe di `approvals` (tipo «verification_change») collegate al task
-// con `issue_approvals`.
+// Ogni task ha la sua verifica ("quando si può considerare fatto"). Il testo che vale è quello canonico in
+// verifica.issue_verifiche (AGE-6934), scritto solo dalla connessione paperclip_crea_task: alla creazione del task
+// oppure con una richiesta motivata approvata da un agente il cui modello è di un vendor diverso da quello di chi
+// chiede (o da Jegor, board). La sezione «## Verifica» della descrizione resta come vista compatibile: il server
+// rifiuta ogni scrittura della descrizione che la fa divergere dal canonico, da qualsiasi via (PATCH, API, MCP).
+// Le richieste sono righe di `approvals` (tipo «verification_change») collegate al task con `issue_approvals`;
+// decisione, canonico, descrizione e storico stanno nella stessa transazione di crea-task.
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray } from "drizzle-orm";
-import { agents, approvals, issueApprovals, type Db } from "@paperclipai/db";
+import { agents, approvals, issueApprovals, issueVerifiche, issues, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { dichiaraAttore, requireCreaTaskDb, verificaCanonica } from "./verifica-crea-task.js";
 
 export const VERIFICATION_APPROVAL_TYPE = "verification_change";
 export const VERIFICA_HEADING = "## Verifica";
@@ -234,6 +236,8 @@ export function vendorsOverlap(a: string[], b: string[]): boolean {
 type IssueLike = {
   id?: string;
   description: string | null;
+  /** testo canonico (verifica.issue_verifiche), null se il task non ha una Verifica */
+  verifica: string | null;
   status: string;
   createdAt: Date | string;
   originKind?: string | null;
@@ -246,18 +250,6 @@ function isRegulated(originKind: string | null | undefined): boolean {
 
 function isNewTask(createdAt: Date | string): boolean {
   return new Date(createdAt).getTime() >= VERIFICA_OBBLIGATORIA_DAL.getTime();
-}
-
-/** Cambi di verifica approvati e in corso di applicazione: issueId → testo normalizzato approvato. Solo in memoria. */
-const approvedChanges = new Map<string, string>();
-
-export async function withApprovedVerificaChange<T>(issueId: string, approvedText: string, fn: () => Promise<T>): Promise<T> {
-  approvedChanges.set(issueId, normalizeVerificaText(approvedText));
-  try {
-    return await fn();
-  } finally {
-    approvedChanges.delete(issueId);
-  }
 }
 
 /** Un task creato da un agente deve nascere con la sua verifica. Chi non è un agente (Jegor, routine) non viene respinto. */
@@ -280,53 +272,76 @@ export function assertVerificaOnCreate(data: { createdByAgentId?: string | null;
   }
 }
 
+const COME_CAMBIARLA =
+  "Se va davvero cambiata (o scritta su un task che non ce l'ha): richiesta motivata, approvata da un agente di un vendor diverso dal tuo "
+  + "(pc.chiedi_modifica_verifica(task, proposta, motivo, approvatore) oppure POST /api/issues/<id>/verifica/richieste).";
+
+/** Testo canonico da scrivere alla creazione: c'è una sola sezione e non è vuota. */
+export function verificaDaScrivereAllaCreazione(description: string | null | undefined): string | null {
+  const parsed = parseVerifica(description);
+  return parsed.count === 1 && parsed.text ? parsed.text : null;
+}
+
 /**
- * Aggiornamento di un task esistente:
- *  - la verifica (se c'è) non cambia: né testo, né cancellazione, né duplicati;
- *  - se non c'è (task vecchi, o richieste di Jegor arrivate senza), la si può scrivere UNA volta, valida;
- *  - `done` solo con la verifica già salvata nel task.
+ * Il task va inserito dalla connessione crea-task: la descrizione ha almeno una sezione «## Verifica». È più largo di
+ * quello che il trigger di nascita scrive davvero (salta le sezioni vuote): meglio crea-task di troppo che un 42501.
+ */
+export function nasceConVerifica(description: string | null | undefined): boolean {
+  return parseVerifica(description).count > 0;
+}
+
+/** Una Verifica senza condizioni (vuota, solo testo libero) non dice quando il task è fatto: per chiudere vale come assente. */
+function haVerificaChiudibile(verifica: string | null): boolean {
+  return verifica !== null && verificaItems(verifica).length > 0;
+}
+
+/**
+ * Aggiornamento di un task esistente (AGE-6934):
+ *  - con una Verifica canonica, la descrizione deve riportarla identica: né testo diverso, né cancellazione, né duplicati;
+ *  - senza Verifica canonica non la si scrive dalla descrizione (prima scrittura diretta): serve una richiesta approvata;
+ *  - `done` solo con una Verifica canonica che abbia almeno una condizione.
  */
 export function assertVerificaOnUpdate(existing: IssueLike, patch: { description?: string | null; status?: string }) {
-  const before = parseVerifica(existing.description);
   const regulated = isRegulated(existing.originKind);
   if (patch.description !== undefined) {
     const after = parseVerifica(patch.description);
-    if (before.count > 0) {
-      const approved = approvedChanges.get(existing.id ?? "");
-      const same = after.count === before.count && after.text === before.text;
-      const isApproved = approved !== undefined && after.count === 1 && after.text === approved;
-      if (!same && !isApproved) {
+    if (existing.verifica !== null) {
+      if (after.count !== 1 || after.text !== existing.verifica) {
         throw unprocessable(
           "Modifica rifiutata: la verifica del task è immutabile (regola di Jegor, AGE-5163). Non si cambia né via descrizione, né via documenti, né via API. "
-            + "Se va davvero cambiata: richiesta motivata, approvata da un agente di un vendor diverso dal tuo "
-            + "(pc.chiedi_modifica_verifica(task, proposta, motivo, approvatore) oppure POST /api/issues/<id>/verifica/richieste).",
+            + COME_CAMBIARLA,
           { code: "verifica_immutabile" },
         );
       }
-    } else if (after.count > 0) {
-      // prima scrittura su un task che non ce l'ha (ammessa una volta: dopo diventa immutabile)
-      if (after.count > 1) throw unprocessable("Ci sono più sezioni «## Verifica». Ne serve una sola.", { code: "verifica_duplicata" });
-      const problem = validateVerificaText(after.text);
-      if (problem) throw unprocessable(`Verifica non valida, ${problem}.\n${VERIFICA_HOWTO}`, { code: "verifica_non_valida" });
+    } else {
+      const before = parseVerifica(existing.description);
+      if (after.count !== before.count || after.text !== before.text) {
+        throw unprocessable(
+          before.count === 0
+            ? "Modifica rifiutata: la verifica non si scrive direttamente nella descrizione (AGE-6934). " + COME_CAMBIARLA
+            : "Modifica rifiutata: la sezione «## Verifica» della descrizione non si cambia (AGE-6934). " + COME_CAMBIARLA,
+          { code: before.count === 0 ? "verifica_prima_scrittura_diretta" : "verifica_immutabile" },
+        );
+      }
     }
   }
-  if (patch.status === "done" && existing.status !== "done" && regulated && before.count === 0) {
+  if (patch.status === "done" && existing.status !== "done" && regulated && !haVerificaChiudibile(existing.verifica)) {
     throw unprocessable(
       "Chiusura rifiutata: il task non ha la verifica, quindi non si può dire quando è fatto (regola di Jegor, AGE-5163). "
-        + "Scrivi prima la sezione «## Verifica» nella descrizione (ammessa una volta sola, poi è immutabile), "
-        + "riporta nel commento la prova di ogni condizione e solo dopo chiudi.\n" + VERIFICA_HOWTO,
+        + "Prima la verifica (richiesta approvata da un agente di un vendor diverso, o da Jegor), "
+        + "poi nel commento la prova di ogni condizione e solo dopo la chiusura.\n" + VERIFICA_HOWTO,
       { code: "verifica_mancante_per_done" },
     );
   }
 }
 
-/** Un task nuovo (creato dopo l'entrata in vigore) arrivato senza verifica non si lavora finché qualcuno non la scrive. */
+/** Un task nuovo (creato dopo l'entrata in vigore) arrivato senza verifica non si lavora finché non ne ha una. */
 export function assertVerificaBeforeWork(existing: IssueLike) {
   if (!isRegulated(existing.originKind) || !isNewTask(existing.createdAt)) return;
-  if (parseVerifica(existing.description).count > 0) return;
+  if (existing.verifica !== null) return;
   throw unprocessable(
-    `${existing.identifier ?? "Il task"} è arrivato senza verifica (richiesta di Jegor o routine): prima di lavorarlo scrivi tu la sezione «## Verifica» `
-      + "nella descrizione, con condizioni controllabili da un altro e ricavate da ciò che è stato chiesto (ammessa una volta sola, poi è immutabile).\n"
+    `${existing.identifier ?? "Il task"} è arrivato senza verifica (richiesta di Jegor o routine): prima di lavorarlo chiedi la verifica, `
+      + "con condizioni controllabili da un altro e ricavate da ciò che è stato chiesto. " + COME_CAMBIARLA + "\n"
       + VERIFICA_HOWTO,
     { code: "verifica_da_completare" },
   );
@@ -338,8 +353,9 @@ export function assertVerificaBeforeWork(existing: IssueLike) {
 export type VerificationChangePayload = {
   issueId: string;
   issueIdentifier: string | null;
-  attuale: string;
-  attualeHash: string;
+  /** null: il task non aveva una Verifica, la richiesta è la prima scrittura */
+  attuale: string | null;
+  attualeHash: string | null;
   proposta: string;
   propostaHash: string;
   motivo: string;
@@ -357,10 +373,9 @@ const MIN_REASON_CHARS = 30;
 
 export type VerificationActor = { agentId?: string | null; userId?: string | null };
 
-export function issueVerificationService(db: Db, deps: {
-  /** applica la nuova descrizione al task (passa dal controllo, con il cambio approvato) */
-  applyDescription: (issueId: string, description: string, actor: VerificationActor) => Promise<unknown>;
-}) {
+type ServiceIssue = { id: string; companyId: string; identifier: string | null; description: string | null };
+
+export function issueVerificationService(db: Db) {
   async function agentRow(agentId: string) {
     return db.select().from(agents).where(eq(agents.id, agentId)).then((rows) => rows[0] ?? null);
   }
@@ -387,12 +402,12 @@ export function issueVerificationService(db: Db, deps: {
     requestsFor,
     eligibleApprovers,
 
-    async state(issue: { id: string; companyId: string; description: string | null }, viewerAgentId: string | null) {
-      const parsed = parseVerifica(issue.description);
+    async state(issue: ServiceIssue, viewerAgentId: string | null) {
+      const testo = await verificaCanonica(db, issue.id);
       const viewer = viewerAgentId ? await agentRow(viewerAgentId) : null;
       const viewerVendors = viewer ? vendorsOfAgent(viewer) : null;
       return {
-        verifica: { presente: parsed.count > 0, testo: parsed.text, hash: parsed.text ? verificaHash(parsed.text) : null },
+        verifica: { presente: testo !== null, testo, hash: testo ? verificaHash(testo) : null },
         richieste: (await requestsFor(issue.id)).map((a) => ({ id: a.id, stato: a.status, creataIl: a.createdAt, ...(a.payload as object) })),
         ...(viewerVendors
           ? { tuoiVendor: viewerVendors, approvatoriIdonei: await eligibleApprovers(issue.companyId, viewerVendors, viewerAgentId) }
@@ -401,25 +416,20 @@ export function issueVerificationService(db: Db, deps: {
     },
 
     async requestChange(input: {
-      issue: { id: string; companyId: string; identifier: string | null; description: string | null };
+      issue: ServiceIssue;
       actor: VerificationActor;
       proposta: string;
       motivo: string;
       approvatoreAgentId?: string | null;
     }) {
       const { issue, actor } = input;
-      const current = parseVerifica(issue.description);
-      if (current.count === 0 || !current.text) {
-        throw unprocessable(
-          "Il task non ha ancora una verifica: non serve una richiesta, scrivila nella descrizione (ammessa una volta sola).\n" + VERIFICA_HOWTO,
-          { code: "verifica_assente" },
-        );
-      }
+      // senza Verifica canonica la richiesta è la prima scrittura: passa anche lei dall'approvazione (AGE-6934)
+      const attuale = await verificaCanonica(db, issue.id);
       const proposta = normalizeVerificaText(input.proposta ?? "");
       const motivo = (input.motivo ?? "").trim();
       const problem = validateVerificaText(proposta);
       if (problem) throw unprocessable(`Proposta non valida: ${problem}.`, { code: "verifica_non_valida" });
-      if (proposta === current.text) throw unprocessable("La proposta è identica alla verifica attuale.", { code: "verifica_uguale" });
+      if (proposta === attuale) throw unprocessable("La proposta è identica alla verifica attuale.", { code: "verifica_uguale" });
       if (motivo.length < MIN_REASON_CHARS) {
         throw unprocessable(`Il motivo è obbligatorio e deve spiegare perché (almeno ${MIN_REASON_CHARS} caratteri).`, { code: "motivo_mancante" });
       }
@@ -462,8 +472,8 @@ export function issueVerificationService(db: Db, deps: {
       const payload: VerificationChangePayload = {
         issueId: issue.id,
         issueIdentifier: issue.identifier,
-        attuale: current.text,
-        attualeHash: verificaHash(current.text),
+        attuale,
+        attualeHash: attuale === null ? null : verificaHash(attuale),
         proposta,
         propostaHash: verificaHash(proposta),
         motivo,
@@ -494,7 +504,7 @@ export function issueVerificationService(db: Db, deps: {
     },
 
     async decide(input: {
-      issue: { id: string; companyId: string; identifier: string | null; description: string | null };
+      issue: ServiceIssue;
       requestId: string;
       decision: "approva" | "respingi";
       motivazione: string;
@@ -535,12 +545,6 @@ export function issueVerificationService(db: Db, deps: {
       }
 
       const approve = input.decision === "approva";
-      if (approve) {
-        const live = parseVerifica(issue.description);
-        if (!live.text || verificaHash(live.text) !== payload.attualeHash) {
-          throw conflict("La verifica del task non è più quella su cui si basava la richiesta: va rifatta.", { code: "verifica_cambiata" });
-        }
-      }
       const now = new Date();
       const decisione: NonNullable<VerificationChangePayload["decisione"]> = {
         esito: approve ? "approvata" : "respinta",
@@ -548,35 +552,68 @@ export function issueVerificationService(db: Db, deps: {
         approvatore: approver,
         alle: now.toISOString(),
       };
-      // chiusura della richiesta (una sola decisione: l'UPDATE vale solo se è ancora in attesa)
-      const closed = await db
-        .update(approvals)
-        .set({
-          status: approve ? "approved" : "rejected",
-          payload: { ...payload, decisione } as unknown as Record<string, unknown>,
-          decisionNote: motivazione,
-          decidedByUserId: approver.board ? (approver.userId ?? "board") : null,
-          decidedAt: now,
-          updatedAt: now,
-        })
-        .where(and(eq(approvals.id, request.id), inArray(approvals.status, ["pending"])))
-        .returning()
-        .then((rows) => rows[0] ?? null);
-      if (!closed) throw conflict("La richiesta è stata decisa nel frattempo.", { code: "richiesta_chiusa" });
+      const chiusura = {
+        status: approve ? "approved" : "rejected",
+        payload: { ...payload, decisione } as unknown as Record<string, unknown>,
+        decisionNote: motivazione,
+        decidedByUserId: approver.board ? (approver.userId ?? "board") : null,
+        decidedAt: now,
+        updatedAt: now,
+      };
+      const soloSeInAttesa = and(eq(approvals.id, request.id), inArray(approvals.status, ["pending"]));
 
-      if (approve) {
-        try {
-          const next = replaceVerificaSection(issue.description, payload.proposta);
-          await withApprovedVerificaChange(issue.id, payload.proposta, () => deps.applyDescription(issue.id, next, actor));
-        } catch (error) {
-          // non applicata: la richiesta torna in attesa
-          await db
-            .update(approvals)
-            .set({ status: "pending", payload: payload as unknown as Record<string, unknown>, decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date() })
-            .where(eq(approvals.id, request.id));
-          throw error;
-        }
+      if (!approve) {
+        const closed = await db.update(approvals).set(chiusura).where(soloSeInAttesa).returning().then((rows) => rows[0] ?? null);
+        if (!closed) throw conflict("La richiesta è stata decisa nel frattempo.", { code: "richiesta_chiusa" });
+        return { approval: closed, payload: { ...payload, decisione }, requesterAgentId: request.requestedByAgentId };
       }
+
+      // Approvata: decisione, Verifica canonica, descrizione e storico in una transazione di crea-task (AGE-6934).
+      // Il vincolo del vendor è già controllato sopra; il trigger del DB ricontrolla approvazione, task e proposta.
+      const closed = await requireCreaTaskDb().transaction(async (tx) => {
+        await dichiaraAttore(tx, actor);
+        const row = await tx.update(approvals).set(chiusura).where(soloSeInAttesa).returning().then((rows) => rows[0] ?? null);
+        if (!row) throw conflict("La richiesta è stata decisa nel frattempo.", { code: "richiesta_chiusa" });
+        const [task] = await tx
+          .select({ description: issues.description })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!task) throw notFound("Task non trovato");
+        const [canonico] = await tx
+          .select({ testo: issueVerifiche.testo })
+          .from(issueVerifiche)
+          .where(eq(issueVerifiche.issueId, issue.id))
+          .for("update");
+        const attuale = canonico?.testo ?? null;
+        if ((attuale === null ? null : verificaHash(attuale)) !== (payload.attualeHash ?? null)) {
+          throw conflict("La verifica del task non è più quella su cui si basava la richiesta: va rifatta.", { code: "verifica_cambiata" });
+        }
+        const modifica = {
+          testo: payload.proposta,
+          origine: "modifica-approvata" as const,
+          approvazioneId: request.id,
+          motivo: payload.motivo,
+          richiestaDaAgenteId: payload.richiedente.agentId,
+          richiestaDaUtenteId: payload.richiedente.userId,
+        };
+        if (canonico) {
+          await tx.update(issueVerifiche).set(modifica).where(eq(issueVerifiche.issueId, issue.id));
+        } else {
+          await tx.insert(issueVerifiche).values({
+            issueId: issue.id,
+            companyId: issue.companyId,
+            scrittaPerAgenteId: payload.richiedente.agentId,
+            scrittaPerUtenteId: payload.richiedente.userId,
+            ...modifica,
+          });
+        }
+        await tx
+          .update(issues)
+          .set({ description: replaceVerificaSection(task.description, payload.proposta), updatedAt: now })
+          .where(eq(issues.id, issue.id));
+        return row;
+      });
       return { approval: closed, payload: { ...payload, decisione }, requesterAgentId: request.requestedByAgentId };
     },
   };
@@ -724,10 +761,10 @@ export function assertCancelReason(issue: { originKind?: string | null; status: 
   }
 }
 
-export function assertClosingProofs(issue: { description: string | null; originKind?: string | null; status: string }, commentBody: string | null | undefined) {
+/** Le prove si contano sulla Verifica canonica (`verifica`), non sulla descrizione (AGE-6934). */
+export function assertClosingProofs(issue: { verifica: string | null; originKind?: string | null; status: string }, commentBody: string | null | undefined) {
   if (!isRegulated(issue.originKind) || issue.status === "done") return;
-  const parsed = parseVerifica(issue.description);
-  if (parsed.count === 0) return; // lo segnala assertVerificaOnUpdate
+  if (!haVerificaChiudibile(issue.verifica)) return; // lo segnala assertVerificaOnUpdate
   const dup = duplicateClosingProofs(commentBody);
   if (dup.length > 0) {
     throw unprocessable(
@@ -735,13 +772,13 @@ export function assertClosingProofs(issue: { description: string | null; originK
       { code: "prove_duplicate", duplicate: dup },
     );
   }
-  const missing = missingClosingProofs(parsed.text, commentBody);
+  const missing = missingClosingProofs(issue.verifica, commentBody);
   if (missing.length > 0) {
     throw unprocessable(
       "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione della verifica, una riga per condizione "
         + "nel formato «PROVA <n>: <comando, file, URL o numero che la dimostra>». Mancano o sono vuote le prove: "
         + missing.join(", ") + ". Condizioni:\n"
-        + verificaItems(parsed.text).map((item, i) => `${i + 1}. ${item}`).join("\n")
+        + verificaItems(issue.verifica).map((item, i) => `${i + 1}. ${item}`).join("\n")
         + "\nSe una condizione non è soddisfatta il task non si chiude: resta aperto o va in blocked con «Fermo perché:».",
       { code: "prove_di_chiusura_mancanti", missing },
     );

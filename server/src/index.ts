@@ -99,6 +99,7 @@ import { queueIssueAssignmentWakeup } from "./services/issue-assignment-wakeup.j
 import { createSecretProposalsService } from "./services/secret-proposals.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { createDbAdapterAuthSessionStore } from "./services/device-login-service.js";
+import { connettiCreaTaskEmbedded, connettiCreaTaskEsterno, setCreaTaskDb } from "./services/verifica-crea-task.js";
 import {
   createDeviceLoginReaper,
   createProductionLoginSessionReaperRuntime,
@@ -418,6 +419,7 @@ async function startServerWithDatabaseTeardown(
   
   let db;
   let pluginMigrationDb;
+  let creaTaskDb: ReturnType<typeof createDb>;
   let embeddedPostgres: EmbeddedPostgresInstance | null = null;
   let embeddedPostgresSupervisor: EmbeddedPostgresSupervisor | null = null;
   let embeddedPostgresStartedByThisProcess = false;
@@ -434,6 +436,8 @@ async function startServerWithDatabaseTeardown(
   
     db = createDb(config.databaseUrl);
     pluginMigrationDb = config.databaseMigrationUrl ? createDb(config.databaseMigrationUrl) : db;
+    // AGE-6934: senza la connessione crea-task e il confine della Verifica il server non parte.
+    creaTaskDb = await connettiCreaTaskEsterno(db);
     logger.info("Using external PostgreSQL via DATABASE_URL/config");
     activeDatabaseConnectionString = config.databaseUrl;
     startupDbInfo = { mode: "external-postgres", connectionString: config.databaseUrl };
@@ -639,6 +643,7 @@ async function startServerWithDatabaseTeardown(
   
     db = createDb(embeddedConnectionString);
     pluginMigrationDb = db;
+    creaTaskDb = await connettiCreaTaskEmbedded(embeddedConnectionString);
     logger.info("Embedded PostgreSQL ready");
     activeDatabaseConnectionString = embeddedConnectionString;
     resolvedEmbeddedPostgresPort = port;
@@ -648,8 +653,10 @@ async function startServerWithDatabaseTeardown(
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
+  setCreaTaskDb(creaTaskDb);
   const closeDatabaseClients = async () => {
-    const clients = pluginMigrationDb === db ? [db] : [db, pluginMigrationDb];
+    setCreaTaskDb(null);
+    const clients = pluginMigrationDb === db ? [db, creaTaskDb] : [db, pluginMigrationDb, creaTaskDb];
     await Promise.all(clients.map((client) => endDatabaseClient(client, 5)));
   };
   startupDatabase.close = closeDatabaseClients;

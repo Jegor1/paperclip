@@ -74,7 +74,8 @@ export function VerificationChangeApproval({
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <div className="min-w-0">
           <div className="text-xs font-medium text-foreground">Verifica attuale</div>
-          <pre data-testid="verifica-attuale" className="max-w-full overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-border/60 bg-muted/30 p-2 text-xs">{attuale}</pre>
+          {/* AGE-6934: attuale è null quando il task non ha ancora una Verifica canonica (prima scrittura). */}
+          <pre data-testid="verifica-attuale" className="max-w-full overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-border/60 bg-muted/30 p-2 text-xs">{payload?.attuale === null ? "(nessuna: è la prima scrittura)" : attuale}</pre>
         </div>
         <div className="min-w-0">
           <div className="text-xs font-medium text-foreground">Proposta</div>

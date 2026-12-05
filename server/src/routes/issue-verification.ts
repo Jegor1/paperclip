@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { logActivity } from "../services/activity-log.js";
 import { issueVerificationService, type VerificationActor, type VerificationChangePayload } from "../services/issue-verification.js";
+import { storicoVerifica } from "../services/verifica-crea-task.js";
 import { badRequest } from "../errors.js";
 import { getActorInfo } from "./authz.js";
 
@@ -27,13 +28,12 @@ export function registerIssueVerificationRoutes(
     getAccessibleResource: (req: Request, res: Response, promise: Promise<IssueRow | null>, message: string) => Promise<IssueRow | null>;
     assertReadAllowed: (req: Request, res: Response, issue: IssueRow) => Promise<boolean>;
     assertMutationAllowed: (req: Request, res: Response, issue: IssueRow) => Promise<unknown>;
-    applyDescription: (issueId: string, description: string, actor: VerificationActor) => Promise<unknown>;
     addComment: (issueId: string, body: string, actor: { agentId?: string; userId?: string; runId?: string | null }) => Promise<unknown>;
     wakeup: (agentId: string, options: Record<string, unknown>) => Promise<unknown>;
   },
 ) {
   const { db } = deps;
-  const service = issueVerificationService(db, { applyDescription: deps.applyDescription });
+  const service = issueVerificationService(db);
 
   async function loadIssue(req: Request, res: Response) {
     const issue = await deps.getAccessibleResource(req, res, deps.getIssue(req.params.id as string), "Issue not found");
@@ -55,6 +55,14 @@ export function registerIssueVerificationRoutes(
     if (!issue) return;
     const info = getActorInfo(req);
     res.json(await service.state(issue, info.actorType === "agent" ? info.agentId : null));
+  });
+
+  // Storico append-only (AGE-6934): ogni versione della Verifica e della descrizione, con chi l'ha chiesta, l'identità
+  // DB che l'ha scritta, quando, il motivo, il testo prima e dopo e l'approvazione.
+  router.get("/issues/:id/verifica/storico", async (req, res) => {
+    const issue = await loadIssue(req, res);
+    if (!issue) return;
+    res.json({ issueId: issue.id, revisioni: await storicoVerifica(db, issue.id) });
   });
 
   router.post("/issues/:id/verifica/richieste", async (req, res) => {
@@ -101,7 +109,7 @@ export function registerIssueVerificationRoutes(
           `Motivo: ${payload.motivo}`,
           "",
           "Verifica attuale:",
-          payload.attuale,
+          payload.attuale ?? "(nessuna: è la prima scrittura)",
           "",
           "Proposta:",
           payload.proposta,

@@ -104,6 +104,21 @@ describe("ApprovalCard for a board-addressed verification change", () => {
     expect(added.join("\n")).toContain("PROVA 2: PR unita su develop");
   });
 
+  it("says it is the first write when the task has no canonical check yet (AGE-6934)", () => {
+    act(() => {
+      root.render(
+        <ApprovalCard
+          approval={{ ...boardRequest, payload: { ...(boardRequest.payload as object), attuale: null } } as unknown as Approval}
+          requesterAgent={null}
+          onApprove={approveMock}
+          onReject={rejectMock}
+          onDecided={vi.fn()}
+        />,
+      );
+    });
+    expect(container.querySelector('[data-testid="verifica-attuale"]')?.textContent).toContain("prima scrittura");
+  });
+
   it("has no generic Approve/Reject buttons", () => {
     render();
     const labels = [...container.querySelectorAll("button")].map((button) => button.textContent?.trim());

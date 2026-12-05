@@ -51,7 +51,9 @@ DO $$
 DECLARE r record;
 BEGIN
 	EXECUTE 'ALTER SCHEMA verifica OWNER TO paperclip_verifica_owner';
-	FOR r IN SELECT c.relname, c.relkind FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind IN ('r', 'S') LOOP
+	FOR r IN SELECT c.relname, c.relkind FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind IN ('r', 'S')
+		-- le sequenze di una colonna (bigserial) seguono la tabella: cambiarle a parte è un errore
+		AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i')) LOOP
 		EXECUTE format('ALTER %s verifica.%I OWNER TO paperclip_verifica_owner',
 			CASE r.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, r.relname);
 	END LOOP;
@@ -84,6 +86,32 @@ GRANT SELECT ON verifica.revisioni, verifica.da_ricontrollare TO paperclip_crea_
 GRANT EXECUTE ON FUNCTION verifica.estrai_sezione(text) TO paperclip_crea_task;
 GRANT USAGE ON SCHEMA public TO paperclip_crea_task;
 GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_approvals TO paperclip_crea_task;
+-- AGE-6934: nella stessa transazione crea-task chiude la richiesta approvata e riallinea la descrizione.
+GRANT UPDATE (status, payload, decision_note, decided_by_user_id, decided_at, updated_at) ON public.approvals TO paperclip_crea_task;
+GRANT UPDATE (description, updated_at) ON public.issues TO paperclip_crea_task;
+-- AGE-6934 (strada B): un task con Verifica nasce dalla connessione crea-task, nella transazione di issueService.create
+-- o di importIssues con tutte le righe collegate. Lettura: tabelle di public tranne quelle con segreti, chiavi, token
+-- e credenziali. Scrittura: solo le tabelle che quella transazione tocca; nessun DELETE di task, nessun UPDATE di altre
+-- colonne di issues.
+DO $crea$
+DECLARE r record;
+BEGIN
+	FOR r IN SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
+		AND c.relname !~ '(secret|token|key|credential|oauth|password|session|invite)' LOOP
+		EXECUTE format('GRANT SELECT ON public.%I TO paperclip_crea_task', r.relname);
+	END LOOP;
+END
+$crea$;
+GRANT INSERT ON public.issues, public.issue_attachments, public.issue_access_grants, public.activity_log,
+	public.chat_task_handoffs, public.issue_watchdogs, public.issue_labels, public.issue_relations, public.documents,
+	public.document_revisions, public.issue_documents, public.projects, public.project_access_members,
+	public.fast_response_requests, public.instance_settings TO paperclip_crea_task;
+GRANT SELECT, INSERT, DELETE ON public.issue_create_idempotency_keys TO paperclip_crea_task;
+GRANT DELETE ON public.issue_labels, public.issue_relations TO paperclip_crea_task;
+GRANT UPDATE ON public.issue_watchdogs, public.documents, public.instance_settings TO paperclip_crea_task;
+GRANT UPDATE (issue_counter, updated_at) ON public.companies TO paperclip_crea_task;
+GRANT UPDATE (metadata) ON public.execution_workspaces TO paperclip_crea_task;
+GRANT UPDATE (updated_at) ON public.dot_agent_bindings TO paperclip_crea_task;
 
 -- Il ruolo dell'app non deve poter scavalcare permessi e trigger. Da superuser lo fa tutto: si declassa
 -- solo con -v declassa_app=1 e solo se resta un altro superuser con login.
@@ -110,10 +138,11 @@ BEGIN
 	SELECT count(*) INTO attivi
 	FROM pg_trigger t
 	WHERE t.tgenabled IN ('O', 'A') AND (
-		(t.tgrelid = to_regclass('public.issues') AND t.tgname IN ('issues_storico_descrizione_insert', 'issues_storico_descrizione_update'))
+		(t.tgrelid = to_regclass('public.issues') AND t.tgname IN ('issues_storico_descrizione_insert', 'issues_storico_descrizione_update',
+			'issues_verifica_alla_nascita'))
 		OR (t.tgrelid = to_regclass('verifica.issue_verifiche') AND t.tgname IN ('issue_verifiche_scrittura', 'issue_verifiche_storico', 'issue_verifiche_niente_truncate'))
 		OR (t.tgrelid = to_regclass('verifica.revisioni') AND t.tgname IN ('revisioni_immutabili', 'revisioni_niente_truncate')));
-	IF attivi <> 7 THEN
+	IF attivi <> 8 THEN
 		RAISE EXCEPTION 'I trigger della Verifica non si tolgono né si disattivano (AGE-5536): comando annullato'
 			USING ERRCODE = 'insufficient_privilege';
 	END IF;
@@ -148,6 +177,22 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
 	SELECT 'crea-task può scrivere la Verifica',
 		has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'INSERT')
 		AND has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'UPDATE'), ''
+	UNION ALL
+	SELECT 'crea-task può chiudere la richiesta e riallineare la descrizione (AGE-6934)',
+		has_column_privilege('paperclip_crea_task', 'public.approvals', 'status', 'UPDATE')
+		AND has_column_privilege('paperclip_crea_task', 'public.issues', 'description', 'UPDATE'), ''
+	UNION ALL
+	SELECT 'crea-task senza altri permessi di scrittura',
+		NOT (has_table_privilege('paperclip_crea_task', 'public.issues', 'INSERT')
+			OR has_table_privilege('paperclip_crea_task', 'public.issues', 'DELETE')
+			OR has_column_privilege('paperclip_crea_task', 'public.issues', 'status', 'UPDATE')
+			OR has_table_privilege('paperclip_crea_task', 'public.approvals', 'INSERT')
+			OR has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'DELETE')
+			OR has_table_privilege('paperclip_crea_task', 'verifica.revisioni', 'INSERT')), ''
+	UNION ALL
+	SELECT 'la Verifica nasce con il task (trigger issues_verifica_alla_nascita, AGE-6934)',
+		EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.issues'::regclass AND tgname = 'issues_verifica_alla_nascita'
+			AND tgenabled IN ('O', 'A')), ''
 	UNION ALL
 	SELECT 'guardia sui trigger attiva', EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'verifica_guardia_trigger' AND evtenabled <> 'D'), ''
 	UNION ALL

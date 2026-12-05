@@ -18,6 +18,8 @@ import { logActivity } from "./activity-log.js";
 import { authorizationService } from "./authorization.js";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
 import { issueService } from "./issues.js";
+import { nasceConVerifica } from "./issue-verification.js";
+import { transazioneCreaTask } from "./verifica-crea-task.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 
@@ -321,7 +323,8 @@ function createBroker(db: Db) {
       if (!await enabled() || !(await this.bindingForAgent(b.companyId, b.agentId))?.subscriptionVerified) throw fail("Dot admission is unavailable.");
       const originId = `dot-intake:${b.id}:${b.generation}:${requestId}`;
       const fingerprint = hash(prompt);
-      const task = await db.transaction(async tx => {
+      // AGE-6934: un prompt con «## Verifica» fa nascere un task con Verifica, solo dalla connessione crea-task.
+      const admit = async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => {
         // Serialize retries against this binding; the normal issue creation path owns identifiers and policies.
         const [current] = await tx.select().from(bindings).where(eq(bindings.id, b.id)).for("update");
         if (!current || current.revokedAt || current.generation !== b.generation || current.status !== "ready") throw fail("Binding changed before admission.");
@@ -345,7 +348,8 @@ function createBroker(db: Db) {
         await logActivity(tx as unknown as Db, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
           action: "dot.intake_created", entityType: "issue", entityId: issue.id, details: { bindingId: b.id, requestId } });
         return issue;
-      });
+      };
+      const task = nasceConVerifica(prompt) ? await transazioneCreaTask(admit) : await db.transaction(admit);
       const wake = await this.requestWork(principal, task.id, requestId);
       const deadline = Date.now() + 1500;
       let assignment: { id: string; status: string } | undefined;

@@ -1,5 +1,6 @@
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
+import { assertVerificaOnCreate, assertVerificaOnUpdate, nasceConVerifica, verificaDaScrivereAllaCreazione } from "./issue-verification.js";
+import { dichiaraAttore, eTransazioneCreaTask, transazioneCreaTask, verificaCanonica } from "./verifica-crea-task.js";
 import { recordChatHandoff, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -6713,6 +6714,18 @@ export async function readIssueCommentRunLogText(run: {
   return content;
 }
 
+function isTransaction(db: Db | DbTransaction): db is DbTransaction {
+  return typeof (db as { rollback?: unknown }).rollback === "function";
+}
+
+function verificaFuoriDaCreaTask() {
+  return new HttpError(
+    500,
+    "Un task con «## Verifica» nasce solo in una transazione della connessione crea-task (transazioneCreaTask, AGE-6934).",
+    { code: "verifica_fuori_da_crea_task" },
+  );
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -10424,6 +10437,11 @@ export function issueService(db: Db) {
           }),
         );
 
+        // AGE-6934: la Verifica canonica la scrive il trigger issues_verifica_alla_nascita nella stessa transazione
+        // dell'INSERT, fatto dalla connessione crea-task (vedi sotto); qui si dichiara solo chi la chiede, per lo storico.
+        if (verificaDaScrivereAllaCreazione(values.description) !== null) {
+          await dichiaraAttore(tx, { agentId: issueData.createdByAgentId ?? null, userId: issueData.createdByUserId ?? null });
+        }
         const [issue] = await tx.insert(issues).values(values).returning();
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
         if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
@@ -10489,6 +10507,14 @@ export function issueService(db: Db) {
         );
         return withRelations;
       };
+      // AGE-6934 (strada B): un task con Verifica nasce in una transazione della connessione paperclip_crea_task,
+      // con tutte le sue righe collegate; il trigger di nascita rifiuta lo stesso INSERT dalla sessione dell'app.
+      if (nasceConVerifica(issueData.description)) {
+        const tx = dbOrTx === db ? (isTransaction(db) ? db : null) : dbOrTx;
+        if (!tx) return transazioneCreaTask((creaTx) => persist(creaTx as unknown as DbTransaction));
+        if (!eTransazioneCreaTask(tx)) throw verificaFuoriDaCreaTask();
+        return persist(tx as DbTransaction);
+      }
       if (dbOrTx === db) return db.transaction(persist);
       return persist(dbOrTx as DbTransaction);
     },
@@ -10519,7 +10545,12 @@ export function issueService(db: Db) {
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;
-      await db.transaction(async (tx) => {
+      // AGE-6934 (strada B): se un task importato ha una Verifica, tutto il lotto nasce dalla connessione crea-task.
+      const importTransaction = <T>(fn: (tx: DbTransaction) => Promise<T>) =>
+        rows.some((row) => nasceConVerifica(row.description))
+          ? transazioneCreaTask((tx) => fn(tx as unknown as DbTransaction))
+          : db.transaction(fn);
+      await importTransaction(async (tx) => {
         // Self-correcting counter: seed from max(issue_number) so a drifted
         // company counter cannot mint colliding identifiers, then reserve the
         // whole range in one bump instead of one-per-issue.
@@ -10875,7 +10906,12 @@ export function issueService(db: Db) {
         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
       if (!existing) return null;
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
-      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      if (data.description !== undefined || data.status === "done") {
+        assertVerificaOnUpdate(
+          { ...existing, verifica: await verificaCanonica(dbOrTx, existing.id) },
+          { description: data.description, status: data.status },
+        );
+      }
       // AGE-5208: il vincolo «verifica prima del lavoro» è solo su done: qui non si blocca (faceva fallire i giri).
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);

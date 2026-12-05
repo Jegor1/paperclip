@@ -1,6 +1,7 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes } from "./issue-verification.js";
-import { assertCancelReason, assertClosingProofs } from "../services/issue-verification.js";
+import { assertCancelReason, assertClosingProofs, nasceConVerifica } from "../services/issue-verification.js";
+import { transazioneCreaTask, verificaCanonica } from "../services/verifica-crea-task.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
@@ -10889,8 +10890,6 @@ export function issueRoutes(
     getAccessibleResource: getAccessibleResource as any,
     assertReadAllowed: (req, res, issue) => assertIssueReadAllowed(req, res, issue as any),
     assertMutationAllowed: (req, res, issue) => assertAgentIssueMutationAllowed(req, res, issue as any, { allowVisibleIssueWrite: true }),
-    applyDescription: (issueId, description, actor) =>
-      svc.update(issueId, { description, actorAgentId: actor.agentId ?? null, actorUserId: actor.userId ?? null }),
     addComment: (issueId, body, actor) => svc.addComment(issueId, body, actor),
     wakeup: (agentId, options) => heartbeat.wakeup(agentId, options as any),
   });
@@ -12493,14 +12492,18 @@ export function issueRoutes(
         if (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? "")) {
           return svc.create(companyId, data);
         }
-        return db.transaction(async tx => {
+        // AGE-6934: un task con Verifica nasce dalla connessione crea-task, con la sua coda di risposta rapida.
+        const createWithFastResponse = async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => {
         const created = await svc.create(companyId, data, tx);
         if (!deduplicationReason && !isOnboardingFirstTask && actor.actorType === "user" && created.assigneeAgentId && !["backlog", "done", "cancelled"].includes(created.status)) {
           await enqueueFastResponse(tx as unknown as Db, { companyId, issueId: created.id, agentId: created.assigneeAgentId,
             responsibleUserId: actor.actorId, sourceKey: `issue:${created.id}`, acceptedAt: new Date(created.createdAt) });
         }
         return created;
-        });
+        };
+        return nasceConVerifica(data.description)
+          ? transazioneCreaTask(createWithFastResponse)
+          : db.transaction(createWithFastResponse);
       };
       let issue: Awaited<ReturnType<typeof svc.create>>;
       try {
@@ -13688,7 +13691,7 @@ export function issueRoutes(
             .limit(1);
           closingBody = recent[0]?.body ?? null;
         }
-        if (req.body.status === "done") assertClosingProofs(existing, closingBody);
+        if (req.body.status === "done") assertClosingProofs({ ...existing, verifica: await verificaCanonica(db, existing.id) }, closingBody);
         else assertCancelReason(existing, closingBody);
       }
       const isClosed = isClosedIssueStatus(existing.status);
