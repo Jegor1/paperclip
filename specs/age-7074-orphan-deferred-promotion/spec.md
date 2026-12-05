@@ -21,7 +21,9 @@ Requisiti:
    cancellate; non si avvia mai l'agente sbagliato.
 5. R5 — Tetto di tentativi per singola wake (`ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS = 3`, contatore
    nel payload): oltre il tetto la wake passa a `failed` e il task va in `blocked` con avviso, invece
-   di promozioni illimitate.
+   di promozioni illimitate. Wake `failed` e task `blocked` si scrivono nella stessa transazione,
+   sotto il lock della riga del task in cui si sono verificati stato, assegnatario e holder: una
+   riassegnazione o un secondo sweeper aspettano il lock e non trovano mai il task di B bloccato da A.
 6. R6 — Company scope su ogni lettura e scrittura.
 7. R7 — Al secondo passaggio il run promosso è il percorso vivo: nessun nuovo run.
 
