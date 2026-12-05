@@ -2098,7 +2098,7 @@ async function startServerWithDatabaseTeardown(
             .catch((err) => {
               logger.error({ err }, "periodic heartbeat recovery failed");
             })
-            ));
+            );
         }
       })().catch((err) => {
         logger.error({ err }, "heartbeat scheduler tick failed");
