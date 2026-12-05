@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
@@ -33,6 +34,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  lte,
   not,
   notExists,
   notInArray,
@@ -70,6 +72,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  projects,
   nativeRunFinalizations,
   nativeRunResults,
   statusDecisions,
@@ -182,6 +185,8 @@ export const ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS = 15 * 60 * 1000;
 export const ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS = 30 * 60 * 1000;
 const STRANDED_ISSUE_RECOVERY_ORIGIN_KIND =
   RECOVERY_ORIGIN_KINDS.strandedIssueRecovery;
+export const STALE_REVIEW_WAIT_THRESHOLD_MS = 48 * 60 * 60 * 1000;
+const STALE_REVIEW_WAIT_FINGERPRINT_PREFIX = "stale_review_wait:";
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 
 // Process-local backoff for legacy disposition repairs that wake admission
@@ -969,6 +974,8 @@ export function recoveryService(
     ) => boolean;
     liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
+    beforeStaleReviewWaitCreate?: (issueId: string) => Promise<void>;
+    beforeStaleReviewWaitPersist?: (issueId: string) => Promise<void>;
     /** Reuses an orphaned deferred wake of a `todo` assignee instead of dispatching a new one (AGE-7074). */
     promoteOrphanDeferredWake?: (input: {
       companyId: string;
@@ -2362,6 +2369,226 @@ export function recoveryService(
     }
 
     return { assigned, skipped, issueIds };
+  }
+
+  // Human-owned waits and reviews with no participant never enter the normal
+  // assigned-agent sweep. Revisit persisted inactivity without taking the
+  // source issue away from its human owner or inventing a board-owned action.
+  async function reconcileStaleReviewWaits() {
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - STALE_REVIEW_WAIT_THRESHOLD_MS);
+    const candidates = await db.select().from(issues).where(and(
+      inArray(issues.status, ["todo", "in_progress", "in_review"]),
+      isNull(issues.hiddenAt),
+      isNull(issues.conversationAgentId),
+      not(eq(issues.originKind, STRANDED_ISSUE_RECOVERY_ORIGIN_KIND)),
+      or(isNotNull(issues.assigneeUserId), eq(issues.status, "in_review")),
+      lte(issues.updatedAt, cutoff),
+    ));
+    const result = { created: 0, skipped: 0, unroutable: 0, issueIds: [] as string[] };
+
+    for (const candidate of candidates) {
+      const [issue] = await db.select().from(issues).where(and(
+        eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.id),
+      ));
+      if (!issue || issue.status !== candidate.status || issue.updatedAt.getTime() > cutoff.getTime()) {
+        result.skipped += 1;
+        continue;
+      }
+      const executionState = issue.status === "in_review"
+        ? parseIssueExecutionState(issue.executionState)
+        : null;
+      const currentParticipant = executionState?.status === "pending"
+        ? executionState.currentParticipant
+        : null;
+      const kind = issue.assigneeUserId
+        ? "human_wait"
+        : issue.status === "in_review" && !currentParticipant
+          ? "review_without_participant"
+          : null;
+      if (!kind || issue.conversationAgentId || issue.originKind === STRANDED_ISSUE_RECOVERY_ORIGIN_KIND) {
+        result.skipped += 1;
+        continue;
+      }
+      if (await hasActiveExecutionPath(issue.companyId, issue.id) ||
+        await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)) {
+        result.skipped += 1;
+        continue;
+      }
+      const [comment, interaction, pendingInteraction, approval, pendingApproval, activeWake, activeRecoveryIssue] = await Promise.all([
+        db.select({ at: issueComments.updatedAt }).from(issueComments).where(and(
+          eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+          isNull(issueComments.deletedAt),
+        )).orderBy(desc(issueComments.updatedAt)).limit(1).then(rows => rows[0] ?? null),
+        db.select({ at: issueThreadInteractions.updatedAt })
+          .from(issueThreadInteractions).where(and(
+            eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+          )).orderBy(desc(issueThreadInteractions.updatedAt)).limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+          eq(issueThreadInteractions.status, "pending"),
+        )).limit(1).then(rows => rows[0] ?? null),
+        db.select({ at: approvals.updatedAt, status: approvals.status })
+          .from(issueApprovals).innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+          .where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id)))
+          .orderBy(desc(approvals.updatedAt)).limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: approvals.id }).from(issueApprovals)
+          .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+          .where(and(eq(issueApprovals.companyId, issue.companyId),
+            eq(issueApprovals.issueId, issue.id), eq(approvals.status, "pending")))
+          .limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, issue.companyId),
+          inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+          sql`coalesce(${agentWakeupRequests.payload} ->> 'issueId', ${agentWakeupRequests.payload} ->> 'taskId') = ${issue.id}`,
+        )).limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, issue.companyId), eq(issues.originKind, STRANDED_ISSUE_RECOVERY_ORIGIN_KIND),
+          eq(issues.originId, issue.id), isNull(issues.hiddenAt),
+          notInArray(issues.status, ["done", "cancelled"]),
+        )).limit(1).then(rows => rows[0] ?? null),
+      ]);
+      if (activeWake || activeRecoveryIssue ||
+        (kind === "review_without_participant" && (
+          pendingInteraction || pendingApproval ||
+          (issue.monitorNextCheckAt && issue.monitorNextCheckAt > now)
+        ))) {
+        result.skipped += 1;
+        continue;
+      }
+      const lastActivityAt = Math.max(
+        issue.updatedAt.getTime(), comment?.at.getTime() ?? 0,
+        interaction?.at.getTime() ?? 0, approval?.at.getTime() ?? 0,
+      );
+      if (lastActivityAt > cutoff.getTime()) {
+        result.skipped += 1;
+        continue;
+      }
+
+      const originFingerprint = `${STALE_REVIEW_WAIT_FINGERPRINT_PREFIX}${kind}:${issue.statusVersion}:${lastActivityAt}`;
+      const episodeKey = `${issue.companyId}:${issue.id}:${originFingerprint}`;
+      const existing = await db.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, issue.companyId), eq(issues.originKind, STRANDED_ISSUE_RECOVERY_ORIGIN_KIND),
+        eq(issues.originId, issue.id), eq(issues.originFingerprint, originFingerprint),
+      )).limit(1).then(rows => rows[0] ?? null);
+      if (existing) { result.skipped += 1; continue; }
+
+      const project = issue.projectId ? await db.select({ leadAgentId: projects.leadAgentId })
+        .from(projects).where(and(eq(projects.id, issue.projectId), eq(projects.companyId, issue.companyId)))
+        .limit(1).then(rows => rows[0] ?? null) : null;
+      const sourceAgentId = issue.assigneeAgentId ?? issue.createdByAgentId;
+      const sourceAgent = sourceAgentId ? await getAgent(sourceAgentId) : null;
+      const lead = sourceAgent?.reportsTo ? await getAgent(sourceAgent.reportsTo) : null;
+      const projectLead = project?.leadAgentId ? await getAgent(project.leadAgentId) : null;
+      const owner = lead?.companyId === issue.companyId && await isAgentInvokable(lead)
+        ? lead
+        : sourceAgent?.companyId === issue.companyId && await isAgentInvokable(sourceAgent)
+          ? sourceAgent
+          : projectLead?.companyId === issue.companyId && await isAgentInvokable(projectLead)
+            ? projectLead
+            : null;
+      if (!owner) { result.unroutable += 1; continue; }
+
+      // The stable UUID and create idempotency key guard concurrent sweeps and
+      // retain the same episode identity after the 48-hour key retention.
+      const hex = createHash("sha256").update(episodeKey).digest("hex");
+      const verificationId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+      const sourceLink = issueUiLink({ id: issue.id, identifier: issue.identifier }, await getCompanyIssuePrefix(issue.companyId));
+      let verification;
+      try {
+        await deps.beforeStaleReviewWaitCreate?.(issue.id);
+        verification = await db.transaction(async (tx) => {
+          // Match issueService.create's lock order before locking the source.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
+          // A source row lock also serializes inserts into its FK-backed input
+          // tables. Recheck the snapshot while holding it through creation.
+          const [current] = await tx.select().from(issues).where(and(
+            eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+          )).for("update");
+          if (!current || current.status !== issue.status ||
+            current.statusVersion !== issue.statusVersion ||
+            current.updatedAt.getTime() !== issue.updatedAt.getTime() ||
+            current.assigneeAgentId !== issue.assigneeAgentId ||
+            current.assigneeUserId !== issue.assigneeUserId ||
+            current.createdByAgentId !== issue.createdByAgentId ||
+            current.projectId !== issue.projectId ||
+            JSON.stringify(current.executionState) !== JSON.stringify(issue.executionState)) return null;
+          // Approval status can change without updating the issue. Lock every
+          // linked approval before checking pending status, so a resubmit or
+          // decision cannot commit between this check and verification creation.
+          await tx.execute(sql`
+            select ${approvals.id}
+            from ${issueApprovals}
+            inner join ${approvals} on ${issueApprovals.approvalId} = ${approvals.id}
+            where ${and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id))}
+            for no key update of ${approvals}
+          `);
+          const [newComment, newInteraction, pendingNow, newApproval, pendingApprovalNow] = await Promise.all([
+            tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+              isNull(issueComments.deletedAt), gt(issueComments.updatedAt, new Date(lastActivityAt)),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+              gt(issueThreadInteractions.updatedAt, new Date(lastActivityAt)),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+              eq(issueThreadInteractions.status, "pending"),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: approvals.id }).from(issueApprovals)
+              .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+              .where(and(eq(issueApprovals.companyId, issue.companyId),
+                eq(issueApprovals.issueId, issue.id), gt(approvals.updatedAt, new Date(lastActivityAt))))
+              .limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: approvals.id }).from(issueApprovals)
+              .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+              .where(and(eq(issueApprovals.companyId, issue.companyId),
+                eq(issueApprovals.issueId, issue.id), eq(approvals.status, "pending")))
+              .limit(1).then(rows => rows[0] ?? null),
+          ]);
+          if (newComment || newInteraction || newApproval ||
+            (kind === "review_without_participant" && (pendingNow || pendingApprovalNow))) return null;
+          await deps.beforeStaleReviewWaitPersist?.(issue.id);
+          return issuesSvc.create(issue.companyId, {
+            id: verificationId,
+            title: `Verify stale ${kind === "human_wait" ? "human wait" : "review"} for ${issue.identifier ?? issue.id}`,
+            description: [
+              `Paperclip found ${sourceLink} unchanged for at least 48 hours. Inspect the source and its real human inputs before choosing a disposition.`,
+              "Preserve the source assignment. Ask the human only for a step that actually requires that person; otherwise restore an agent-owned path.",
+              "", "## Verifica",
+              `- The state and waiting evidence of ${sourceLink} have been checked, with the result recorded on this task.`,
+              `- ${sourceLink} has an explicit next action, or a specific human input is requested on the source task.`,
+            ].join("\n"),
+            status: "todo", priority: "high", parentId: issue.id,
+            projectId: issue.projectId, goalId: issue.goalId,
+            assigneeAgentId: owner.id,
+            originKind: STRANDED_ISSUE_RECOVERY_ORIGIN_KIND,
+            originId: issue.id, originFingerprint,
+            idempotencyKey: `stale-review-wait:${episodeKey}`,
+            billingCode: issue.billingCode,
+          }, tx);
+        });
+      } catch (error) {
+        if (!isUniqueViolation(error)) throw error;
+        result.skipped += 1;
+        continue;
+      }
+      if (!verification) { result.skipped += 1; continue; }
+      await deps.enqueueWakeup(owner.id, {
+        source: "automation", triggerDetail: "system", reason: "stale_review_wait_verification",
+        idempotencyKey: `stale-review-wait-wake:${verificationId}`,
+        payload: withRecoveryContext({ issueId: verification.id, sourceIssueId: issue.id }, "status_only"),
+        requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: withRecoveryContext({
+          issueId: verification.id, taskId: verification.id, sourceIssueId: issue.id,
+          source: "issue.stale_review_wait_verification", wakeReason: "stale_review_wait_verification",
+        }, "status_only"),
+      });
+      result.created += 1;
+      result.issueIds.push(issue.id);
+    }
+    return result;
   }
 
   async function getCompanyIssuePrefix(companyId: string) {
@@ -4538,6 +4765,8 @@ export function recoveryService(
       productiveContinuationObserved: 0,
       successfulContinuationObserved: 0,
       orphanBlockersAssigned: 0,
+      reviewWaitVerificationsCreated: 0,
+      reviewWaitsUnroutable: 0,
       successfulRunHandoffEscalated: 0,
       successfulRunHandoffRetried: 0,
       reviewParticipantRequeued: 0,
@@ -5820,6 +6049,12 @@ export function recoveryService(
     result.orphanBlockersAssigned = orphanBlockerRecovery.assigned;
     result.skipped += orphanBlockerRecovery.skipped;
     result.issueIds.push(...orphanBlockerRecovery.issueIds);
+
+    const staleReviewWaits = await reconcileStaleReviewWaits();
+    result.reviewWaitVerificationsCreated = staleReviewWaits.created;
+    result.reviewWaitsUnroutable = staleReviewWaits.unroutable;
+    result.skipped += staleReviewWaits.skipped;
+    result.issueIds.push(...staleReviewWaits.issueIds);
 
     const activeRecovery = await reconcileActiveRecoveryActions();
     result.continuationRequeued += activeRecovery.requeued;
