@@ -1,5 +1,5 @@
 import { receiptFingerprint } from "./receipt-fingerprint.js";
-import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport } from "@paperclipai/shared";
+import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport, type SubscriptionTrendProvider, type SubscriptionUsageTrend } from "@paperclipai/shared";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -15,6 +15,9 @@ export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
 const SUBSCRIPTION_BILLING_TYPES = ["subscription_included", "subscription_overage"] as const;
+const SUBSCRIPTION_TREND_PROVIDERS: readonly SubscriptionTrendProvider[] = ["anthropic", "openai"];
+const SUBSCRIPTION_TREND_DAYS = 7;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Pre-receipt Codex events stored cache reads inside input; Pi/OpenCode used
 // provider-qualified model IDs and already excluded cache reads. Normalize each
@@ -605,6 +608,54 @@ export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       );
 
       return results.flat();
+    },
+
+    /**
+     * AGE-7560: agent usage billed as subscription (Claude = anthropic, Codex = openai) for the last
+     * seven UTC days, read from the persisted cost ledger. Read-only; always returns 7 days x 2 providers.
+     * This is ledger usage, not the provider plan quota percentage (see quota-windows).
+     */
+    subscriptionTrend: async (companyId: string, now: Date = new Date()): Promise<SubscriptionUsageTrend> => {
+      const todayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+      const from = new Date(todayStart - (SUBSCRIPTION_TREND_DAYS - 1) * DAY_MS);
+      const day = sql<string>`to_char((${costEvents.occurredAt} at time zone 'UTC')::date, 'YYYY-MM-DD')`;
+      const rows = await db
+        .select({
+          day,
+          provider: costEvents.provider,
+          inputTokens: sumAsNumber(ordinaryInputTokens),
+          cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
+          outputTokens: sumAsNumber(costEvents.outputTokens),
+          runCount: sql<number>`count(distinct ${costEvents.heartbeatRunId})::int`,
+        })
+        .from(costEvents)
+        .where(and(
+          eq(costEvents.companyId, companyId),
+          inArray(costEvents.billingType, [...SUBSCRIPTION_BILLING_TYPES]),
+          inArray(costEvents.provider, [...SUBSCRIPTION_TREND_PROVIDERS]),
+          gte(costEvents.occurredAt, from),
+          lte(costEvents.occurredAt, now),
+        ))
+        .groupBy(day, costEvents.provider);
+
+      const byKey = new Map(rows.map((row) => [`${row.day}|${row.provider}`, row]));
+      const days = Array.from({ length: SUBSCRIPTION_TREND_DAYS }, (_, index) => {
+        const date = new Date(from.getTime() + index * DAY_MS).toISOString().slice(0, 10);
+        return {
+          date,
+          providers: SUBSCRIPTION_TREND_PROVIDERS.map((provider) => {
+            const row = byKey.get(`${date}|${provider}`);
+            return {
+              provider,
+              inputTokens: Number(row?.inputTokens ?? 0),
+              cachedInputTokens: Number(row?.cachedInputTokens ?? 0),
+              outputTokens: Number(row?.outputTokens ?? 0),
+              runCount: Number(row?.runCount ?? 0),
+            };
+          }),
+        };
+      });
+      return { from: from.toISOString(), to: now.toISOString(), days };
     },
 
     byAgentModel: async (companyId: string, range?: CostDateRange) => {
