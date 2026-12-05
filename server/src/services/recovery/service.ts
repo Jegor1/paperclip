@@ -975,6 +975,7 @@ export function recoveryService(
     liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
     beforeStaleReviewWaitCreate?: (issueId: string) => Promise<void>;
+    beforeStaleReviewWaitPersist?: (issueId: string) => Promise<void>;
     /** Reuses an orphaned deferred wake of a `todo` assignee instead of dispatching a new one (AGE-7074). */
     promoteOrphanDeferredWake?: (input: {
       companyId: string;
@@ -2512,6 +2513,16 @@ export function recoveryService(
             current.createdByAgentId !== issue.createdByAgentId ||
             current.projectId !== issue.projectId ||
             JSON.stringify(current.executionState) !== JSON.stringify(issue.executionState)) return null;
+          // Approval status can change without updating the issue. Lock every
+          // linked approval before checking pending status, so a resubmit or
+          // decision cannot commit between this check and verification creation.
+          await tx.execute(sql`
+            select ${approvals.id}
+            from ${issueApprovals}
+            inner join ${approvals} on ${issueApprovals.approvalId} = ${approvals.id}
+            where ${and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id))}
+            for no key update of ${approvals}
+          `);
           const [newComment, newInteraction, pendingNow, newApproval, pendingApprovalNow] = await Promise.all([
             tx.select({ id: issueComments.id }).from(issueComments).where(and(
               eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
@@ -2538,6 +2549,7 @@ export function recoveryService(
           ]);
           if (newComment || newInteraction || newApproval ||
             (kind === "review_without_participant" && (pendingNow || pendingApprovalNow))) return null;
+          await deps.beforeStaleReviewWaitPersist?.(issue.id);
           return issuesSvc.create(issue.companyId, {
             id: verificationId,
             title: `Verify stale ${kind === "human_wait" ? "human wait" : "review"} for ${issue.identifier ?? issue.id}`,

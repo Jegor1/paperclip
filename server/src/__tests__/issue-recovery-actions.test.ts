@@ -10,6 +10,7 @@ import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-uti
 import {
   costEvents,
   agents,
+  approvals,
   agentRuntimeState,
   authUsers,
   agentWakeupRequests,
@@ -20,6 +21,7 @@ import {
   environments,
   heartbeatRuns,
   issueComments,
+  issueApprovals,
   issueInboxArchives,
   issueRecoveryActions,
   issueRelations,
@@ -38,6 +40,7 @@ import { buildPaperclipWakePayload, heartbeatService } from "../services/heartbe
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive } from "../services/workspace-operations.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
+import { approvalService } from "../services/approvals.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/successful-run-handoff.js";
 
@@ -154,6 +157,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(workspaceOperations);
     await db.delete(issueThreadInteractions);
     await db.delete(issueRecoveryActions);
+    await db.delete(issueApprovals);
+    await db.delete(approvals);
     await db.delete(issueComments);
     await db.delete(environmentLeases);
     await db.delete(activityLog);
@@ -380,6 +385,36 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
     await recovery.reconcileStrandedAssignedIssues();
     expect(await db.select().from(issues).where(eq(issues.originId, sourceIssueId))).toHaveLength(0);
+  });
+
+  it("serializes a linked approval resubmit after the pending check", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const approvalId = randomUUID();
+    const old = new Date("2026-01-01T00:00:00.000Z");
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null,
+      createdByAgentId: coderId, updatedAt: old,
+    }).where(eq(issues.id, sourceIssueId));
+    await db.insert(approvals).values({ id: approvalId, companyId, type: "issue_review",
+      status: "revision_requested", payload: {}, updatedAt: old,
+    });
+    await db.insert(issueApprovals).values({ companyId, issueId: sourceIssueId, approvalId });
+    let resubmitFinished = false;
+    let resubmit: Promise<unknown> | undefined;
+    const recovery = recoveryService(db, {
+      enqueueWakeup: vi.fn(async () => null),
+      beforeStaleReviewWaitPersist: async (id) => {
+        if (id !== sourceIssueId) return;
+        resubmit = approvalService(db).resubmit(approvalId).then(() => { resubmitFinished = true; });
+        await new Promise(resolve => setTimeout(resolve, 50));
+        expect(resubmitFinished).toBe(false);
+      },
+    });
+    await recovery.reconcileStrandedAssignedIssues();
+    await resubmit;
+    expect(resubmitFinished).toBe(true);
+    expect(await db.select().from(issues).where(eq(issues.originId, sourceIssueId))).toHaveLength(1);
+    const [approval] = await db.select().from(approvals).where(eq(approvals.id, approvalId));
+    expect(approval?.status).toBe("pending");
   });
 
   it("leaves an old review visible without creating board work when no responsible agent is invokable", async () => {
