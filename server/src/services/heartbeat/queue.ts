@@ -3389,11 +3389,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return true;
           };
 
+          // A queued holder is judged by the claim gate's ownership rule, so
+          // a review participant or an authorized recovery keeps its lock.
+          const isReassignedHolder = async (
+            holder: typeof heartbeatRuns.$inferSelect,
+          ) =>
+            holder.status !== "queued" ||
+            (await runDispatch.decideQueuedRunOwnership({ tx, run: holder })) === "reassigned";
+
           if (
             activeExecutionRun &&
             activeExecutionRun.status !== "running" &&
             issue.assigneeAgentId &&
             activeExecutionRun.agentId !== issue.assigneeAgentId &&
+            (await isReassignedHolder(activeExecutionRun)) &&
             (await releaseReassignedHolder(activeExecutionRun))
           ) {
             activeExecutionRun = null;
