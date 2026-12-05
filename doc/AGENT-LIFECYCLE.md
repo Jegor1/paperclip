@@ -139,9 +139,19 @@ The application supplies the worker driver at startup.
 `updateConfiguration` owns the transaction for an ordinary configuration update.
 The module locks the agent. The configuration service validates and prepares the
 patch. The module saves it and invalidates an old verification result when
-execution configuration changes during setup. The service then updates dependent
+execution configuration changes during verification. A change to instructions
+alone keeps the verification. The service then updates dependent
 records and saves the configuration revision in the same transaction.
+A change to the harness, model, credentials, or instructions does not restart
+`preparing`. Preparation restarts only when the agent moves to an environment
+that needs setup.
 There is no separate invalidation operation for callers.
+A prepared setup draft waits in `verifying` with no background work. Edits keep
+it prepared. If an edit means that the draft no longer needs preparation, the
+draft pauses. When the draft becomes a hire on the same environment driver, a
+prepared draft goes directly to verification. A draft that is still `preparing`
+keeps its operation, and the hire verifies after that operation completes. A
+hire that needs setup for another environment starts `preparing` again.
 Configuration writes reject caller-supplied lifecycle fields.
 For `updateAndTransition`, lifecycle owns the transaction and calls the
 same configuration operation. Both changes commit together.
@@ -191,6 +201,54 @@ A disabled or removed plugin cannot silently release an existing requirement.
 Restore that plugin to complete the operation.
 A later plugin installation does not change an existing selection.
 
+A plugin with an environment driver that declares `requiresAgent: true` is
+selected only for an agent on that environment. The host uses the agent's default
+environment, or the instance default when the agent has none. Other lifecycle
+plugins are selected for all agents, including a sandbox provider that declares
+`requiresAgent: true`.
+
+When an agent moves to such an environment, the host adds the plugin at the next
+`preparing` or `resuming` step. The plugin prepares the agent for the
+environment's driver: each request carries `environmentDriverKey`, and nothing
+else about the environment. So an agent needs setup again when it moves to an
+environment whose plugin has not prepared it, or whose plugin prepared it for
+another driver. A move between two environments with the same plugin and driver
+needs no setup. A move back to the plugin's environment from an environment that
+the plugin does not serve also runs setup again. Moving a `ready` agent to an
+environment that needs setup automatically pauses execution, waits for the host
+and existing plugins to stop, resumes with the plugin set up for the new
+driver, and verifies the saved configuration before admitting work. The change and pause request commit
+together; retries and server restarts retain the pending operation. Manual,
+budget, and company holds still prevent automatic resume. An agent in
+`verifying` returns to `preparing`. An agent that moves away keeps the selection until it is terminated,
+so the plugin keeps its resources until then.
+
+The existing agent configuration permission authorizes this move, including its
+temporary system pause. That permission already controls environment selection
+and resource allocation. Separate permission to issue a manual pause is not
+required for the migration. Configuration and company access checks still run
+before the change; an unauthorized request cannot save the environment or pause
+the agent.
+
+Saving an environment or the instance default that gives such a plugin to `ready`
+or `verifying` agents without that selection returns a conflict. The same applies
+when the change keeps the plugin but changes its driver; then every `ready`,
+`preparing`, or `verifying` agent on the environment needs setup. A preparation
+in progress belongs to the previous driver. Pause those agents, save the change,
+and then resume them.
+
+This save check trusts a selection when the old environment uses another plugin
+or none. An agent keeps its selection after it leaves the plugin's environment.
+So an agent that was set up for one driver, then moved to an environment that
+the plugin does not serve, can follow a later environment or instance default
+save to another driver of the same plugin without setup. Its next lease on the
+new driver can fail. Pausing and resuming the agent runs setup for the new
+driver.
+
+A connection test on such an environment runs only for the environment that the
+agent has saved. A test of another plugin or driver, before the agent is saved
+with it, returns the `environment_agent_unsaved` warning without a lease.
+
 Each request contains these fields:
 
 - `companyId` and `agentId` identify the agent.
@@ -203,6 +261,7 @@ Return the same `operationId` and `version` with `status: "complete"` or
 Return `complete` only after the requested effect is complete.
 Return `pending` while external work continues.
 Throw an error when the step fails.
+
 The host stores a fixed error message. It does not store the provider error text.
 Server logs identify the failed step, phase, operation, and plugin when available.
 They include only known error codes. Unknown codes become `unclassified`.
@@ -217,6 +276,41 @@ It must reject an older request after it accepts a newer version.
 It must also prevent an older operation from creating resources after cleanup.
 Serialize external effects or remove resources from a late completion.
 Do not treat a host timeout as cancellation of the external effect.
+
+### Local instance secrets
+
+Lifecycle requests include `instanceSecrets`, a map of this plugin's private
+credentials for this company and agent. A plugin can return an `instanceSecrets`
+map with its result to save values. A null value removes the key. Omitted keys
+remain unchanged. Writes are allowed during preparation and resume; removals can
+also occur during stop and cleanup. Use at most 16 keys per result, with names
+matching `[a-z][a-z0-9_]{0,63}` and values no larger than 64 KiB each.
+
+The tenant persists the changes before accepting the result. It locks the agent
+and checks its company, phase, operation, revision, required plugin selection,
+and the captured attempt's current lease owner and unexpired deadline.
+A stale reply or a failed secret write cannot complete preparation. Calls after
+a restart receive the saved values. Stop and cleanup requests receive an empty
+map, so a damaged credential cannot block removal. Return removals even while
+cleanup is pending. An older host omits the field; plugins that require durable
+credentials must reject that host before resource effects.
+
+This uses the existing secret service, `company_secrets`, secret versions, and
+`local_encrypted` provider. There is no new encryption system or remote API.
+The `instance` scope requires an owning agent and plugin. Agent/plugin deletion
+cascades the native secret records. These secrets are excluded from company
+catalogs, normal secret references, agent access, plugin state, and public agent
+records. The general SDK `ctx.secrets.resolve()` remains read-only. Company vault imports
+ignore instance-owned names and keys. Device-login cleanup checks instance-owned
+account-home claims privately and keeps the directory if a value cannot be read.
+
+Trusted server runtime code can resolve values with
+`agentInstanceSecretService(db).read({ companyId, agentId, pluginId })` after its
+normal execution admission checks. Use the installed plugin's database ID.
+Never place returned values in an agent environment, task payload, log, or UI
+response. Preserve the existing secret master key through restarts and backups.
+Migration `0339_luxuriant_iron_monger.sql` adds native secret ownership and its
+scope constraint; keep these columns when reverting application code.
 
 ## Verification and recovery
 

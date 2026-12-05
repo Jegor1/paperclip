@@ -211,6 +211,7 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
 
   async function reconcile(opts: {
     now?: Date; limit?: number; checkLimit?: number; dryRun?: boolean; env?: Record<string, string | undefined>;
+    companyId?: string;
   } = {}) {
     const config = readEscalationRecoveryConfig(opts.env ?? process.env);
     const now = opts.now ?? new Date();
@@ -238,7 +239,8 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
         eq(issueRecoveryActions.companyId, issues.companyId), inArray(issueRecoveryActions.status, ["active", "escalated"]),
         inArray(issueRecoveryActions.cause, ["stranded_assigned_issue", "deliberate_wait_without_target"]),
         eq(issueRecoveryActions.ownerType, "board")))
-      .where(and(eq(issues.status, "blocked"), sql`${issues.assigneeAgentId} is not null`, sql`${issues.assigneeUserId} is null`,
+      .where(and(opts.companyId ? eq(issues.companyId, opts.companyId) : undefined,
+        eq(issues.status, "blocked"), sql`${issues.assigneeAgentId} is not null`, sql`${issues.assigneeUserId} is null`,
         sql`${issues.hiddenAt} is null`, cursor ? gt(issues.id, cursor) : undefined))
       .orderBy(asc(issues.id)).limit(checkLimit);
 

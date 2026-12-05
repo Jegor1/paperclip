@@ -24,10 +24,12 @@ const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 describe("escalation recovery wiring", () => {
-  it("runs in the periodic pass and at startup, each time with a catch", () => {
+  it("runs at startup and through the periodic issue recovery worker", () => {
     const source = readFileSync(fileURLToPath(new URL("../index.ts", import.meta.url)), "utf8");
-    const calls = source.match(/heartbeat\.reconcileEscalationBlockedIssues\(\)\.catch/g) ?? [];
-    expect(calls).toHaveLength(2);
+    const heartbeatSource = readFileSync(fileURLToPath(new URL("../services/heartbeat.ts", import.meta.url)), "utf8");
+    expect(source).toContain("heartbeat.reconcileEscalationBlockedIssues().catch");
+    expect(source).toContain("heartbeat.registerIssueStateRecoveryWork(deliveryWork");
+    expect(heartbeatSource).toContain("reconcileEscalationBlockedIssues({ companyId: scope.companyId })");
   });
 });
 

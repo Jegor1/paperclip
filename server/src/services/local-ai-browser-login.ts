@@ -5,15 +5,17 @@ import { get } from "node:http";
 import path from "node:path";
 import { runDeviceLogin } from "@paperclipai/adapter-codex-local/server";
 import { ensureCommandResolvable, resolveCommandForLogs } from "@paperclipai/adapter-utils/server-utils";
-import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
+import { resolveCodexCommand, startAntigravityBrowserLogin } from "../vendor/paperclip-runner/index.js";
+import { logger } from "../middleware/logger.js";
 
 export type LocalBrowserLoginState = {
   authorizationUrl?: string;
   code?: string;
   outcome?: "success" | "failure";
   error?: string;
-  submitCallback?: (url: string) => Promise<void>;
-  abort: () => void;
+  submitCode?: (code: string) => void;
+  submitRedirect?: (rawRedirectUrl: string) => Promise<void>;
+  abort: () => void | Promise<void>;
 };
 
 // Node has no built-in PTY API. Python's standard-library pty module supplies
@@ -46,76 +48,15 @@ _, status = os.waitpid(pid, 0)
 sys.exit(os.waitstatus_to_exitcode(status))
 `;
 
-// Claude prints a fallback URL that redirects to a code page. Its browser
-// launch receives a different URL whose redirect is the live loopback listener.
-// Keep that URL in the private attempt home; never parse provider terminal text.
-const PYTHON_BROWSER_HELPER = String.raw`#!/usr/bin/env python3
-import os, sys
-if len(sys.argv) != 2 or len(sys.argv[1]) > 8192:
-    sys.exit(1)
-file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "__BROWSER_URL_FILE__")
-fd = os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-try:
-    os.write(fd, sys.argv[1].encode("utf-8"))
-finally:
-    os.close(fd)
-`;
-
-function expectedCallback(authorizationUrl: string) {
-  const auth = new URL(authorizationUrl);
-  if (auth.protocol !== "https:" || ![
-    "https://claude.com/cai/oauth/authorize",
-    "https://claude.ai/oauth/authorize",
-  ].includes(auth.origin + auth.pathname) || auth.username || auth.password || auth.hash ||
-      auth.searchParams.getAll("state").length !== 1 ||
-      auth.searchParams.getAll("redirect_uri").length !== 1 ||
-      auth.searchParams.get("code_challenge_method") !== "S256")
-    throw new Error("Invalid browser authorization URL");
-  const state = auth.searchParams.get("state");
-  const redirect = new URL(auth.searchParams.get("redirect_uri")!);
-  if (!state || state.length > 512 || redirect.protocol !== "http:" ||
-      !["localhost", "127.0.0.1"].includes(redirect.hostname) ||
-      !redirect.port || redirect.pathname !== "/callback" || redirect.search || redirect.hash ||
-      redirect.username || redirect.password)
-    throw new Error("Invalid browser authorization URL");
-  return { port: redirect.port, state };
-}
-
-/** Validate every byte before constructing a loopback-only request. */
-export function localCallbackTarget(input: string, authorizationUrl: string): URL {
-  if (input.length > 8192 || !/^http:\/\/(?:localhost|127\.0\.0\.1):[0-9]{2,5}\/callback\?/u.test(input))
-    throw new Error("Invalid callback URL");
-  const { port, state } = expectedCallback(authorizationUrl);
-  const callback = new URL(input);
-  if (callback.protocol !== "http:" || !["localhost", "127.0.0.1"].includes(callback.hostname) ||
-      callback.port !== port || callback.pathname !== "/callback" || callback.hash ||
-      callback.username || callback.password || callback.searchParams.getAll("code").length !== 1 ||
-      callback.searchParams.getAll("state").length !== 1 ||
-      [...callback.searchParams.keys()].some((key) => key !== "code" && key !== "state") ||
-      callback.searchParams.get("state") !== state)
-    throw new Error("Invalid callback URL");
-  const code = callback.searchParams.get("code");
-  if (!code || code.length > 4096) throw new Error("Invalid callback URL");
-  const target = new URL(`http://127.0.0.1:${port}/callback`);
-  target.searchParams.set("code", code);
-  target.searchParams.set("state", state);
-  return target;
-}
-
-async function deliverLocalCallback(target: URL) {
-  await new Promise<void>((resolve, reject) => {
-    const request = get(target, { timeout: 5000 }, (response) => {
-      response.resume();
-      if (response.statusCode && response.statusCode >= 200 && response.statusCode < 400) resolve();
-      else reject(new Error("Callback delivery failed"));
+/** Run the same browser-code login used by sandbox connections on the local host. */
+export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "google", home: string): LocalBrowserLoginState {
+  if (provider === "google") {
+    return startAntigravityBrowserLogin(home, {
+      onFailure: (reason) => {
+        if (reason !== "aborted") logger.warn({ code: `ANTIGRAVITY_SIGN_IN_${reason.toUpperCase()}` }, "Google Antigravity sign-in failed");
+      },
     });
-    request.on("timeout", () => request.destroy(new Error("Callback delivery timed out")));
-    request.on("error", reject);
-  });
-}
-
-/** Run a provider sign-in in the private home of one managed connection attempt. */
-export function startLocalBrowserLogin(provider: "anthropic" | "openai", home: string): LocalBrowserLoginState {
+  }
   const controller = new AbortController();
   const state: LocalBrowserLoginState = { abort: () => controller.abort() };
   const args = provider === "anthropic" ? ["auth", "login", "--claudeai"] : ["login", "--device-auth"];
@@ -127,10 +68,8 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai", home: s
     async start(_command: string, onData: (chunk: string) => void): Promise<{ exitCode: number | null }> {
       let executable = "claude";
       if (provider === "openai") {
-        // Linux ARM64 retains its supported legacy CLI path; it is not a
-        // qualified native runner target. Other hosts prefer the installed
-        // dependency, then an existing CLI when the dependency is absent.
-        const legacyPlatform = process.platform === "linux" && process.arch === "arm64";
+        const legacyPlatform = !((process.platform === "linux" || process.platform === "darwin")
+          && (process.arch === "x64" || process.arch === "arm64"));
         try {
           if (legacyPlatform) {
             await ensureCommandResolvable("codex", home, process.env);
@@ -171,51 +110,41 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai", home: s
     async readFile(file: string) { const { readLocalAiCredentialFile } = await import("./local-ai-credential-file.js"); return Buffer.from(await readLocalAiCredentialFile(file)); },
   };
   if (provider === "anthropic") {
-    state.submitCallback = async (input) => {
-      if (!state.authorizationUrl || state.outcome) throw new Error("Sign-in is no longer waiting for a callback");
-      await deliverLocalCallback(localCallbackTarget(input, state.authorizationUrl));
-    };
-    controller.signal.addEventListener("abort", () => driver.stop(), { once: true });
-    void (async () => {
-      try {
-        await writeFile(browserHelper, PYTHON_BROWSER_HELPER.replace("__BROWSER_URL_FILE__", browserUrlFileName), { mode: 0o700 });
-        let finished = false;
-        const processResult = driver.start("", () => {}).then(
-          (result) => { finished = true; return result; },
-          () => { finished = true; return { exitCode: null }; },
-        );
-        const deadline = Date.now() + 10_000;
-        while (!finished && !controller.signal.aborted && Date.now() < deadline) {
-          let size = 0;
-          try { size = (await stat(browserUrlFile)).size; }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-          if (size > 0) {
-            if (size > 8192) break;
-            const url = await readFile(browserUrlFile, "utf8");
-            expectedCallback(url);
-            state.authorizationUrl = url;
-            break;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        if (!state.authorizationUrl) {
-          state.error = "Claude did not provide a localhost sign-in link. Start sign-in again.";
-          driver.stop();
-        }
-        const timeout = setTimeout(() => driver.stop(), 300_000);
+    let deliverCode: ((code: string) => void) | undefined;
+    const codeReady = new Promise<string>((resolve) => { deliverCode = resolve; });
+    state.submitCode = (code) => { deliverCode?.(code); deliverCode = undefined; };
+    void runSetupTokenLogin(driver, {
+      timeoutMs: 15 * 60_000, signal: controller.signal,
+      onPrompt: (prompt) => { state.authorizationUrl = prompt.url; },
+      provideCode: (signal) => new Promise<string>((resolve, reject) => {
+        const abort = () => reject(new Error("Local sign-in cancelled"));
+        if (signal.aborted) { abort(); return; }
+        signal.addEventListener("abort", abort, { once: true });
+        codeReady.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+      }),
+      onCredential: async (bytes) => {
+        const file = await open(path.join(home, ".credentials.json"),
+          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
         try {
-          const result = await processResult;
-          state.outcome = state.authorizationUrl && result.exitCode === 0 ? "success" : "failure";
-        } finally { clearTimeout(timeout); }
-      } catch {
-        state.error = "Claude browser sign-in could not start. Start sign-in again.";
-        driver.stop();
-        state.outcome = "failure";
+          await file.writeFile(JSON.stringify({ claudeAiOauth: { accessToken: bytes.toString("utf8") } }));
+        } finally {
+          await file.close();
+        }
+      },
+    }).then((result) => {
+      state.outcome = result.outcome === "success" ? "success" : "failure";
+      if (result.failureReason === "code_state_mismatch") {
+        state.error = "That code belongs to a different sign-in. Start sign-in again and paste the code from the new tab.";
+      } else if (result.failureReason === "oauth_error") {
+        state.error = "Claude could not finish sign-in. Start sign-in again and use the code from the new sign-in tab.";
+      } else if (result.outcome === "timeout" && result.codeSubmitted) {
+        state.error = "Claude did not confirm the code in time. Start sign-in again to get a new code.";
       }
-    })();
+    })
+      .catch(() => { state.outcome = "failure"; });
   } else {
     void runDeviceLogin(driver, {
-      timeoutMs: 300_000, signal: controller.signal,
+      timeoutMs: 15 * 60_000, signal: controller.signal,
       onPrompt: (prompt) => { state.authorizationUrl = prompt.url; state.code = prompt.code; },
     }).then((result) => { state.outcome = result.outcome === "success" ? "success" : "failure"; })
       .catch(() => { state.outcome = "failure"; });

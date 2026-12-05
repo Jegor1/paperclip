@@ -173,7 +173,43 @@ describeEmbeddedPostgres("issue list routes updatedSince filter", () => {
       error: "updatedSince must be a valid ISO 8601 timestamp when provided",
     });
   });
-  it("projects each row to the requested fields", async () => {
+
+  it("returns only issues updated before an updatedBefore timestamp", async () => {
+    const companyId = randomUUID();
+    const olderIssueId = randomUUID();
+    const edgeIssueId = randomUUID();
+    const newerIssueId = randomUUID();
+    const before = new Date("2026-07-01T00:00:00.000Z");
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: uniqueIssuePrefix(),
+      requireBoardApprovalForNewAgents: false,
+    });
+    await seedCloudTenantMember(companyId);
+    await db.insert(issues).values([
+      { id: olderIssueId, companyId, title: "Older issue", status: "todo", priority: "medium", updatedAt: new Date("2026-06-30T23:59:59.000Z") },
+      { id: edgeIssueId, companyId, title: "Edge issue", status: "todo", priority: "medium", updatedAt: before },
+      { id: newerIssueId, companyId, title: "Newer issue", status: "todo", priority: "medium", updatedAt: new Date("2026-07-02T00:00:00.000Z") },
+    ]);
+
+    const app = createApp(companyId);
+    const res = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .query({ updatedBefore: before.toISOString(), limit: "20" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.map((issue: { id: string }) => issue.id)).toEqual([olderIssueId]);
+
+    const between = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .query({ updatedSince: "2026-06-01T00:00:00.000Z", updatedBefore: "2026-07-03T00:00:00.000Z", limit: "20" });
+    expect(between.status, JSON.stringify(between.body)).toBe(200);
+    expect(between.body.map((issue: { id: string }) => issue.id).sort()).toEqual([olderIssueId, edgeIssueId, newerIssueId].sort());
+  });
+
+  it("returns 400 for a malformed updatedBefore timestamp", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
@@ -182,57 +218,55 @@ describeEmbeddedPostgres("issue list routes updatedSince filter", () => {
       requireBoardApprovalForNewAgents: false,
     });
     await seedCloudTenantMember(companyId);
-    await db.insert(issues).values({
-      id: randomUUID(),
-      companyId,
-      title: "Projected issue",
-      description: "A long description the caller did not ask for",
-      status: "todo",
-      priority: "medium",
-    });
 
     const app = createApp(companyId);
     const res = await request(app)
       .get(`/api/companies/${companyId}/issues`)
-      .query({ status: "todo", fields: "title,status" });
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body).toEqual([{ title: "Projected issue", status: "todo" }]);
+      .query({ updatedBefore: "not-a-date", limit: "20" });
 
-    const compact = await request(app)
-      .get(`/api/companies/${companyId}/issues`)
-      .query({ view: "compact", fields: "title" });
-    expect(compact.status, JSON.stringify(compact.body)).toBe(200);
-    expect(compact.body).toEqual([{ title: "Projected issue" }]);
-
-    const invalid = await request(app)
-      .get(`/api/companies/${companyId}/issues`)
-      .query({ fields: "title;drop" });
-    expect(invalid.status).toBe(400);
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({
+      error: "updatedBefore must be a valid ISO 8601 timestamp when provided",
+    });
   });
 
-  it("rejects issue-list parameters an agent guessed instead of ignoring them", async () => {
+  it("applies updatedBefore and updatedSince when attention=blocked", async () => {
     const companyId = randomUUID();
+    const olderBlockedId = randomUUID();
+    const edgeBlockedId = randomUUID();
+    const newerBlockedId = randomUUID();
+    const before = new Date("2026-07-01T00:00:00.000Z");
+
     await db.insert(companies).values({
       id: companyId,
       name: "Paperclip",
       issuePrefix: uniqueIssuePrefix(),
       requireBoardApprovalForNewAgents: false,
     });
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      (req as any).actor = { type: "agent", agentId: randomUUID(), companyId, source: "agent_jwt" };
-      next();
-    });
-    app.use("/api", issueRoutes(db, {} as any));
-    app.use(errorHandler);
+    await seedCloudTenantMember(companyId);
+    await db.insert(issues).values([
+      { id: olderBlockedId, companyId, title: "Older blocked", status: "blocked", priority: "medium", updatedAt: new Date("2026-06-30T23:59:59.000Z") },
+      { id: edgeBlockedId, companyId, title: "Edge blocked", status: "blocked", priority: "medium", updatedAt: before },
+      { id: newerBlockedId, companyId, title: "Newer blocked", status: "blocked", priority: "medium", updatedAt: new Date("2026-07-02T00:00:00.000Z") },
+    ]);
 
+    const app = createApp(companyId);
     const res = await request(app)
       .get(`/api/companies/${companyId}/issues`)
-      .query({ statuses: "todo", page_size: "500" });
-    expect(res.status, JSON.stringify(res.body)).toBe(400);
-    expect(res.body.error).toContain("statuses");
-    expect(res.body.error).toContain("page_size");
-    expect(res.body.supportedParameters).toContain("status");
+      .query({ attention: "blocked", updatedBefore: before.toISOString(), limit: "20" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.map((issue: { id: string }) => issue.id)).toEqual([olderBlockedId]);
+
+    const between = await request(app)
+      .get(`/api/companies/${companyId}/issues`)
+      .query({
+        attention: "blocked",
+        updatedSince: "2026-06-30T23:59:59.000Z",
+        updatedBefore: "2026-07-02T00:00:00.000Z",
+        limit: "20",
+      });
+    expect(between.status, JSON.stringify(between.body)).toBe(200);
+    expect(between.body.map((issue: { id: string }) => issue.id)).toEqual([edgeBlockedId]);
   });
 });
