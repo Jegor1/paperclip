@@ -24,7 +24,9 @@ l'approvazione pendente come percorso durevole (`durablePathReason="approval"`) 
 - R4. Ripresa limitata e idempotente: il conteggio è fatto sui run durevoli dell'approvatore su quel task con
   quel wakeReason, creati dopo la richiesta. Al massimo 3 wake per richiesta, compresa quella originale, e almeno
   15 minuti dall'ultimo tentativo (dalla richiesta se non ci sono tentativi). La chiave di idempotenza
-  `verification_change_approver:<approvalId>:<n>` impedisce i doppioni tra passaggi concorrenti.
+  `verification_change_approver:<approvalId>:<n>` prenota il tentativo: un indice univoco parziale
+  (`agent_wakeup_requests_verification_approver_rewake_uq`, migrazione 0336) rifiuta il secondo inserimento quando
+  due passaggi concorrenti leggono lo stesso conteggio (correzione dopo il KO QA del 5/12).
 - R5. Finiti i tentativi non si fa altro: resta la via board già esistente (Inbox, AGE-6372). Non si cancella,
   non si approva e non si respinge niente in automatico.
 - R6. Negativi: l'assegnatario non viene mai risvegliato da questa ripresa. Non si sveglia nessuno se c'è già
@@ -62,12 +64,16 @@ l'approvazione pendente come percorso durevole (`durablePathReason="approval"`) 
 - T3 (test rosso, embedded postgres) `verification-approver-wake.db.test.ts`: dispatch reale con approvazione
   pending (non cancellato), con approvazione decisa (cancellato), con un altro agente (cancellato); la recovery
   sveglia l'approvatore una volta, non due nello stesso passaggio, non oltre il limite e mai l'assegnatario.
+- T3b (test rosso, embedded postgres, dopo il KO QA): due passaggi concorrenti con una coda che scrive davvero
+  in `agent_wakeup_requests` accodano un solo tentativo `:2`; con monitor programmato, blocker o interazione
+  pendente l'assegnatario non riceve wake e stato, assegnatario e monitor del task restano uguali.
 - T4 implementazione, T5 typecheck e test mirati su agenzia-build.
 
 ## Analyze
 
 - Sicurezza: il fatto è vero solo se c'è un'approvazione pending della stessa company e dello stesso task che
   nomina proprio quell'agente. Nessun agente può farsi ammettere su un task altrui con un wakeReason inventato.
-- Concorrenza: l'idempotencyKey di `enqueueWakeup` e il controllo dei run e wake vivi rendono innocui due
-  passaggi paralleli.
-- Nessuno schema nuovo, nessun timer esterno.
+- Concorrenza: `enqueueWakeup` da solo non deduplica la chiave. La garanzia è l'indice univoco parziale sulla
+  chiave del tentativo; l'inserimento rifiutato annulla la sua transazione e non conta come wake.
+- Schema: solo l'indice della migrazione 0336, sul modello degli indici `issue_disposition_repair:%` e
+  `issue_review_path_lost:%`. Nessun timer esterno.

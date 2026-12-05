@@ -70,6 +70,14 @@ export const agentWakeupRequests = pgTable(
       .where(
         sql`${table.idempotencyKey} LIKE 'issue_disposition_repair:%' AND ${table.status} <> 'skipped'`,
       ),
+    // AGE-7228: one claim per bounded re-wake attempt of a verification approver.
+    verificationApproverRewakeIdempotencyUq: uniqueIndex(
+      "agent_wakeup_requests_verification_approver_rewake_uq",
+    )
+      .on(table.companyId, table.idempotencyKey)
+      .where(
+        sql`${table.idempotencyKey} LIKE 'verification_change_approver:%' AND ${table.status} <> 'skipped'`,
+      ),
     questionResponseDeliveryIdempotencyUq: uniqueIndex(
       "agent_wakeup_requests_question_response_delivery_idempotency_uq",
     )

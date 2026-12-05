@@ -129,6 +129,9 @@ export async function reconcileStrandedVerificationApprovers(
       hasLivePath: Boolean(liveWake || liveRun),
     });
     if (decision.kind !== "wake") continue;
+    // The key claims this attempt: when two passes race on the same count,
+    // agent_wakeup_requests_verification_approver_rewake_uq refuses the second
+    // insert and its enqueue rolls back, so it is not counted as woken.
     const queued = await input.enqueueWakeup(approverAgentId, {
       source: "automation",
       triggerDetail: "system",
