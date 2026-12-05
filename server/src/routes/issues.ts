@@ -15,6 +15,11 @@ import { issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/share
 import { listIssueSummaries } from "../services/issue-summaries.js";
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertLegacyRunTaskOwnership } from "../legacy-run-task-ownership.js";
+import {
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+  findExistingIssueBlockerCancelledWake,
+  planIssueBlockerCancelledWakes,
+} from "../services/issue-blocker-cancelled-wakeups.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
@@ -15935,6 +15940,40 @@ export function issueRoutes(
           });
         };
 
+        // Blocco annullato (AGE-7104): wake each blocked dependent once; the
+        // relation stays until the dependent's assignee decides.
+        const addBlockerCancelledWakeups = async (blocker: {
+          id: string;
+          companyId: string;
+        }) => {
+          if (typeof svc.listBlockedDependentsForCancelledBlocker !== "function") return;
+          const planned = await planIssueBlockerCancelledWakes(db, {
+            companyId: blocker.companyId,
+            cancelledBlockerIssueId: blocker.id,
+            dependents: await svc.listBlockedDependentsForCancelledBlocker(blocker.id),
+            findExisting: findExistingIssueBlockerCancelledWake,
+            onLookupError: (err, dependentIssueId) =>
+              logger.warn({ err, issueId: dependentIssueId }, "failed to check existing blocker-cancelled wake"),
+          });
+          for (const wake of planned) {
+            addWakeup(wake.agentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+              payload: wake.payload,
+              idempotencyKey: wake.idempotencyKey,
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                ...wake.payload,
+                taskId: wake.dependentIssueId,
+                wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+                source: "issue.blocker_cancelled",
+              },
+            });
+          }
+        };
+
         if (executionStageWakeup && deferWakeForGoal !== true) {
           addWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup);
         } else if (
@@ -16105,6 +16144,12 @@ export function issueRoutes(
               mutation: "blocker_done",
             });
           }
+        }
+
+        const becameCancelled =
+          existing.status !== "cancelled" && issue.status === "cancelled";
+        if (becameCancelled) {
+          await addBlockerCancelledWakeups(issue);
         }
 
         const restoredBlockedReadyDependency = shouldWakeOnRestoredBlockedDependency({
@@ -19617,6 +19662,39 @@ export function issueRoutes(
             },
           });
         };
+        // Blocco annullato (AGE-7104): wake each blocked dependent once; the
+        // relation stays until the dependent's assignee decides.
+        const addBlockerCancelledWakeups = async (blocker: {
+          id: string;
+          companyId: string;
+        }) => {
+          if (typeof svc.listBlockedDependentsForCancelledBlocker !== "function") return;
+          const planned = await planIssueBlockerCancelledWakes(db, {
+            companyId: blocker.companyId,
+            cancelledBlockerIssueId: blocker.id,
+            dependents: await svc.listBlockedDependentsForCancelledBlocker(blocker.id),
+            findExisting: findExistingIssueBlockerCancelledWake,
+            onLookupError: (err, dependentIssueId) =>
+              logger.warn({ err, issueId: dependentIssueId }, "failed to check existing blocker-cancelled wake"),
+          });
+          for (const wake of planned) {
+            addWakeup(wake.agentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+              payload: wake.payload,
+              idempotencyKey: wake.idempotencyKey,
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                ...wake.payload,
+                taskId: wake.dependentIssueId,
+                wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+                source: "issue.blocker_cancelled",
+              },
+            });
+          }
+        };
 
         if (commentDecisionStageWakeup) {
           addWakeup(
@@ -19752,6 +19830,12 @@ export function issueRoutes(
               blockedTransitionAt: dependent.blockedTransitionAt,
             });
           }
+        }
+
+        const becameCancelled =
+          issueBeforeCommentDecision.status !== "cancelled" && currentIssue.status === "cancelled";
+        if (becameCancelled) {
+          await addBlockerCancelledWakeups(currentIssue);
         }
 
         const becameTerminal =
