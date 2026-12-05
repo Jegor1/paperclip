@@ -1704,8 +1704,9 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       }
       if (provider === "anthropic") {
         const codeUrl = `${base}/attempts/${started.body.sessionId}/code`;
-        expect((await request(app).post(codeUrl).set("x-test-user", "bob").send({ browserCode: "fixture-code" })).status).toBe(404);
-        expect((await request(app).post(codeUrl).send({ browserCode: "fixture-code" })).status).toBe(422);
+        const callbackUrl = "http://localhost:47123/callback?code=fixture-code&state=fixture-state";
+        expect((await request(app).post(codeUrl).set("x-test-user", "bob").send({ callbackUrl })).status).toBe(404);
+        expect((await request(app).post(codeUrl).send({ callbackUrl })).status).toBe(422);
       }
       expect(reader).not.toHaveBeenCalled();
       const checked = await request(app).post(`${base}/check`).send(input);

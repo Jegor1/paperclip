@@ -90,12 +90,12 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
     preparing: active && !status && !error,
     error,
     retry: () => { restartRequested.current = true; cancelCurrent(); setGeneration((value) => value + 1); },
-    submitCode: async (browserCode: string) => {
-      if (!companyId || !attempt) throw new Error("Start sign-in before submitting a code.");
+    submitCallback: async (callbackUrl: string) => {
+      if (!companyId || !attempt) throw new Error("Start sign-in before submitting a callback URL.");
       try {
-        await aiConnectionsApi.submitLocalLoginCode(companyId, attempt.sessionId, browserCode);
+        await aiConnectionsApi.submitLocalLoginCallback(companyId, attempt.sessionId, callbackUrl);
       } catch (cause) {
-        setError("Could not submit the authorization code. Start sign-in again.");
+        setError("Could not complete the localhost callback. Start sign-in again.");
         throw cause;
       }
     },

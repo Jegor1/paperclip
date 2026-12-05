@@ -176,7 +176,7 @@ export function localAiLoginService(db: Db) {
     }
   }
 
-  async function submitCode(companyId: string, userId: string, id: string, code: string) {
+  async function submitCallback(companyId: string, userId: string, id: string, callbackUrl: string) {
     await db.transaction(async (tx) => {
       const [session] = await tx.select().from(adapterAuthSessions).where(and(
         eq(adapterAuthSessions.id, id), eq(adapterAuthSessions.companyId, companyId),
@@ -187,13 +187,17 @@ export function localAiLoginService(db: Db) {
       if (session.status !== "waiting_for_user" || !session.expiresAt || session.expiresAt.getTime() <= Date.now())
         throw unprocessable("This sign-in attempt has expired or was cancelled. Start sign-in again.");
       const login = browserLogins.get(id);
-      if (!login?.authorizationUrl || !login.submitCode || login.outcome)
-        throw unprocessable("This sign-in attempt cannot accept a code. Start sign-in again.");
-      const submit = login.submitCode;
-      login.submitCode = undefined;
-      submit(code);
+      if (!login?.authorizationUrl || !login.submitCallback || login.outcome)
+        throw unprocessable("This sign-in attempt cannot accept a callback. Start sign-in again.");
+      const submit = login.submitCallback;
+      try {
+        await submit(callbackUrl);
+      } catch {
+        throw unprocessable("The localhost callback does not match this sign-in attempt or could not be delivered. Check the URL and try again.");
+      }
+      login.submitCallback = undefined;
       await logActivity(tx as unknown as Db, {
-        companyId, actorType: "user", actorId: userId, action: "ai_connection.local_login_code_submitted",
+        companyId, actorType: "user", actorId: userId, action: "ai_connection.local_login_callback_submitted",
         entityType: "adapter_auth_session", entityId: id, details: { provider: "anthropic" },
       });
     });
@@ -255,5 +259,5 @@ export function localAiLoginService(db: Db) {
       }
     });
   }
-  return { start, check, submitCode, complete, cancel, reapExpired };
+  return { start, check, submitCallback, complete, cancel, reapExpired };
 }
