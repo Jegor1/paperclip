@@ -23,17 +23,18 @@ export async function assertCancelledWaitCleanupOperator(db: Db, input: {
   companyId: string;
   agentId: string | null | undefined;
   runId: string | null | undefined;
+  actorSource: "agent_jwt" | "agent_key";
 }) {
-  if (input.companyId !== CLEANUP_COMPANY_ID || !input.agentId || !input.runId) {
+  if (input.companyId !== CLEANUP_COMPANY_ID || !input.agentId || !input.runId || input.actorSource !== "agent_jwt") {
     throw forbidden("AGE-7038 operator run required");
   }
   const [task] = await db.select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status })
     .from(issues).where(and(eq(issues.id, CANCELLED_WAIT_CLEANUP_ISSUE_ID), eq(issues.companyId, input.companyId))).limit(1);
   if (!task) throw notFound("AGE-7038 maintenance task not found");
-  const [run] = await db.select({ issueId: heartbeatRuns.issueId, agentId: heartbeatRuns.agentId })
+  const [run] = await db.select({ issueId: heartbeatRuns.issueId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
-  if (task.assigneeAgentId !== input.agentId || run?.agentId !== input.agentId || run?.issueId !== CANCELLED_WAIT_CLEANUP_ISSUE_ID) {
-    throw forbidden("Only the assigned AGE-7038 run may perform this maintenance");
+  if (task.assigneeAgentId !== input.agentId || run?.agentId !== input.agentId || run?.issueId !== CANCELLED_WAIT_CLEANUP_ISSUE_ID || run?.status !== "running") {
+    throw forbidden("Only the running, assigned AGE-7038 run may perform this maintenance");
   }
   if (task.status === "done" || task.status === "cancelled") throw conflict("AGE-7038 is already closed");
 }

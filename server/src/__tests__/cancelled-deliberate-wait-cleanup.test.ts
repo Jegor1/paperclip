@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { companyRoutes } from "../routes/companies.js";
+import { errorHandler } from "../middleware/index.js";
 import {
   assertCancelledWaitCleanupOperator,
   CANCELLED_WAIT_KIND,
@@ -25,6 +29,16 @@ describeDb("AGE-7038 cancelled wait maintenance", () => {
   const sourceIssueId = randomUUID();
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  const appFor = (source: "agent_jwt" | "agent_key") => {
+    const app = express();
+    app.use((req, _res, next) => {
+      (req as any).actor = { type: "agent", companyId, agentId, runId, source };
+      next();
+    });
+    app.use("/api/companies", companyRoutes(db));
+    app.use(errorHandler);
+    return app;
+  };
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-age-7040-");
@@ -56,10 +70,31 @@ describeDb("AGE-7038 cancelled wait maintenance", () => {
     const otherStatus = action(CANCELLED_WAIT_KIND, "resolved", now);
     await db.insert(issueRecoveryActions).values([targetOld, targetNew, otherKind, otherStatus]);
 
-    await expect(assertCancelledWaitCleanupOperator(db, { companyId, agentId: otherAgentId, runId })).rejects.toMatchObject({ status: 403 });
-    await assertCancelledWaitCleanupOperator(db, { companyId, agentId, runId });
+    await expect(assertCancelledWaitCleanupOperator(db, { companyId, agentId: otherAgentId, runId, actorSource: "agent_jwt" })).rejects.toMatchObject({ status: 403 });
+    await expect(assertCancelledWaitCleanupOperator(db, { companyId, agentId, runId, actorSource: "agent_key" })).rejects.toMatchObject({ status: 403 });
+    await assertCancelledWaitCleanupOperator(db, { companyId, agentId, runId, actorSource: "agent_jwt" });
     const measured = await measureCancelledWaits(db, { companyId, agentId, runId });
     expect(measured).toMatchObject({ total: 2, createdLast24Hours: 1 });
+    const route = `/api/companies/${companyId}/maintenance/cancelled-deliberate-waits`;
+    const exportedHttp = await request(appFor("agent_jwt"))
+      .get(`${route}/export`)
+      .query({ measuredAt: measured.measuredAt, expectedCount: String(measured.total) })
+      .buffer(true)
+      .parse((res, callback) => {
+        res.setEncoding("utf8");
+        let body = "";
+        res.on("data", chunk => { body += chunk; });
+        res.on("end", () => callback(null, body));
+      });
+    expect(exportedHttp.status).toBe(200);
+    expect(exportedHttp.headers["content-type"]).toMatch(/application\/x-ndjson/);
+    expect((exportedHttp.body as string).trim().split("\n").map(line => JSON.parse(line).id).sort())
+      .toEqual([targetOld.id, targetNew.id].sort());
+    expect((await request(appFor("agent_key")).get(route)).status).toBe(403);
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    await expect(assertCancelledWaitCleanupOperator(db, { companyId, agentId, runId, actorSource: "agent_jwt" })).rejects.toMatchObject({ status: 403 });
+    expect((await request(appFor("agent_jwt")).get(route)).status).toBe(403);
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
     const exported = [];
     for await (const row of exportCancelledWaits(db, companyId, new Date(measured.measuredAt))) exported.push(row.id);
     expect(exported.sort()).toEqual([targetOld.id, targetNew.id].sort());

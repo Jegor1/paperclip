@@ -285,9 +285,13 @@ export interface CompanyRoutesOptions {
 
 export function companyRoutes(db: Db, storage?: StorageService, options?: CompanyRoutesOptions) {
   const router = Router();
-  const cleanupRequestSchema = z.object({
+  const cleanupDeleteSchema = z.object({
     measuredAt: z.string().datetime({ offset: true }),
     expectedCount: z.number().int().positive(),
+  }).strict();
+  const cleanupExportQuerySchema = z.object({
+    measuredAt: z.string().datetime({ offset: true }),
+    expectedCount: z.coerce.number().int().positive(),
   }).strict();
 
   async function assertCleanupAccess(req: Request) {
@@ -295,7 +299,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     assertCompanyAccess(req, companyId);
     const actor = getActorInfo(req);
     if (actor.actorType !== "agent") throw forbidden("AGE-7038 agent run required");
-    await assertCancelledWaitCleanupOperator(db, { companyId, agentId: actor.agentId, runId: actor.runId });
+    await assertCancelledWaitCleanupOperator(db, { companyId, agentId: actor.agentId, runId: actor.runId, actorSource: actor.actorSource });
     return { companyId, agentId: actor.agentId!, runId: actor.runId! };
   }
 
@@ -306,7 +310,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
   router.get("/:companyId/maintenance/cancelled-deliberate-waits/export", async (req, res) => {
     const { companyId, runId } = await assertCleanupAccess(req);
-    const { measuredAt, expectedCount } = cleanupRequestSchema.parse(req.query);
+    const { measuredAt, expectedCount } = cleanupExportQuerySchema.parse(req.query);
     const cutoff = new Date(measuredAt);
     await assertRecordedMeasurement(db, { companyId, runId, measuredAt: cutoff, expectedCount });
     const measured = await countCancelledWaits(db, companyId, cutoff);
@@ -325,7 +329,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
   router.post("/:companyId/maintenance/cancelled-deliberate-waits/delete", async (req, res) => {
     const actor = await assertCleanupAccess(req);
-    const { measuredAt, expectedCount } = cleanupRequestSchema.parse(req.body);
+    const { measuredAt, expectedCount } = cleanupDeleteSchema.parse(req.body);
     res.json(await deleteMeasuredCancelledWaits(db, {
       ...actor,
       measuredAt: new Date(measuredAt),
