@@ -627,4 +627,63 @@ describe("issue graph liveness classifier", () => {
       recoveryIssueId: reviewIssueId,
     });
   });
+
+  describe("deferred wakes (AGE-7073)", () => {
+    const now = new Date("2026-12-05T10:00:00.000Z");
+    const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
+    const classifyWithBlockerPaths = (paths: {
+      activeRuns?: Array<Record<string, unknown>>;
+      queuedWakeRequests?: Array<Record<string, unknown>>;
+    }) => classifyIssueGraphLiveness({
+      issues: [
+        issue(),
+        issue({
+          id: blockerId,
+          identifier: "PAP-1704",
+          title: "Unblock work",
+          status: "backlog",
+          assigneeAgentId: "blocker-agent",
+        }),
+      ],
+      relations: blocks,
+      agents: [
+        agent(),
+        manager,
+        agent({ id: "blocker-agent", name: "Blocker Agent", reportsTo: managerId }),
+      ],
+      now,
+      ...paths,
+    } as Parameters<typeof classifyIssueGraphLiveness>[0]);
+    const deferredWake = (overrides: Record<string, unknown> = {}) => ({
+      companyId,
+      issueId: blockerId,
+      agentId: "blocker-agent",
+      status: "deferred_issue_execution",
+      createdAt: minutesAgo(11),
+      ...overrides,
+    });
+
+    it("does not count a deferred wake older than 10 minutes without a holder run", () => {
+      const findings = classifyWithBlockerPaths({ queuedWakeRequests: [deferredWake()] });
+      expect(findings).toHaveLength(1);
+      expect(findings[0]?.recoveryIssueId).toBe(blockerId);
+    });
+
+    it("keeps a deferred wake younger than 10 minutes as a live path", () => {
+      expect(classifyWithBlockerPaths({ queuedWakeRequests: [deferredWake({ createdAt: minutesAgo(9) })] })).toEqual([]);
+    });
+
+    it("keeps an old deferred wake live while a holder run is queued on the issue", () => {
+      expect(classifyWithBlockerPaths({
+        queuedWakeRequests: [deferredWake()],
+        activeRuns: [{ companyId, issueId: blockerId, agentId: "blocker-agent", status: "queued" }],
+      })).toEqual([]);
+    });
+
+    it("does not count a fresh deferred wake of an ex-assignee", () => {
+      expect(classifyWithBlockerPaths({
+        queuedWakeRequests: [deferredWake({ agentId: "old-agent", createdAt: minutesAgo(1) })],
+      })).toHaveLength(1);
+    });
+  });
 });

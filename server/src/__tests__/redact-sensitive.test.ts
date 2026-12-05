@@ -46,6 +46,13 @@ describe("redactSensitive", () => {
     }
   });
 
+  it("redacts a full localhost OAuth callback from an error log body", () => {
+    const callbackUrl = "http://localhost:47123/callback?code=secret-code&state=secret-state";
+    const out = redactSensitive({ callbackUrl }) as Record<string, unknown>;
+    expect(out.callbackUrl).toBe("[REDACTED]");
+    expect(JSON.stringify(out)).not.toContain("secret-code");
+  });
+
   it("drops provider credential envelopes and redacts provider keys outside them", () => {
     const out = redactSensitive({
       credentials: {

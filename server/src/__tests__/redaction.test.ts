@@ -26,6 +26,13 @@ import {
 import { createCopilotToolEvidence } from "../../../packages/paperclip-runner/src/drivers/acpx/copilot-tool-evidence.js";
 import { appendSemanticToolReceipt } from "../../../packages/paperclip-runner/src/drivers/semantic-tool-receipt.js";
 
+it("keeps localhost OAuth callback parameters out of activity details", () => {
+  const callbackUrl = "http://localhost:47123/callback?code=secret-code&state=secret-state";
+  const output = sanitizeRecord({ callbackUrl });
+  expect(JSON.stringify(output)).not.toContain("secret-code");
+  expect(JSON.stringify(output)).not.toContain("secret-state");
+});
+
 function receiptNotice(version: 1 | 2 = 1): Record<string, any> {
   return {
     schema: "paperclip.provider.notice.v1", noticeId: `copilot-evidence-${"a".repeat(24)}-1`,

@@ -21,6 +21,7 @@ import { parseObject } from "../adapters/utils.js";
 import { logActivity } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
+import { isDeferredWakeLiveExecutionPath } from "./recovery/deferred-wake-liveness.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { TASK_WATCHDOG_ORIGIN_KIND } from "./task-watchdog-scope.js";
 
@@ -81,6 +82,7 @@ export type TaskWatchdogClassifierPath = {
   issueId: string | null;
   agentId?: string | null;
   status: string;
+  createdAt?: Date | string | null;
 };
 
 export type TaskWatchdogClassifierWaitingPath = {
@@ -290,6 +292,23 @@ function pathIssueIds(paths: TaskWatchdogClassifierPath[] | undefined, companyId
   );
 }
 
+// Deferred wakes count only while a holder run can still promote them or
+// while they are fresh (AGE-7073); queued wakes stay live as before.
+function liveWakeRequests(input: TaskWatchdogClassifierInput, issues: TaskWatchdogClassifierIssue[]) {
+  const issuesById = new Map(issues.map((issue) => [issue.id, issue]));
+  const now = toEpochMs(input.evaluatedAt) ?? Date.now();
+  return (input.queuedWakeRequests ?? []).filter((wake) => {
+    if (wake.status !== "deferred_issue_execution") return true;
+    const issue = wake.issueId ? issuesById.get(wake.issueId) : undefined;
+    return Boolean(issue) && isDeferredWakeLiveExecutionPath({
+      wake,
+      issue: issue!,
+      holderRuns: input.activeRuns ?? [],
+      now,
+    });
+  });
+}
+
 function waitingPathIds(
   paths: TaskWatchdogClassifierWaitingPath[] | undefined,
   companyId: string,
@@ -410,7 +429,7 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
   const includedIdSet = new Set(includedIds);
   const liveIssueIds = [
     ...pathIssueIds(input.activeRuns, input.watchdog.companyId),
-    ...pathIssueIds(input.queuedWakeRequests, input.watchdog.companyId),
+    ...pathIssueIds(liveWakeRequests(input, included), input.watchdog.companyId),
   ].filter((issueId) => includedIdSet.has(issueId));
   const uniqueLiveIssueIds = [...new Set(liveIssueIds)].sort();
   if (uniqueLiveIssueIds.length > 0) {
@@ -987,6 +1006,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           agentId: agentWakeupRequests.agentId,
           status: agentWakeupRequests.status,
           payload: agentWakeupRequests.payload,
+          createdAt: agentWakeupRequests.createdAt,
         })
         .from(agentWakeupRequests)
         .where(and(
@@ -1114,6 +1134,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         agentId: row.agentId,
         status: row.status,
         issueId: issueIdFromWakePayload(row.payload),
+        createdAt: row.createdAt,
       })),
       blockers: blockerRows,
       pendingInteractions: interactionRows,
