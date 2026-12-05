@@ -808,6 +808,60 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  it("uses the deferred wake age from the database for blocked inbox liveness (AGE-7073)", async () => {
+    const { companyId, agentId } = await createCompany("BIW");
+    const freshParentId = await insertIssue({ companyId, identifier: "BIW-1", title: "Blocked by fresh wake", status: "blocked" });
+    const freshLeafId = await insertIssue({
+      companyId,
+      identifier: "BIW-2",
+      title: "Fresh deferred blocker",
+      status: "backlog",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: freshLeafId, blockedIssueId: freshParentId });
+    const staleParentId = await insertIssue({ companyId, identifier: "BIW-3", title: "Blocked by stale wake", status: "blocked" });
+    const staleLeafId = await insertIssue({
+      companyId,
+      identifier: "BIW-4",
+      title: "Stale deferred blocker",
+      status: "backlog",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: staleLeafId, blockedIssueId: staleParentId });
+    const now = Date.now();
+    await db.insert(agentWakeupRequests).values([
+      {
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_assigned",
+        payload: { issueId: freshLeafId },
+        status: "deferred_issue_execution",
+        requestedAt: new Date(now - 60_000),
+        createdAt: new Date(now - 60_000),
+      },
+      {
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_assigned",
+        payload: { issueId: staleLeafId },
+        status: "deferred_issue_execution",
+        requestedAt: new Date(now - 11 * 60_000),
+        createdAt: new Date(now - 11 * 60_000),
+      },
+    ]);
+
+    const rows = await svc.list(companyId, { attention: "blocked" });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    expect(byId.has(freshParentId)).toBe(false);
+    expect(byId.get(staleParentId)?.blockedInboxAttention).toMatchObject({
+      reason: "blocked_by_assigned_backlog_issue",
+      leafIssue: { id: staleLeafId },
+    });
+  });
+
   it("classifies recovery issues and missing successful-run dispositions", async () => {
     const { companyId, agentId } = await createCompany("BID");
     const sourceId = await insertIssue({ companyId, identifier: "BID-1", title: "Stopped source", status: "blocked" });
