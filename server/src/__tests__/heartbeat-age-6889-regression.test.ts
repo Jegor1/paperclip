@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -14,6 +16,8 @@ import {
   issues,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -76,6 +80,7 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
     const cioAgentId = randomUUID();
     const issueId = randomUUID();
     const mdRunId = randomUUID();
+    const cioBusyRunId = randomUUID();
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
     await db.insert(companies).values({
@@ -104,8 +109,11 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
       })),
     );
     await db.insert(heartbeatRuns).values(
-      [mdAgentId, cioAgentId].map((agentId) => ({
-        id: randomUUID(),
+      [
+        { agentId: mdAgentId, id: randomUUID() },
+        { agentId: cioAgentId, id: cioBusyRunId },
+      ].map(({ agentId, id }) => ({
+        id,
         companyId,
         agentId,
         invocationSource: "automation" as const,
@@ -142,7 +150,21 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
       identifier: `${issuePrefix}-1`,
     });
 
-    return { companyId, mdAgentId, cioAgentId, issueId, mdRunId };
+    return { companyId, mdAgentId, cioAgentId, issueId, mdRunId, cioBusyRunId };
+  }
+
+  // The CIO's cross-issue PATCH goes through the real issue route, authenticated
+  // as the CIO from the run it is busy with on another issue.
+  function appAsAgent(companyId: string, agentId: string, runId: string) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).actor = { type: "agent", source: "agent_key", companyId, agentId, runId };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any));
+    app.use(errorHandler);
+    return app;
   }
 
   function wakeFor(issueId: string, reason: string) {
@@ -228,6 +250,7 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
         agentId: heartbeatRuns.agentId,
         status: heartbeatRuns.status,
         errorCode: heartbeatRuns.errorCode,
+        invocationSource: heartbeatRuns.invocationSource,
       })
       .from(heartbeatRuns)
       .where(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`);
@@ -249,7 +272,7 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
 
   it("gives MD a run in one pass after the four AGE-6889 transitions and never duplicates it", async () => {
     const seeded = await seed();
-    const { companyId, mdAgentId, cioAgentId, issueId } = seeded;
+    const { companyId, mdAgentId, cioAgentId, issueId, cioBusyRunId } = seeded;
     const heartbeat = heartbeatService(db);
     const orphanWakeId = await commentThenReassignToCio(seeded);
 
@@ -267,13 +290,41 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
 
     // Transition 4: the CIO's cross-issue PATCH hands the issue back to MD. The
     // route only stops running runs, so the CIO's queued run survives until
-    // the assignment wake for MD is admitted.
-    await db.update(issues).set({ assigneeAgentId: mdAgentId }).where(eq(issues.id, issueId));
-    const mdRun = await heartbeat.wakeup(mdAgentId, wakeFor(issueId, "issue_assigned"));
+    // the assignment wake the route emits for MD is admitted.
+    await request(appAsAgent(companyId, cioAgentId, cioBusyRunId))
+      .patch(`/api/issues/${issueId}`)
+      .send({ assigneeAgentId: mdAgentId })
+      .expect(200);
 
-    // MD gets its run straight from the assignment wake, without a manual wake.
-    expect(mdRun).toMatchObject({ agentId: mdAgentId, status: "queued" });
+    // MD gets its run straight from the route's assignment wake, without a
+    // manual wake.
+    const mdRun = await vi.waitFor(
+      async () => {
+        const [run] = await activeRunsOf(issueId, mdAgentId);
+        if (!run) throw new Error("MD has no run yet");
+        return run;
+      },
+      { timeout: 10_000, interval: 50 },
+    );
+    expect(mdRun).toMatchObject({ status: "queued", invocationSource: "assignment" });
     expect(await activeRunsOf(issueId, mdAgentId)).toHaveLength(1);
+    const assignmentWakes = await db
+      .select({
+        source: agentWakeupRequests.source,
+        status: agentWakeupRequests.status,
+        payload: agentWakeupRequests.payload,
+        runId: agentWakeupRequests.runId,
+      })
+      .from(agentWakeupRequests)
+      .where(
+        and(eq(agentWakeupRequests.agentId, mdAgentId), eq(agentWakeupRequests.reason, "issue_assigned")),
+      );
+    expect(assignmentWakes).toHaveLength(1);
+    expect(assignmentWakes[0]).toMatchObject({
+      source: "assignment",
+      runId: mdRun.id,
+      payload: expect.objectContaining({ issueId, mutation: "update" }),
+    });
     const [cioAfter] = (await runsOfIssue(issueId)).filter((run) => run.id === cioRun!.id);
     expect(cioAfter).toMatchObject({ status: "cancelled", errorCode: "lock_released_on_reassignment" });
     const [lockAfterPatch] = await db
