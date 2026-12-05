@@ -1121,6 +1121,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           },
           "claimQueuedRun: withheld queued run at the execution gate",
         );
+        // The reassigned run never started, so nothing else will release the
+        // issue for the new assignee. Promote its deferred wake after commit,
+        // as the other pre-start cancellations in this claim do.
+        if (staleness.outcome === "cancelled" && staleness.errorCode === "issue_assignee_changed") {
+          await releaseIssueExecutionAndPromote(run, {
+            suppressImmediateRecovery: true, deferredPostCommitEffects,
+          });
+        }
         return null;
       }
     }
