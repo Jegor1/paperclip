@@ -385,17 +385,13 @@ export function localAiLoginService(db: Db) {
       if (session.status !== "waiting_for_user" || session.failureReason === RETIREMENT_PENDING || !session.expiresAt || session.expiresAt.getTime() <= Date.now())
         throw unprocessable("This sign-in attempt has expired or was cancelled. Start sign-in again.");
       const login = browserLogins.get(id);
-      if (!login?.authorizationUrl || !login.submitCallback || login.outcome)
-        throw unprocessable("This sign-in attempt cannot accept a callback. Start sign-in again.");
-      const submit = login.submitCallback;
-      try {
-        await submit(callbackUrl);
-      } catch {
-        throw unprocessable("The localhost callback does not match this sign-in attempt or could not be delivered. Check the URL and try again.");
-      }
-      login.submitCallback = undefined;
+      if (!login?.authorizationUrl || !login.submitCode || login.outcome)
+        throw unprocessable("This sign-in attempt cannot accept a code. Start sign-in again.");
+      const submit = login.submitCode;
+      login.submitCode = undefined;
+      submit(code);
       await logActivity(tx as unknown as Db, {
-        companyId, actorType: "user", actorId: userId, action: "ai_connection.local_login_callback_submitted",
+        companyId, actorType: "user", actorId: userId, action: "ai_connection.local_login_code_submitted",
         entityType: "adapter_auth_session", entityId: id, details: { provider: "anthropic" },
       });
     });

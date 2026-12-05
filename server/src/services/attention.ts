@@ -774,7 +774,7 @@ function betterDuplicate(left: AttentionItem, right: AttentionItem) {
   return compareAttentionItems(left, right) <= 0 ? left : right;
 }
 
-function approvalTitle(type: string, payload: Record<string, unknown>, issue?: IssueSubjectRow | null) {
+export function approvalTitle(type: string, payload: Record<string, unknown>, issue?: IssueSubjectRow | null) {
   if (type === VERIFICATION_CHANGE_APPROVAL_TYPE) {
     const ref = issue?.identifier ?? readString(payload.issueIdentifier);
     return ref ? `Modifica della Verifica di ${ref}` : "Modifica della Verifica";
@@ -1258,13 +1258,6 @@ function resolveBlockingIssue(
     return { id: null, identifier: sampledIdentifier, title: null };
   }
   return null;
-}
-
-const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function readRunIssueId(contextSnapshot: Record<string, unknown> | null) {
-  const issueId = contextSnapshot?.issueId ?? contextSnapshot?.taskId;
-  return typeof issueId === "string" && issueId.length > 0 ? issueId : null;
 }
 
 /**
@@ -1784,36 +1777,34 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         collected.push(item);
       };
 
-      const pendingApprovals = await db
-        .select({
-          id: approvals.id,
-          type: approvals.type,
-          status: approvals.status,
-          requestedByAgentId: approvals.requestedByAgentId,
-          requestedByUserId: approvals.requestedByUserId,
-          payload: approvals.payload,
-          createdAt: approvals.createdAt,
-          updatedAt: approvals.updatedAt,
-        })
-        .from(approvals)
-        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), boardApprovalQueueCondition()))
-        .orderBy(desc(approvals.updatedAt), desc(approvals.id));
+      if (!questionIssueIds && !options.excludeSources?.includes("approval")) {
+        const pendingApprovals = await db
+          .select({
+            id: approvals.id,
+            linkedIssueId: firstApprovalIssueId(),
+            type: approvals.type,
+            status: approvals.status,
+            requestedByAgentId: approvals.requestedByAgentId,
+            requestedByUserId: approvals.requestedByUserId,
+            changeContent: sql<string>`md5(jsonb_build_object('type', ${approvals.type}, 'payload', ${approvals.payload})::text)`,
+            payload: summaryOnly ? sql<Record<string, unknown>>`'{}'::jsonb` : approvals.payload,
+            createdAt: approvals.createdAt,
+            updatedAt: approvals.updatedAt,
+          })
+          .from(approvals)
+          .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), approvalExecutionIssueCondition(), boardApprovalQueueCondition()))
+          .orderBy(desc(approvals.updatedAt), desc(approvals.id));
 
         const readableApprovalIssues = await loadIssues(pendingApprovals.map((row) => row.linkedIssueId));
 
-      for (const approval of pendingApprovals) {
-        const linkedIssueId = approvalIssueMap.get(approval.id) ?? null;
-        if (linkedIssueId && !readableApprovalIssues.has(linkedIssueId)) continue;
-        const linkedIssue = linkedIssueId ? readableApprovalIssues.get(linkedIssueId) ?? null : null;
-        const isVerificationChange = approval.type === VERIFICATION_CHANGE_APPROVAL_TYPE;
-        const dedupKey = `approval:${approval.id}`;
-        const title = approvalTitle(approval.type, approval.payload, linkedIssue);
-        add(createItem({
-          companyId,
-          sourceKind: "approval",
-          subject: {
-            kind: "approval",
-            id: approval.id,
+        for (const approval of pendingApprovals) {
+          const linkedIssueId = approval.linkedIssueId ?? null;
+          if (linkedIssueId && !readableApprovalIssues.has(linkedIssueId)) continue;
+          const dedupKey = `approval:${approval.id}`;
+          const linkedIssue = linkedIssueId ? readableApprovalIssues.get(linkedIssueId) ?? null : null;
+          const isVerificationChange = approval.type === VERIFICATION_CHANGE_APPROVAL_TYPE;
+          const title = approvalTitle(approval.type, approval.payload, linkedIssue);
+          add(createItem({
             companyId,
             sourceKind: "approval",
             subject: {
@@ -1831,30 +1822,32 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 issueId: approval.linkedIssueId ?? null,
               },
             },
-          },
-          whyNow: isVerificationChange
-            ? "Modifica della Verifica in attesa della decisione del board: si decide dal dettaglio, con motivazione."
-            : "Approval is pending a board decision.",
-          // Le modifiche della Verifica si decidono solo dal dettaglio, con motivazione (AGE-6372).
-          decisionVerbs: isVerificationChange
-            ? []
-            : decisionVerbs(
+            whyNow: isVerificationChange ? "Modifica della Verifica in attesa della decisione del board: si decide dal dettaglio, con motivazione." : "Approval is pending a board decision.",
+            decisionVerbs: isVerificationChange ? [] : decisionVerbs(
               { id: "approve", label: "Approve", description: "Approve the request." },
               { id: "reject", label: "Reject", description: "Reject the request." },
               { id: "request_revision", label: "Request revision", description: "Send the request back for changes." },
             ),
-          inlineResolvable: approval.type !== "request_board_approval" && approval.type !== VERIFICATION_CHANGE_APPROVAL_TYPE,
-          entryRule: "approvals.status = 'pending'",
-          exitRule: "Approval leaves pending status.",
-          dedupKey,
-          severity: "medium",
-          activityAt: toIso(approval.updatedAt),
-          createdAt: toIso(approval.createdAt),
-          updatedAt: toIso(approval.updatedAt),
-          relatedIssue: linkedIssue ? issueSubject(prefix, linkedIssue) : null,
-          ...issueContext(linkedIssue),
-          detail: approvalDetail(approval.type, approval.payload),
-        }));
+            // Every approval, board approvals included, is answered on the card (PAP-775).
+            inlineResolvable: !isVerificationChange,
+            entryRule: "approvals.status = 'pending'",
+            exitRule: "Approval leaves pending status.",
+            dedupKey,
+            severity: "medium",
+            activityAt: toIso(approval.updatedAt),
+            createdAt: toIso(approval.createdAt),
+            updatedAt: toIso(approval.updatedAt),
+            relatedIssue: linkedIssue ? issueSubject(prefix, linkedIssue) : null,
+            detail: approvalDetail(approval.type, approval.payload),
+          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
+            // `updatedAt` moves only when the request (re)enters pending, e.g. a
+            // resubmission with a revised proposal; comments do not touch it.
+            content: approval.changeContent,
+            since: approval.updatedAt,
+            required: true,
+          }, { key: `approval:${approval.id}`, anchor: true });
+        }
+
       }
 
       const interactionRows = await db

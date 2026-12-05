@@ -6,6 +6,7 @@ import {
   approvals,
   heartbeatRuns,
   issueApprovals,
+  issueRelations,
   issueThreadInteractions,
   issueWorkProducts,
   issues,

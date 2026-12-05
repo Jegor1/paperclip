@@ -464,6 +464,7 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
 }
 
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
+  const strandedQueueVisits = new Map<string, number>();
   const {
     setRunStatusFromLive,
     setWakeupStatus,
@@ -2284,6 +2285,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             AND live_issue_run.status IN ('queued', 'running', 'scheduled_retry'))`,
         cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
+    const releasedNativeSources = new Set<string>();
     const visitedAt = Date.now();
     for (const [wakeId, at] of strandedQueueVisits) {
       if (visitedAt - at >= STRANDED_QUEUE_REVISIT_MS) strandedQueueVisits.delete(wakeId);
