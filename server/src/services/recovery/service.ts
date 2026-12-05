@@ -4622,7 +4622,23 @@ export function recoveryService(
         continue;
       }
 
-      if (latestRun?.status === "succeeded" && issue.status !== "in_review") {
+      // A non-invokable owner can never run the legacy continuation; the
+      // repair would skip silently forever. Fall through to the board
+      // escalation below (assignment unchanged, no wake).
+      const legacyOwner = latestRun?.status === "succeeded" && issue.status !== "in_review"
+        ? await getAgent(agentId)
+        : null;
+      const legacyOwnerUninvokable = Boolean(
+        legacyOwner &&
+        legacyOwner.companyId === issue.companyId &&
+        !isAgentAwaitingSetup(legacyOwner) &&
+        legacyOwner.status !== "paused" &&
+        !(await isAgentInvokable(legacyOwner)) &&
+        !(await hasPendingWakeInteraction(issue.companyId, issue.id)) &&
+        (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id))?.ownerType !== "board" &&
+        !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)),
+      );
+      if (latestRun?.status === "succeeded" && issue.status !== "in_review" && !legacyOwnerUninvokable) {
         const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
         if (source?.runtimeMode !== "native") {
           const outcome = await reconcileLegacyContinuation(latestRun.id);
