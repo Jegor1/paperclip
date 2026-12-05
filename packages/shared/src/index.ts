@@ -1649,6 +1649,9 @@ export type {
   OAuthRedirectConstraints,
   QuotaWindow,
   ProviderQuotaResult,
+  QuotaHistoryPoint,
+  QuotaHistorySeries,
+  QuotaHistory,
 } from "./types/index.js";
 export { WORKSPACE_READINESS_STATES } from "./types/index.js";
 export {
