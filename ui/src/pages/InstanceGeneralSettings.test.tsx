@@ -266,4 +266,32 @@ describe("InstanceGeneralSettings operator-hidden sections", () => {
     expect(container.textContent).toContain("Censor username in logs");
     expect(container.textContent).toContain("Backup retention");
   });
+
+  it("shows the global running runs limit and saves a new value within 1..64", async () => {
+    await renderPage(SELF_HOSTED_HEALTH);
+    const input = container.querySelector<HTMLInputElement>('[aria-label="Global running runs limit"]');
+    expect(input?.value).toBe("12");
+    const save = Array.from(container.querySelectorAll("button"))
+      .find((button) => button.textContent?.trim() === "Save");
+    expect(save?.disabled).toBe(true);
+
+    const setValue = (value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      flushSync(() => {
+        setter.call(input, value);
+        input!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    setValue("65");
+    expect(save?.disabled).toBe(true);
+    setValue("0");
+    expect(save?.disabled).toBe(true);
+    setValue("20");
+    expect(save?.disabled).toBe(false);
+    flushSync(() => save?.click());
+
+    await vi.waitFor(() => expect(mockInstanceSettingsApi.updateGeneral).toHaveBeenCalledOnce());
+    expect(mockInstanceSettingsApi.updateGeneral.mock.calls[0]?.[0]).toEqual({ maxGlobalRunningRuns: 20 });
+  });
 });

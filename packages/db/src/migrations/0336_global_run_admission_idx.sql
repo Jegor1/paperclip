@@ -1,0 +1,2 @@
+-- paperclip:migration-safety-ignore large-create-index-not-concurrently: Drizzle migrations run transactionally, so CONCURRENTLY is unavailable. Partial index holding only queued and running runs: the instance-wide admission (AGE-6398) counts running runs and orders queued runs across every company inside its locked claim transaction.
+CREATE INDEX IF NOT EXISTS "heartbeat_runs_active_status_created_idx" ON "heartbeat_runs" USING btree ("status","created_at") WHERE "heartbeat_runs"."status" in ('queued', 'running');

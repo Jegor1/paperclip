@@ -160,6 +160,9 @@ export const heartbeatRuns = pgTable(
       table.livenessState,
       table.createdAt,
     ),
+    activeStatusCreatedIdx: index("heartbeat_runs_active_status_created_idx")
+      .on(table.status, table.createdAt)
+      .where(sql`${table.status} in ('queued', 'running')`),
     companyStatusLastOutputIdx: index("heartbeat_runs_company_status_last_output_idx").on(
       table.companyId,
       table.status,
