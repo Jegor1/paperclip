@@ -5840,6 +5840,7 @@ async function listIssueBlockedInboxAttentionMap(
             )`,
             agentId: agentWakeupRequests.agentId,
             status: agentWakeupRequests.status,
+            createdAt: agentWakeupRequests.createdAt,
           })
           .from(agentWakeupRequests)
           .where(
@@ -6034,12 +6035,14 @@ async function listIssueBlockedInboxAttentionMap(
         issueId: string | null;
         agentId: string | null;
         status: string;
+        createdAt?: Date | null;
       }>),
       ...(scheduledRetryRows as Array<{
         companyId: string;
         issueId: string | null;
         agentId: string | null;
         status: string;
+        createdAt?: Date | null;
       }>),
     ].flatMap((row) =>
       row.issueId
@@ -6049,6 +6052,7 @@ async function listIssueBlockedInboxAttentionMap(
               issueId: row.issueId,
               agentId: row.agentId,
               status: row.status,
+              createdAt: row.createdAt ?? null,
             },
           ]
         : [],
