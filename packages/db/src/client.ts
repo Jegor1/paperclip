@@ -1131,6 +1131,23 @@ export async function applyPendingMigrations(url: string): Promise<void> {
   }
 }
 
+/**
+ * Porta un database VUOTO fino alla migrazione `lastFileName` compresa (es. «0333_normal_wild_pack.sql»)
+ * e si ferma lì. Serve alle prove di migrazione su copie isolate (AGE-7539): rifiuta database già usati.
+ */
+export async function applyMigrationsThrough(url: string, lastFileName: string): Promise<string[]> {
+  const state = await inspectMigrations(url);
+  if (state.status === "upToDate" || state.reason !== "no-migration-journal-empty-db") {
+    throw new Error("applyMigrationsThrough richiede un database vuoto, senza tabelle né journal");
+  }
+  const journal = await listJournalMigrationEntries();
+  const target = journal.find((entry) => entry.fileName === lastFileName);
+  if (!target) throw new Error(`Migrazione ${lastFileName} non presente nel journal`);
+  const files = journal.filter((entry) => entry.order <= target.order).map((entry) => entry.fileName);
+  await applyPendingMigrationsManually(url, files);
+  return files;
+}
+
 export type MigrationBootstrapResult =
   | { migrated: true; reason: "migrated-empty-db"; tableCount: 0 }
   | { migrated: false; reason: "already-migrated"; tableCount: number }
