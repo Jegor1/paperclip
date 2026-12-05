@@ -906,6 +906,11 @@ export function createPostgresRunDispatchAdapter(
             ...(decision.errorCode === "execution_reconciliation_required"
               ? { executionWait: decision.details }
               : {}),
+            // Never-started evidence lets the release promote the new
+            // assignee's deferred wake; an operator Stop never carries it.
+            ...(decision.errorCode === "issue_assignee_changed" && expectedStatus === "queued" && !run.startedAt
+              ? { executionRecovery: { kind: "stale_queued_run", providerWorkStarted: false } }
+              : {}),
             effectiveTimeoutSec: 0,
             timeoutConfigured: false,
             timeoutSource: "stale_queued_run_gate",
