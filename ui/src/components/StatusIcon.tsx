@@ -53,6 +53,14 @@ function blockedAttentionLabel(blockerAttention: IssueBlockerAttention | null | 
     return `Blocked · ${count} reviews stalled with no clear next step`;
   }
 
+  if (blockerAttention.reason === "explicit_wait") {
+    const count = blockerAttention.waitingBlockerCount ?? 0;
+    const leaf = blockerAttention.sampleBlockerIdentifier;
+    if (count === 1 && leaf) return `Blocked · explicit wait (person, approval, interaction or recovery) on ${leaf}, no active run`;
+    if (count === 1) return "Blocked · explicit wait (person, approval, interaction or recovery), no active run";
+    return `Blocked · ${count} blockers on an explicit wait (person, approval, interaction or recovery), no active run`;
+  }
+
   if (blockerAttention.reason === "attention_required") {
     const count = blockerAttention.attentionBlockerCount || blockerAttention.unresolvedBlockerCount;
     const attentionCopy = `${count} ${count === 1 ? "blocker needs" : "blockers need"} attention`;
