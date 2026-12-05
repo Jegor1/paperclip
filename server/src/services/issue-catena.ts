@@ -1,6 +1,7 @@
 // Catena autonoma (AGE-5208): quando un task passa a done o cancelled, Paperclip avvisa chi lo aspettava.
 // - Task che lo aveva come bloccante: commento di sistema; a `done` e con assegnatario agente attivo, wake subito.
-//   A `cancelled` il blocco resta irrisolto per Paperclip: solo commento («annullato: il blocco resta, decidi»), niente wake.
+//   A `cancelled` il blocco resta irrisolto per Paperclip: qui solo commento («annullato: il blocco resta, decidi»);
+//   la wake «blocco annullato» la manda issueService.update dopo il commit (issue_blocker_cancelled, AGE-7104).
 // - Task padre: commento sempre; wake solo quando tutti i figli sono chiusi (se Paperclip lo ha già fatto con
 //   issue_children_completed, la route non lo duplica).
 // Assegnatario utente o agente in pausa/dismesso: solo commento. Il wake è quello di Paperclip (heartbeat.wakeup).
