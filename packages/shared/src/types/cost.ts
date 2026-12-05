@@ -203,6 +203,39 @@ export interface CostWindowSpendRow {
   outputTokens: number;
 }
 
+/** Provider ledger buckets shown by the subscription usage trend (Claude = anthropic, Codex = openai). */
+export type SubscriptionTrendProvider = "anthropic" | "openai";
+
+/** Per-provider subscription usage for one UTC day, read from the persisted cost ledger. */
+export interface SubscriptionTrendProviderUsage {
+  provider: SubscriptionTrendProvider;
+  /** Ordinary (non-cached) input tokens, normalized like the other cost aggregates. */
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  /** Distinct heartbeat runs with subscription-billed usage that day. */
+  runCount: number;
+}
+
+export interface SubscriptionTrendDay {
+  /** UTC calendar day, YYYY-MM-DD */
+  date: string;
+  /** Always one entry per provider, in order anthropic, openai; zero when unused. */
+  providers: SubscriptionTrendProviderUsage[];
+}
+
+/**
+ * Agent usage billed as subscription (subscription_included / subscription_overage) over the last
+ * seven UTC days. This is ledger usage, not the provider plan quota percentage.
+ */
+export interface SubscriptionUsageTrend {
+  /** Inclusive start: 00:00 UTC six days before today. */
+  from: string;
+  /** Inclusive end: time of the read. */
+  to: string;
+  days: SubscriptionTrendDay[];
+}
+
 /** cost attributed to a project via heartbeat run → activity log → issue → project chain */
 export interface CostByProject {
   projectId: string | null;

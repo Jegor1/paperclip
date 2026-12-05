@@ -8,6 +8,7 @@ import type {
   CostByAgentModel,
   CostByProject,
   CostWindowSpendRow,
+  SubscriptionUsageTrend,
   FinanceSummary,
   FinanceByBiller,
   FinanceByKind,
@@ -55,6 +56,8 @@ export const costsApi = {
     api.get<FinanceEvent[]>(`/companies/${companyId}/costs/finance-events${dateParamsWithLimit(from, to, limit)}`),
   windowSpend: (companyId: string) =>
     api.get<CostWindowSpendRow[]>(`/companies/${companyId}/costs/window-spend`),
+  subscriptionTrend: (companyId: string) =>
+    api.get<SubscriptionUsageTrend>(`/companies/${companyId}/costs/subscription-trend`),
   quotaWindows: (companyId: string) =>
     api.get<ProviderQuotaResult[]>(`/companies/${companyId}/costs/quota-windows`),
   quotaHistory: (companyId: string) =>
