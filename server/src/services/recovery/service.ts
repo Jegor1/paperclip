@@ -8,6 +8,10 @@ import {
   DEFERRED_WAKE_HOLDER_RUN_STATUSES,
   isDeferredWakeLiveExecutionPath,
 } from "./deferred-wake-liveness.js";
+import {
+  ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS,
+  type OrphanDeferredPromotionOutcome,
+} from "./orphan-deferred-promotion.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting } from "../execution-recovery-attempt.js";
@@ -965,6 +969,11 @@ export function recoveryService(
     ) => boolean;
     liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
+    /** Reuses an orphaned deferred wake of a `todo` assignee instead of dispatching a new one (AGE-7074). */
+    promoteOrphanDeferredWake?: (input: {
+      companyId: string;
+      issueId: string;
+    }) => Promise<OrphanDeferredPromotionOutcome>;
   },
 ) {
   const issuesSvc = issueService(db);
@@ -4077,6 +4086,8 @@ export function recoveryService(
     notice?: StrandedRecoveryNoticeSeed | null;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
+    /** The caller already blocked the issue under its own lock; only record and notify. */
+    alreadyBlocked?: typeof issues.$inferSelect;
   }) {
     if (isStrandedIssueRecoveryIssue(input.issue)) {
       return escalateStrandedRecoveryIssueInPlace({
@@ -4113,7 +4124,7 @@ export function recoveryService(
       input.issue.companyId,
       input.issue.id,
     );
-    const updated = await issuesSvc.update(input.issue.id, {
+    const updated = input.alreadyBlocked ?? await issuesSvc.update(input.issue.id, {
       status: "blocked",
       blockedByIssueIds: blockerIds,
     });
@@ -4520,6 +4531,7 @@ export function recoveryService(
 
     const result = {
       assignmentDispatched: 0,
+      orphanDeferredPromoted: 0,
       dispatchRequeued: 0,
       continuationRequeued: 0,
       dispositionRepairRequeued: 0,
@@ -5340,6 +5352,55 @@ export function recoveryService(
       }
 
       if (issue.status === "todo") {
+        // The issue has no live path, so an assignee deferred wake left here
+        // is orphaned: promote that row rather than queue a duplicate.
+        const orphanPromotion = deps.promoteOrphanDeferredWake
+          ? await deps.promoteOrphanDeferredWake({ companyId: issue.companyId, issueId: issue.id })
+          : null;
+        if (orphanPromotion?.kind === "promoted") {
+          result.orphanDeferredPromoted += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+        if (orphanPromotion?.kind === "waiting") {
+          result.skipped += 1;
+          continue;
+        }
+        if (orphanPromotion?.kind === "exhausted") {
+          // The block itself was written with the wake failure. Notify only
+          // while the issue is still that blocked one: a later reassignment
+          // or run owns it now.
+          const [current] = await db
+            .select()
+            .from(issues)
+            .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+          const stillBlockedForAssignee =
+            current?.status === "blocked" &&
+            current.assigneeAgentId === orphanPromotion.blockedIssue.assigneeAgentId &&
+            current.assigneeUserId === orphanPromotion.blockedIssue.assigneeUserId;
+          const updated = stillBlockedForAssignee ? await escalateStrandedAssignedIssue({
+            alreadyBlocked: current,
+            issue,
+            previousStatus: "todo",
+            latestRun,
+            notice: {
+              body:
+                "Paperclip promoted the pending wake for this assigned `todo` issue " +
+                `${ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS} times, but no run took over. ` +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "Pending wake never started",
+              tone: "danger",
+            },
+          }) : null;
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
+
         if (!latestRun) {
           // The onboarding first task is deliberately created without a wake:
           // nothing runs and no token is spent until the user types. It is not
