@@ -328,12 +328,26 @@ export async function executeIssuePostCommitActions(
       if (wokenBlockerIds.has(action.blockerIssueId)) continue;
       wokenBlockerIds.add(action.blockerIssueId);
       try {
-        await wakeCancelledBlockerDependents(db, {
+        const result = await wakeCancelledBlockerDependents(db, {
           ...action,
           listDependents: (blockerIssueId) =>
             issueService(db).listBlockedDependentsForCancelledBlocker(blockerIssueId),
           wakeup: async (agentId, opts) => (await getHeartbeat()).wakeup(agentId, opts),
+          onWakeError: (err, dependentIssueId, attempt) =>
+            logger.warn(
+              { err, issueId: action.blockerIssueId, dependentIssueId, attempt },
+              "failed to wake dependent of cancelled blocker",
+            ),
         });
+        if (result.failed.length > 0) {
+          logger.error(
+            {
+              issueId: action.blockerIssueId,
+              undeliveredDependentIssueIds: result.failed.map((wake) => wake.dependentIssueId),
+            },
+            "blocker-cancelled wakes not delivered after retries",
+          );
+        }
       } catch (err) {
         logger.warn(
           { err, issueId: action.blockerIssueId },
@@ -11675,7 +11689,9 @@ export function issueService(db: Db) {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });
         }
-        if (existing.status !== "cancelled" && updated.status === "cancelled") {
+        // Compare with the row read under the lock: `existing` may predate a
+        // concurrent reopen, and this request would then cancel it again.
+        if (receiptExisting.status !== "cancelled" && updated.status === "cancelled") {
           queuedPostCommitActions.push({
             type: "wake_cancelled_blocker_dependents",
             companyId: updated.companyId,
