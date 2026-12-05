@@ -2867,6 +2867,7 @@ interface RuntimeSettlementPlan {
 
 class AcpxHandshakeTimeoutError extends Error {
   readonly acpxHandshakeGuardKind = "timeout" as const;
+  readonly retryable = true;
   constructor() {
     super("The ACP startup handshake did not finish before the startup deadline.");
     this.name = "AcpxHandshakeTimeoutError";
@@ -2875,6 +2876,7 @@ class AcpxHandshakeTimeoutError extends Error {
 
 class AcpxHandshakeTransportLostError extends Error {
   readonly acpxHandshakeGuardKind = "transport_lost" as const;
+  readonly retryable = true;
   constructor() {
     super("The sandbox duplex control channel was lost during the ACP startup handshake.");
     this.name = "AcpxHandshakeTransportLostError";
@@ -3405,6 +3407,12 @@ function describeErrorDiagnostics(err: unknown): {
   return { errorName, acpCode, causeMessage, retryable, stackPreview };
 }
 
+function isAcpxConnectionCloseError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const disconnected = err as { detailCode?: unknown; reason?: unknown };
+  return disconnected.detailCode === "AGENT_DISCONNECTED" && disconnected.reason === "connection_close";
+}
+
 function classifyError(
   err: unknown,
   phase?: AcpxExecutionPhase,
@@ -3435,6 +3443,12 @@ function classifyError(
     return {
       errorCode: "acpx_handshake_transport_lost",
       errorMeta: { category: "runtime", ...baseMeta },
+    };
+  }
+  if (isAcpxConnectionCloseError(err)) {
+    return {
+      errorCode: "acpx_connection_close",
+      errorMeta: { category: "runtime", ...baseMeta, retryable: true },
     };
   }
   const lower = message.toLowerCase();
@@ -5115,6 +5129,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         const classifiedFailure = !timedOut && !channelLost && terminal.status === "failed"
           ? terminalFailureClassification
           : null;
+        const connectionClosed = !timedOut && !channelLost && terminal.status === "failed" &&
+          isAcpxConnectionCloseError(terminal.error);
         await emitAcpxLog(ctx, {
           type: turnSucceeded ? "acpx.result" : "acpx.error",
           summary: channelLost ? "duplex_channel_lost" : terminal.status,
@@ -5135,9 +5151,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             : channelLost
               ? DUPLEX_CHANNEL_LOST_ERROR_CODE
               : terminal.status === "failed"
-                ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
+                ? connectionClosed ? "acpx_connection_close" : classifiedFailure?.errorCode ?? "acpx_turn_failed"
                 : null,
-          ...(classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
+          ...(connectionClosed ? { errorFamily: "transient_upstream" } : classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
           ...(classifiedFailure?.retryNotBefore ? { retryNotBefore: classifiedFailure.retryNotBefore } : {}),
           sessionId: sessionHandle.backendSessionId ?? sessionHandle.runtimeSessionName,
           sessionParams: buildSessionParams({ prepared, handle: sessionHandle }),
@@ -5152,7 +5168,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             status: channelLost ? "failed" : terminal.status,
             ...activityDiagnostics,
             ...(failureDiagnostic ? { terminalSessionFailure: failureDiagnostic } : {}),
-            ...(classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
+            ...(connectionClosed ? { errorFamily: "transient_upstream" } : classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
             ...(classifiedFailure?.retryNotBefore
               ? {
                   retryNotBefore: classifiedFailure.retryNotBefore,
