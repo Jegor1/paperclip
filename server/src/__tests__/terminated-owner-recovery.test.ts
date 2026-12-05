@@ -63,4 +63,17 @@ describe("terminated owner recovery", () => {
     expect((await f.actions()).filter(a => a.status === "active")).toHaveLength(1);
     expect(await f.wakes()).toHaveLength(0);
   });
+
+  it.each([
+    { name: "board cancel", run: { status: "cancelled" as const, resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" } } },
+    { name: "interrupt by comment", run: { status: "cancelled" as const, errorCode: "operator_interrupted" } },
+  ])("respects the operator Stop with a terminated owner ($name)", async ({ run }) => {
+    const f = await fixture({ latestRun: "none" });
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.ownerId, invocationSource: "on_demand", contextSnapshot: { issueId: f.issueId }, ...run });
+    await f.recovery().reconcileStrandedAssignedIssues();
+    expect(await f.wakes()).toHaveLength(0);
+    expect((await f.runs()).filter(r => r.status !== "cancelled")).toHaveLength(0);
+    expect(await f.actions()).toHaveLength(0);
+    expect((await f.issue()).status).toBe("todo");
+  });
 });
