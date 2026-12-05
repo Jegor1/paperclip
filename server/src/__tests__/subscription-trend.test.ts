@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
-import { and, eq, gte, inArray, lte } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, lte } from "drizzle-orm";
 import { createDb, companies, agents, costEvents, heartbeatRuns } from "@paperclipai/db";
 import { costService } from "../services/costs.ts";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -72,12 +72,27 @@ describeEmbeddedPostgres("AGE-7560 subscription usage trend (7 days, ledger)", (
       eq(costEvents.companyId, companyId),
       inArray(costEvents.billingType, ["subscription_included", "subscription_overage"]),
       inArray(costEvents.provider, ["anthropic", "openai"]),
+      isNotNull(costEvents.heartbeatRunId),
       gte(costEvents.occurredAt, new Date("2026-11-29T00:00:00Z")), lte(costEvents.occurredAt, now),
     ));
     const sum = (k: "inputTokens" | "cachedInputTokens" | "outputTokens") => trend.days.flatMap((d) => d.providers).reduce((acc, p) => acc + p[k], 0);
     expect(sum("inputTokens")).toBe(ledger.reduce((a, e) => a + e.inputTokens, 0));
     expect(sum("cachedInputTokens")).toBe(ledger.reduce((a, e) => a + e.cachedInputTokens, 0));
     expect(sum("outputTokens")).toBe(ledger.reduce((a, e) => a + e.outputTokens, 0));
+  });
+
+  it("excludes subscription events that are not attached to a heartbeat run", async () => {
+    const { companyId, agentId } = await seedCompany();
+    const r1 = await run(companyId, agentId);
+    const base = { companyId, agentId, costCents: 0, costStatus: "unpriced" as const, provider: "anthropic", biller: "anthropic", billingType: "subscription_included" as const, model: "claude-opus-5-5", cachedInputTokens: 0 };
+    await db.insert(costEvents).values(([
+      { ...base, heartbeatRunId: null, inputTokens: 123, outputTokens: 7, occurredAt: new Date("2026-12-05T09:00:00Z") },
+      { ...base, heartbeatRunId: r1, inputTokens: 10, outputTokens: 2, occurredAt: new Date("2026-12-05T10:00:00Z") },
+    ] as Array<typeof costEvents.$inferInsert>).map((row) => ({ ...row, receiptHash: randomUUID() })));
+
+    const trend = await costService(db).subscriptionTrend(companyId, now);
+
+    expect(trend.days[6]!.providers[0]).toEqual({ provider: "anthropic", inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, runCount: 1 });
   });
 
   it("returns seven zero days for a company without subscription events", async () => {
