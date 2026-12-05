@@ -8,6 +8,8 @@
    d'esecuzione del task. Dopo il commit `hooks.onRunQueued`.
 2. `recovery/service.ts`: nel ramo `todo` di `reconcileStrandedAssignedIssues`, prima del dispatch
    iniziale, chiama la promozione (dep opzionale). `promoted` → contatore
-   `orphanDeferredPromoted`; `exhausted` → escalation `blocked`; `waiting` → skip.
+   `orphanDeferredPromoted`; `exhausted` → il task è già `blocked` dalla transazione della
+   promozione, l'escalation registra solo azione e avviso (e li salta se il task è stato
+   riassegnato nel frattempo); `waiting` → skip.
 3. `heartbeat.ts`: collega la dep con risoluzione del responsabile, sessione e avvio del run.
 4. TDD: test prima rossi, poi codice.

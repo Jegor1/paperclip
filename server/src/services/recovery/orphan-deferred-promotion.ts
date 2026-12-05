@@ -2,6 +2,12 @@ import { and, asc, eq, inArray, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, heartbeatRuns, issues } from "@paperclipai/db";
 import { enrichPromotedWakeContext } from "../../modules/wake-queue/domain/context.js";
+import { publishActivity, type ActivityPublication } from "../activity-log.js";
+import {
+  executeIssuePostCommitActions,
+  issueService,
+  type IssuePostCommitAction,
+} from "../issues.js";
 import {
   DEFERRED_WAKE_FRESH_MS,
   DEFERRED_WAKE_HOLDER_RUN_STATUSES,
@@ -20,7 +26,12 @@ const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export type OrphanDeferredPromotionOutcome =
   | { kind: "none"; cancelledExAssigneeWakeIds: string[] }
   | { kind: "waiting"; cancelledExAssigneeWakeIds: string[] }
-  | { kind: "exhausted"; wakeId: string; cancelledExAssigneeWakeIds: string[] }
+  | {
+      kind: "exhausted";
+      wakeId: string;
+      blockedIssue: typeof issues.$inferSelect;
+      cancelledExAssigneeWakeIds: string[];
+    }
   | {
       kind: "promoted";
       wakeId: string;
@@ -42,6 +53,8 @@ export interface OrphanDeferredPromotionHooks {
     agent: typeof agents.$inferSelect;
     taskKey: string | null;
   }): Promise<string | null>;
+  /** Test seam: runs inside the transaction, after the capped wake is failed and before the issue is blocked. */
+  afterWakeExhausted?(wakeId: string): Promise<void>;
 }
 
 function readAttempts(payload: Record<string, unknown> | null | undefined) {
@@ -79,7 +92,9 @@ export async function promoteOrphanDeferredWake(
   const now = input.now ?? new Date();
   const { companyId, issueId } = input;
 
-  return db.transaction(async (rawTx) => {
+  const activityPublications: ActivityPublication[] = [];
+  const postCommitActions: IssuePostCommitAction[] = [];
+  const outcome = await db.transaction(async (rawTx): Promise<OrphanDeferredPromotionOutcome> => {
     const tx = rawTx as unknown as Db;
     await tx.execute(sql`
       select id from issues
@@ -160,7 +175,10 @@ export async function promoteOrphanDeferredWake(
     const payload = asRecord(wake.payload);
     const attempts = readAttempts(payload);
     if (attempts >= ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS) {
-      await tx
+      // Failing the wake and blocking the issue share this transaction and its
+      // issue lock: status, assignee and holders were checked under that lock,
+      // so a reassignment or a new run cannot land between the two writes.
+      const failed = await tx
         .update(agentWakeupRequests)
         .set({
           status: "failed",
@@ -174,8 +192,19 @@ export async function promoteOrphanDeferredWake(
             eq(agentWakeupRequests.companyId, companyId),
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
           ),
-        );
-      return { kind: "exhausted", wakeId: wake.id, cancelledExAssigneeWakeIds };
+        )
+        .returning({ id: agentWakeupRequests.id });
+      if (failed.length === 0) return { kind: "waiting", cancelledExAssigneeWakeIds };
+      await hooks.afterWakeExhausted?.(wake.id);
+      const blockedIssue = await issueService(db).update(
+        issueId,
+        { status: "blocked", companyGuard: companyId },
+        tx,
+        activityPublications,
+        postCommitActions,
+      );
+      if (!blockedIssue) throw new Error(`Issue ${issueId} vanished under its own row lock`);
+      return { kind: "exhausted", wakeId: wake.id, blockedIssue, cancelledExAssigneeWakeIds };
     }
 
     const [agent] = await tx
@@ -278,4 +307,7 @@ export async function promoteOrphanDeferredWake(
 
     return { kind: "promoted", wakeId: wake.id, run: run!, cancelledExAssigneeWakeIds };
   });
+  for (const publication of activityPublications) publishActivity(publication);
+  await executeIssuePostCommitActions(db, postCommitActions);
+  return outcome;
 }
