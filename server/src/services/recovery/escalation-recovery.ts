@@ -13,25 +13,35 @@ import { issueTreeControlService } from "../issue-tree-control.js";
 import { budgetService } from "../budgets.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { providerNeverStarted } from "./recovery-proof.js";
+import { hasLiveOrQueuedWork as hasLiveOrQueuedWorkFor, hasOpenBlockers, hasPendingInteraction as hasPendingInteractionFor } from "./recovery-guards.js";
 
-export type EscalationKind = "assignee_not_invokable" | "retried_dispatch" | "retried_continuation" | "disposition_exhausted";
+export type EscalationKind = "assignee_not_invokable" | "retried_dispatch" | "retried_continuation" | "disposition_exhausted"
+  | "retried_run" | "stale_after_success";
 
 /** Start of the system comment Paperclip writes when it blocks the task; kept in step with `service.ts` by a test. */
 export const ESCALATION_COMMENT_PREFIXES = {
   assignee_not_invokable: "Paperclip cannot safely continue automatic recovery because the original assignee is not invokable",
   retried_dispatch: "Paperclip automatically retried dispatch for this assigned `todo` issue",
   retried_continuation: "Paperclip automatically retried continuation for this assigned `in_progress` issue",
+  retried_run: "Paperclip retried this issue's run after it ended without finishing",
 } as const;
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-/** The kind comes from the action (cause, owner, evidence) and the start of the last system comment. Unknown kinds are left alone. */
+/**
+ * The kind comes from the action (cause, owner, evidence) and the start of the last system comment. Unknown kinds are left alone.
+ * `succeededAfter` (a later run of the assignee finished well) makes the action stale whatever the comment says; `providerNeverStarted`
+ * (explicit proof on the action's run) is what lets `retried_run` restart by itself: without it the outcome is uncertain (AGE-6911).
+ */
 export function classifyEscalation(input: {
   cause: string | null; ownerType: string | null; evidence: unknown; lastSystemComment: string | null;
+  providerNeverStarted?: boolean; succeededAfter?: boolean;
 }): EscalationKind | null {
   if (input.ownerType !== "board") return null;
+  if (input.succeededAfter && (input.cause === "stranded_assigned_issue" || input.cause === "deliberate_wait_without_target")) return "stale_after_success";
   if (input.cause === "deliberate_wait_without_target") {
     const reason = record(input.evidence)?.terminalReason;
     // `unchanged_source_state_exhausted`: the agent waits on purpose, so a restart would only repeat the wait.
@@ -40,8 +50,9 @@ export function classifyEscalation(input: {
   }
   if (input.cause !== "stranded_assigned_issue") return null;
   const comment = input.lastSystemComment?.trimStart() ?? "";
-  for (const kind of ["assignee_not_invokable", "retried_dispatch", "retried_continuation"] as const) {
-    if (comment.startsWith(ESCALATION_COMMENT_PREFIXES[kind])) return kind;
+  for (const kind of ["assignee_not_invokable", "retried_dispatch", "retried_continuation", "retried_run"] as const) {
+    if (!comment.startsWith(ESCALATION_COMMENT_PREFIXES[kind])) continue;
+    return kind === "retried_run" && !input.providerNeverStarted ? null : kind;
   }
   return null;
 }
@@ -52,6 +63,8 @@ const DELAYS_MS: Record<EscalationKind, number[]> = {
   retried_dispatch: [10 * MIN, 30 * MIN, 120 * MIN],
   retried_continuation: [10 * MIN, 30 * MIN, 120 * MIN],
   disposition_exhausted: [30 * MIN, 120 * MIN],
+  retried_run: [10 * MIN, 30 * MIN, 120 * MIN],
+  stale_after_success: [0, 10 * MIN, 30 * MIN],
 };
 
 /** Wait after the block comment before restart number `attemptsDone + 1`. */
@@ -120,6 +133,23 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
     return Boolean(row);
   }
 
+  /** The run named by the action says whether the provider ever started (explicit flags only). */
+  async function actionRunNeverStarted(companyId: string, evidence: Record<string, unknown>) {
+    const runId = typeof evidence.latestRunId === "string" ? evidence.latestRunId : typeof evidence.runId === "string" ? evidence.runId : null;
+    if (!runId) return false;
+    const [run] = await db.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson, usageJson: heartbeatRuns.usageJson })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
+    return providerNeverStarted(run ?? null);
+  }
+
+  /** A run of the assignee on this task finished well after the block: the action is old news. */
+  async function succeededAfter(companyId: string, agentId: string, issueId: string, since: Date) {
+    const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "succeeded"),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, gt(heartbeatRuns.finishedAt, since))).limit(1);
+    return Boolean(run);
+  }
+
   async function companyIsActive(companyId: string) {
     const [row] = await db.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
     return row?.status === "active";
@@ -131,32 +161,9 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
     return Number(rows[0]?.n ?? 0);
   }
 
-  async function openBlockers(companyId: string, issueId: string) {
-    const rows = await db.select({ id: issueRelations.issueId }).from(issueRelations)
-      .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
-      .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.relatedIssueId, issueId),
-        eq(issueRelations.type, "blocks"), notInArray(issues.status, ["done", "cancelled"]))).limit(1);
-    return rows.length > 0;
-  }
-
-  async function hasLiveOrQueuedWork(companyId: string, issueId: string) {
-    const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ACTIVE_RUN_STATUSES),
-      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`)).limit(1);
-    if (run) return true;
-    const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
-      sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`)).limit(1);
-    return Boolean(wake);
-  }
-
-  async function hasPendingInteraction(companyId: string, issueId: string) {
-    const [row] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
-      eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
-      eq(issueThreadInteractions.status, "pending"),
-      inArray(issueThreadInteractions.continuationPolicy, ["wake_assignee", "wake_assignee_on_accept"]))).limit(1);
-    return Boolean(row);
-  }
+  const openBlockers = (companyId: string, issueId: string) => hasOpenBlockers(db, companyId, issueId);
+  const hasLiveOrQueuedWork = (companyId: string, issueId: string) => hasLiveOrQueuedWorkFor(db, companyId, issueId);
+  const hasPendingInteraction = (companyId: string, issueId: string) => hasPendingInteractionFor(db, companyId, issueId);
 
   /** One recovery restart per agent: ours or the AI-connection twin's, still queued or running, or woken by the twin in the last 2 minutes. */
   async function agentHasRecoveryInFlight(companyId: string, agentId: string, now: Date) {
@@ -232,7 +239,7 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
     const rows = await db.select({
       id: issues.id, companyId: issues.companyId, identifier: issues.identifier, assigneeAgentId: issues.assigneeAgentId,
       actionId: issueRecoveryActions.id, cause: issueRecoveryActions.cause, ownerType: issueRecoveryActions.ownerType,
-      evidence: issueRecoveryActions.evidence, projectId: issues.projectId,
+      evidence: issueRecoveryActions.evidence, actionCreatedAt: issueRecoveryActions.createdAt, projectId: issues.projectId,
     }).from(issues)
       .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.sourceIssueId, issues.id),
         eq(issueRecoveryActions.companyId, issues.companyId), inArray(issueRecoveryActions.status, ["active", "escalated"]),
@@ -259,9 +266,12 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
       if ((refusedUntil.get(row.id) ?? 0) > now.getTime()) { result.waiting += 1; continue; }
       try {
         const comment = await lastSystemComment(row.id);
-        const kind = classifyEscalation({ cause: row.cause, ownerType: row.ownerType, evidence: row.evidence, lastSystemComment: comment?.body ?? null });
-        if (!kind) { result.skipped += 1; continue; }
         const evidence = (row.evidence ?? {}) as Record<string, unknown>;
+        const since = new Date(Math.max(row.actionCreatedAt.getTime(), comment?.createdAt.getTime() ?? 0));
+        const kind = classifyEscalation({ cause: row.cause, ownerType: row.ownerType, evidence: row.evidence, lastSystemComment: comment?.body ?? null,
+          providerNeverStarted: await actionRunNeverStarted(row.companyId, evidence),
+          succeededAfter: await succeededAfter(row.companyId, agentId, row.id, since) });
+        if (!kind) { result.skipped += 1; continue; }
         if (evidence.autoRecoveryExhausted === true && evidence.autoRecoveryExhaustedCommentId === (comment?.id ?? null)) { result.skipped += 1; continue; }
         if (comment && await personCommentedSince(row.id, comment.createdAt)) { result.skipped += 1; continue; }
 
