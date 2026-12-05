@@ -18,6 +18,10 @@ import {
 
 const STALLED_REVIEW_GRACE_MS = 3 * 60 * 60 * 1000;
 const STALLED_REVIEW_MAX_WAKES = 3;
+import {
+  ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS,
+  type OrphanDeferredPromotionOutcome,
+} from "./orphan-deferred-promotion.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting } from "../execution-recovery-attempt.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
@@ -1069,6 +1073,11 @@ export function recoveryService(
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
     beforeStaleReviewWaitCreate?: (issueId: string) => Promise<void>;
     beforeStaleReviewWaitPersist?: (issueId: string) => Promise<void>;
+    /** Reuses an orphaned deferred wake of a `todo` assignee instead of dispatching a new one (AGE-7074). */
+    promoteOrphanDeferredWake?: (input: {
+      companyId: string;
+      issueId: string;
+    }) => Promise<OrphanDeferredPromotionOutcome>;
   },
 ) {
   const issuesSvc = issueService(db);
@@ -5252,6 +5261,7 @@ export function recoveryService(
 
     const result = {
       assignmentDispatched: 0,
+      orphanDeferredPromoted: 0,
       dispatchRequeued: 0,
       continuationRequeued: 0,
       dispositionRepairRequeued: 0,
@@ -6224,6 +6234,42 @@ export function recoveryService(
       }
 
       if (issue.status === "todo") {
+        // The issue has no live path, so an assignee deferred wake left here
+        // is orphaned: promote that row rather than queue a duplicate.
+        const orphanPromotion = deps.promoteOrphanDeferredWake
+          ? await deps.promoteOrphanDeferredWake({ companyId: issue.companyId, issueId: issue.id })
+          : null;
+        if (orphanPromotion?.kind === "promoted") {
+          result.orphanDeferredPromoted += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+        if (orphanPromotion?.kind === "waiting") {
+          result.skipped += 1;
+          continue;
+        }
+        if (orphanPromotion?.kind === "exhausted") {
+          const updated = await escalateStrandedAssignedIssue({
+            issue,
+            previousStatus: "todo",
+            latestRun,
+            notice: {
+              body:
+                "Paperclip promoted the pending wake for this assigned `todo` issue " +
+                `${ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS} times, but no run took over. ` +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "Pending wake never started",
+              tone: "danger",
+            },
+          });
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
         if (ownerChangedTodoDispatchKey) {
           if (
             !latestRun ||
