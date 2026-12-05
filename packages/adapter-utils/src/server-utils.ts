@@ -14,6 +14,15 @@ import { buildSshSpawnTarget, type SshRemoteExecutionSpec } from "./ssh.js";
 import { redactCommandText } from "./command-redaction.js";
 import { paperclipChatFilePreparationDelivery } from "./chat-file-delivery.js";
 import {
+  finalizeRunScope,
+  isRunScopeRequested,
+  markRunScopeRunning,
+  probeRunScopeCapability,
+  registerRunScope,
+  resolveRunScopeContext,
+  type RunScopeContext,
+} from "./run-scope.js";
+import {
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
   resolvePaperclipRunnerModel,
   normalizeLegacyRunnerProvider,
@@ -4745,12 +4754,58 @@ export async function runChildProcess(
       remoteEnv: opts.remoteExecution ? opts.env : null,
       localProcessSandbox: opts.localProcessSandbox ?? null,
     })
-      .then((target) => {
+      .then(async (target) => {
         const childEnv = { ...mergedEnv, ...target.env };
         for (const [key, value] of Object.entries(childEnv)) {
           if (value === undefined) delete childEnv[key];
         }
-        const child = spawn(target.command, target.args, {
+        // AGE-7480: start the child in its own systemd user scope so a service restart
+        // (KillMode=control-group) does not take adoptable runs down with the server.
+        let runScope: { ctx: RunScopeContext; unit: string } | null = null;
+        let spawnCommand = target.command;
+        let spawnArgs = target.args;
+        if (!opts.remoteExecution && isRunScopeRequested(process.env)) {
+          try {
+            if (await probeRunScopeCapability(process.env)) {
+              const ctx = resolveRunScopeContext(
+                process.env,
+                resolvePaperclipInstanceRootForAdapter({ env: process.env }),
+              );
+              const registered = await registerRunScope({
+                ctx,
+                runId,
+                taskId: opts.env.PAPERCLIP_TASK_ID ?? null,
+                companyId: opts.env.PAPERCLIP_COMPANY_ID ?? null,
+                agentId: opts.env.PAPERCLIP_AGENT_ID ?? null,
+                command: target.command,
+                args: target.args,
+              });
+              runScope = { ctx, unit: registered.unit };
+              spawnCommand = registered.command;
+              spawnArgs = registered.args;
+            } else {
+              onLogError(
+                new Error("systemd user manager unreachable"),
+                runId,
+                "run scope isolation unavailable; child stays in the server cgroup",
+              );
+            }
+          } catch (err) {
+            runScope = null;
+            spawnCommand = target.command;
+            spawnArgs = target.args;
+            onLogError(err, runId, "run scope registration failed; child stays in the server cgroup");
+          }
+        }
+        const finalizeScope = () => {
+          if (!runScope) return;
+          const { ctx } = runScope;
+          runScope = null;
+          void finalizeRunScope(ctx, runId).catch((err) =>
+            onLogError(err, runId, "run scope finalization failed; the sweep will reap it"),
+          );
+        };
+        const child = spawn(spawnCommand, spawnArgs, {
           cwd: target.cwd ?? opts.cwd,
           env: childEnv,
           detached: process.platform !== "win32",
@@ -4762,8 +4817,12 @@ export async function runChildProcess(
 
         const spawnPersistPromise =
           typeof child.pid === "number" && child.pid > 0 && opts.onSpawn
-            ? opts
-                .onSpawn({ pid: child.pid, processGroupId, startedAt })
+            ? Promise.resolve(
+                runScope
+                  ? markRunScopeRunning(runScope.ctx, runId, { pid: child.pid, processGroupId }).catch(() => undefined)
+                  : undefined,
+              )
+                .then(() => opts.onSpawn!({ pid: child.pid!, processGroupId, startedAt }))
                 .catch((err) => {
                   onLogError(
                     err,
@@ -4921,6 +4980,7 @@ export async function runChildProcess(
           if (timeout) clearTimeout(timeout);
           clearTerminalCleanupTimers();
           runningProcesses.delete(runId);
+          finalizeScope();
           void target.cleanup?.();
           const errno = (err as NodeJS.ErrnoException).code;
           const pathValue = mergedEnv.PATH ?? mergedEnv.Path ?? "";
@@ -4941,6 +5001,7 @@ export async function runChildProcess(
             if (timeout) clearTimeout(timeout);
             clearTerminalCleanupTimers();
             runningProcesses.delete(runId);
+            finalizeScope();
             void logChain.finally(() => {
               void Promise.resolve()
                 .then(() => target.cleanup?.())
