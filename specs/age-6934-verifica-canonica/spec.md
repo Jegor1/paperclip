@@ -16,7 +16,11 @@ canonico della Verifica. La sezione «## Verifica» della descrizione resta una 
    `issues_verifica_alla_nascita` nella **stessa transazione** dell'INSERT: task, canonico e storico sono atomici.
    Se il task fallisce anche dopo l'INSERT (es. etichetta inesistente), non resta niente. Vale per ogni chiamante,
    compresa l'importazione di un'azienda (task aperti e chiusi). Il testo viene dalla riga del task, non da un
-   valore del server; la sessione DB registrata è quella dell'app, perché la creazione non è una modifica.
+   valore del server.
+   **Strada B (decisione del Lead Prodotti, 5/12, dopo il secondo KO QA):** l'INSERT di un task con sezione
+   `## Verifica` lo fa la connessione `paperclip_crea_task`, in un'unica transazione con canonico, storico e righe
+   collegate; `scritta_da_db` e `db_session_user` alla nascita sono `paperclip_crea_task`. Dalla sessione dell'app
+   lo stesso INSERT riceve 42501. I task senza sezione restano sulla connessione dell'app.
 4. **Nessuna scrittura diretta.** Un PATCH della descrizione che aggiunge (prima scrittura), cambia o toglie la
    sezione rispetto al canonico riceve 422 `verifica_immutabile` / `verifica_prima_scrittura_diretta`.
    Vale per agenti e board.
@@ -41,7 +45,6 @@ canonico della Verifica. La sezione «## Verifica» della descrizione resta una 
 ## Fuori ambito
 
 - Provisioning del ruolo in prova e produzione: AGE-6935 (IT).
-- Import di aziende: le sezioni importate non diventano canoniche (si scrivono poi con richiesta approvata).
 - Rimozione della sezione dalla descrizione: resta finché esistono client che la leggono.
 
 ## Chiarimenti (clarify)

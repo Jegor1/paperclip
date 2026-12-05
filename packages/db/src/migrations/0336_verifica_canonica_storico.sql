@@ -67,8 +67,9 @@ BEGIN
 		-- non ha INSERT e non può chiamare una funzione trigger; il testo viene dalla riga del task appena inserita.
 		SELECT r.rolsuper OR c.relowner = r.oid INTO privilegiato
 		FROM pg_roles r, pg_class c WHERE r.rolname = current_user AND c.oid = TG_RELID;
-		IF NOT coalesce(privilegiato, false) OR pg_trigger_depth() < 2 OR NEW.approvazione_id IS NOT NULL THEN
-			RAISE EXCEPTION 'Verifica «creazione» di % ammessa solo dal trigger di nascita del task (AGE-6934)', NEW.issue_id
+		IF NOT coalesce(privilegiato, false) OR pg_trigger_depth() < 2 OR NEW.approvazione_id IS NOT NULL
+			OR session_user <> 'paperclip_crea_task' THEN
+			RAISE EXCEPTION 'Verifica «creazione» di % ammessa solo dal trigger di nascita di un task inserito da paperclip_crea_task (AGE-6934)', NEW.issue_id
 				USING ERRCODE = 'insufficient_privilege';
 		END IF;
 		NEW.versione := 1;
@@ -146,8 +147,10 @@ BEGIN
 END
 $$;
 --> statement-breakpoint
--- La Verifica canonica nasce con il task: stessa transazione dell'INSERT su issues, qualunque sia il chiamante
--- (creazione, importazione di un'azienda, prove). Se il task non nasce, non nasce nemmeno la Verifica.
+-- La Verifica canonica nasce con il task: stessa transazione dell'INSERT su issues, fatto dalla connessione
+-- paperclip_crea_task (creazione e importazione di un'azienda). Se il task non nasce, non nasce nemmeno la
+-- Verifica. Un task con una sezione «## Verifica» inserito da un'altra sessione (l'app) è rifiutato: la Verifica
+-- non si scrive aggirando il servizio crea-task.
 CREATE OR REPLACE FUNCTION "verifica"."verifica_alla_nascita"() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -157,6 +160,10 @@ BEGIN
 	-- Una sezione vuota non diventa canonica: il task resta senza Verifica e non si chiude finché non ne ha una approvata.
 	IF s.testo IS NULL OR btrim(s.testo, E' \t\r\n') = '' THEN
 		RETURN NULL;
+	END IF;
+	IF session_user <> 'paperclip_crea_task' THEN
+		RAISE EXCEPTION 'Task % con Verifica inserito da %: un task con Verifica nasce solo dal servizio crea-task (AGE-6934)',
+			NEW.id, session_user USING ERRCODE = 'insufficient_privilege';
 	END IF;
 	INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id, scritta_per_utente_id)
 	VALUES (NEW.id, NEW.company_id, s.testo, 'creazione', NEW.created_by_agent_id, NEW.created_by_user_id);
@@ -244,5 +251,27 @@ BEGIN
 			ON public.approvals TO paperclip_crea_task;
 		GRANT UPDATE ("description", "updated_at") ON public.issues TO paperclip_crea_task;
 	END IF;
+END
+$$;
+--> statement-breakpoint
+-- AGE-6934 (strada B): superficie di crea-task per far nascere i task con Verifica (stessa lista di irrigidisci.sql).
+DO $$
+DECLARE r record;
+BEGIN
+	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'paperclip_crea_task') THEN RETURN; END IF;
+	FOR r IN SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
+		AND c.relname !~ '(secret|token|key|credential|oauth|password|session|invite)' LOOP
+		EXECUTE format('GRANT SELECT ON public.%I TO paperclip_crea_task', r.relname);
+	END LOOP;
+	GRANT INSERT ON public.issues, public.issue_attachments, public.issue_access_grants, public.activity_log,
+		public.chat_task_handoffs, public.issue_watchdogs, public.issue_labels, public.issue_relations, public.documents,
+		public.document_revisions, public.issue_documents, public.projects, public.project_access_members,
+		public.fast_response_requests, public.instance_settings TO paperclip_crea_task;
+	GRANT SELECT, INSERT, DELETE ON public.issue_create_idempotency_keys TO paperclip_crea_task;
+	GRANT DELETE ON public.issue_labels, public.issue_relations TO paperclip_crea_task;
+	GRANT UPDATE ON public.issue_watchdogs, public.documents, public.instance_settings TO paperclip_crea_task;
+	GRANT UPDATE (issue_counter, updated_at) ON public.companies TO paperclip_crea_task;
+	GRANT UPDATE (metadata) ON public.execution_workspaces TO paperclip_crea_task;
+	GRANT UPDATE (updated_at) ON public.dot_agent_bindings TO paperclip_crea_task;
 END
 $$;

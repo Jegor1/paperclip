@@ -58,3 +58,16 @@
   a parte.
 - Guardia dei trigger a 8, `stato_confine` controlla il trigger di nascita, `ritira.sql` lo toglie.
 
+## Strada B (decisione del lead dopo il secondo KO QA, 5/12)
+
+- Trigger di nascita: con sezione non vuota rifiuta (42501) l'INSERT da una sessione diversa da `paperclip_crea_task`;
+  `proteggi_verifica` accetta `creazione` solo se `session_user = paperclip_crea_task`.
+- Server: `transazioneCreaTask()` apre la transazione sulla connessione crea-task e la marca; `issueService.create`
+  ci manda i task con sezione (`nasceConVerifica`), `importIssues` il lotto che ne contiene almeno uno. Una
+  transazione passata dal chiamante per un task con sezione deve essere crea-task (route POST con risposta rapida,
+  dot-runner), altrimenti 500 prima dell'INSERT.
+- Inventario degli INSERT di `issues`: solo `create` (`issues.ts`) e `importIssues` (`batch-insert`); chiamanti con
+  transazione propria: route POST, dot-runner, voce in ingresso (descrizione fissa senza sezione).
+- Permessi crea-task: lettura di `public` senza tabelle di segreti; scrittura solo della superficie di creazione.
+- Test: SQL (nascita da crea-task, app 42501, crea-task senza DELETE/UPDATE fuori superficie, rollback, importazione);
+  API (POST da route, 503 senza crea-task, transazione dell'app rifiutata, importazione con `scrittaDaDb`).

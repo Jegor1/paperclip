@@ -282,6 +282,14 @@ export function verificaDaScrivereAllaCreazione(description: string | null | und
   return parsed.count === 1 && parsed.text ? parsed.text : null;
 }
 
+/**
+ * Il task va inserito dalla connessione crea-task: la descrizione ha almeno una sezione «## Verifica». È più largo di
+ * quello che il trigger di nascita scrive davvero (salta le sezioni vuote): meglio crea-task di troppo che un 42501.
+ */
+export function nasceConVerifica(description: string | null | undefined): boolean {
+  return parseVerifica(description).count > 0;
+}
+
 /** Una Verifica senza condizioni (vuota, solo testo libero) non dice quando il task è fatto: per chiudere vale come assente. */
 function haVerificaChiudibile(verifica: string | null): boolean {
   return verifica !== null && verificaItems(verifica).length > 0;

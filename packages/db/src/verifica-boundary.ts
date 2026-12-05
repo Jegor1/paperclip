@@ -54,6 +54,23 @@ export const CREA_TASK_GRANTS = [
   `GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_approvals TO ${CREA_TASK_ROLE}`,
   `GRANT UPDATE (status, payload, decision_note, decided_by_user_id, decided_at, updated_at) ON public.approvals TO ${CREA_TASK_ROLE}`,
   `GRANT UPDATE (description, updated_at) ON public.issues TO ${CREA_TASK_ROLE}`,
+  // AGE-6934 (strada B): i task con Verifica nascono da crea-task con le righe collegate (come irrigidisci.sql).
+  `DO $crea$ DECLARE r record; BEGIN
+    FOR r IN SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
+      AND c.relname !~ '(secret|token|key|credential|oauth|password|session|invite)' LOOP
+      EXECUTE format('GRANT SELECT ON public.%I TO ${CREA_TASK_ROLE}', r.relname);
+    END LOOP;
+  END $crea$`,
+  `GRANT INSERT ON public.issues, public.issue_attachments, public.issue_access_grants, public.activity_log,
+    public.chat_task_handoffs, public.issue_watchdogs, public.issue_labels, public.issue_relations, public.documents,
+    public.document_revisions, public.issue_documents, public.projects, public.project_access_members,
+    public.fast_response_requests, public.instance_settings TO ${CREA_TASK_ROLE}`,
+  `GRANT SELECT, INSERT, DELETE ON public.issue_create_idempotency_keys TO ${CREA_TASK_ROLE}`,
+  `GRANT DELETE ON public.issue_labels, public.issue_relations TO ${CREA_TASK_ROLE}`,
+  `GRANT UPDATE ON public.issue_watchdogs, public.documents, public.instance_settings TO ${CREA_TASK_ROLE}`,
+  `GRANT UPDATE (issue_counter, updated_at) ON public.companies TO ${CREA_TASK_ROLE}`,
+  `GRANT UPDATE (metadata) ON public.execution_workspaces TO ${CREA_TASK_ROLE}`,
+  `GRANT UPDATE (updated_at) ON public.dot_agent_bindings TO ${CREA_TASK_ROLE}`,
 ];
 
 /**

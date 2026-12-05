@@ -42,6 +42,23 @@ export function attoreDichiarato(actor: { agentId?: string | null; userId?: stri
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
+// Transazioni aperte da transazioneCreaTask: chi passa una sua transazione a issueService.create per un task con
+// Verifica deve averla aperta qui. È solo un errore chiaro e anticipato: il confine vero è il trigger di nascita,
+// che rifiuta (42501) un task con Verifica inserito da una sessione diversa da paperclip_crea_task.
+const transazioniCreaTask = new WeakSet<object>();
+
+/** Transazione sulla connessione paperclip_crea_task: un task con Verifica nasce solo qui (AGE-6934, strada B). */
+export function transazioneCreaTask<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
+  return requireCreaTaskDb().transaction(async (tx) => {
+    transazioniCreaTask.add(tx);
+    return fn(tx);
+  });
+}
+
+export function eTransazioneCreaTask(tx: object): boolean {
+  return transazioniCreaTask.has(tx);
+}
+
 export async function dichiaraAttore(tx: Tx, actor: { agentId?: string | null; userId?: string | null }) {
   await tx.execute(sql`SELECT set_config('paperclip.attore', ${attoreDichiarato(actor)}, true)`);
 }

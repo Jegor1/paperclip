@@ -135,19 +135,20 @@ describePostgres("Verifica canonica via API (AGE-6934)", () => {
     expect((await canonico(issue.id))?.testo).toBe(VERIFICA);
   });
 
-  it("alla creazione la Verifica canonica nasce con il task, nella stessa transazione", async () => {
+  it("alla creazione task, Verifica canonica e storico nascono dalla connessione crea-task, nella stessa transazione", async () => {
     const issue = await creaConVerifica();
     expect(await canonico(issue.id)).toMatchObject({
       testo: VERIFICA,
       origine: "creazione",
       versione: 1,
-      scrittaDaDb: APP_ROLE,
+      scrittaDaDb: "paperclip_crea_task",
       scrittaPerAgenteId: claude,
     });
-    const nascita = await db.execute<{ campo: string; txid: string; attore_dichiarato: string | null }>(sql`
-      SELECT campo, txid::text, attore_dichiarato FROM verifica.revisioni
+    const nascita = await db.execute<{ campo: string; txid: string; attore_dichiarato: string | null; db_session_user: string }>(sql`
+      SELECT campo, txid::text, attore_dichiarato, db_session_user FROM verifica.revisioni
       WHERE issue_id = ${issue.id} AND operazione = 'INSERT' ORDER BY id`);
     expect([...nascita].map((r) => r.campo)).toEqual(["descrizione", "verifica"]);
+    expect([...nascita].map((r) => r.db_session_user)).toEqual(["paperclip_crea_task", "paperclip_crea_task"]);
     expect(nascita[0]!.txid).toBe(nascita[1]!.txid);
     expect(nascita[1]!.attore_dichiarato).toBe(`agent:${claude}`);
     const res = await request(await agent(claude)).get(`/api/issues/${issue.id}/verifica`);
@@ -155,15 +156,36 @@ describePostgres("Verifica canonica via API (AGE-6934)", () => {
     expect(res.body.verifica).toMatchObject({ presente: true, testo: VERIFICA });
   });
 
-  it("la creazione non passa da una seconda connessione: nasce anche senza crea-task, che serve solo alle modifiche", async () => {
+  it("via API (POST) un task con Verifica nasce da crea-task anche con la coda di risposta rapida", async () => {
+    const created = await request(await board())
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Da route", description: DESC.replace("Fai la cosa.", "Da route."), status: "todo", assigneeAgentId: claude });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(await canonico(created.body.id)).toMatchObject({ testo: VERIFICA, origine: "creazione", scrittaDaDb: "paperclip_crea_task" });
+  });
+
+  it("senza crea-task un task con Verifica non nasce (503) e l'app non lo inserisce da sola (42501); senza Verifica sì", async () => {
     setCreaTaskDb(null);
-    let issueId: string;
     try {
-      issueId = (await creaConVerifica(DESC.replace("Fai la cosa.", "Senza confine."))).id;
+      await expect(creaConVerifica(DESC.replace("Fai la cosa.", "Senza confine."))).rejects.toMatchObject({ status: 503 });
+      const { issueService } = await import("../services/issues.js");
+      const senza = await issueService(db).create(companyId, { title: "Senza confine, senza Verifica", description: "Fai.", status: "todo" } as never);
+      expect(await canonico(senza.id)).toBeNull();
     } finally {
       setCreaTaskDb(creaTask);
     }
-    expect((await canonico(issueId))?.testo).toBe(VERIFICA);
+    expect(await db.select().from(issues).where(eq(issues.description, DESC.replace("Fai la cosa.", "Senza confine.")))).toHaveLength(0);
+    await expect(db.insert(issues).values({ companyId, title: "Aggira", status: "todo", description: DESC.replace("Fai la cosa.", "Aggira.") }))
+      .rejects.toMatchObject({ cause: expect.objectContaining({ code: "42501" }) });
+    expect(await db.select().from(issues).where(eq(issues.title, "Aggira"))).toHaveLength(0);
+  });
+
+  it("una transazione dell'app passata a create per un task con Verifica è rifiutata prima dell'INSERT", async () => {
+    const { issueService } = await import("../services/issues.js");
+    await expect(db.transaction((tx) => issueService(db).create(companyId, {
+      title: "Transazione sbagliata", description: DESC, status: "todo",
+    } as never, tx))).rejects.toMatchObject({ status: 500 });
+    expect(await db.select().from(issues).where(eq(issues.title, "Transazione sbagliata"))).toHaveLength(0);
   });
 
   it("sezione «## Verifica» vuota alla creazione: niente canonico e l'agente non chiude senza PROVA", async () => {
@@ -213,7 +235,7 @@ describePostgres("Verifica canonica via API (AGE-6934)", () => {
     for (const [id, testo] of [[aperto, VERIFICA], [chiuso, chiusa]] as const) {
       const [task] = await db.select().from(issues).where(eq(issues.id, id));
       expect(task!.description).toContain(testo);
-      expect(await canonico(id)).toMatchObject({ testo, origine: "creazione", versione: 1 });
+      expect(await canonico(id)).toMatchObject({ testo, origine: "creazione", versione: 1, scrittaDaDb: "paperclip_crea_task" });
       const storico = await request(await board()).get(`/api/issues/${id}/verifica/storico`);
       expect(storico.status, JSON.stringify(storico.body)).toBe(200);
       expect(storico.body.revisioni).toEqual(expect.arrayContaining([

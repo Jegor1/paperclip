@@ -135,10 +135,10 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     await database?.cleanup();
   });
 
-  // Il task nasce con la connessione dell'app: il canonico lo scrive il trigger di nascita nella stessa transazione.
+  // Il task con Verifica nasce dalla connessione crea-task: il canonico lo scrive il trigger di nascita nella stessa transazione.
   async function nuovoTask() {
     const { companyId, agentId } = await seedCompany(admin);
-    const issueId = await seedIssue(app, companyId, agentId, "in_progress", DESC);
+    const issueId = await seedIssue(crea, companyId, agentId, "in_progress", DESC);
     return { companyId, agentId, issueId };
   }
 
@@ -161,9 +161,10 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     const { companyId, agentId, issueId } = await nuovoTask();
     const [riga] = await crea`SELECT testo, origine, scritta_da_db, versione, scritta_per_agente_id FROM verifica.issue_verifiche
       WHERE issue_id = ${issueId}`;
-    expect(riga).toEqual({ testo: VERIFICA, origine: "creazione", scritta_da_db: appRole, versione: 1, scritta_per_agente_id: agentId });
-    const nascita = await app`SELECT campo, txid FROM verifica.revisioni WHERE issue_id = ${issueId} AND operazione = 'INSERT' ORDER BY id`;
+    expect(riga).toEqual({ testo: VERIFICA, origine: "creazione", scritta_da_db: "paperclip_crea_task", versione: 1, scritta_per_agente_id: agentId });
+    const nascita = await app`SELECT campo, txid, db_session_user FROM verifica.revisioni WHERE issue_id = ${issueId} AND operazione = 'INSERT' ORDER BY id`;
     expect(nascita.map((r) => r.campo)).toEqual(["descrizione", "verifica"]);
+    expect(nascita.map((r) => r.db_session_user)).toEqual(["paperclip_crea_task", "paperclip_crea_task"]);
     expect(nascita[0]!.txid).toBe(nascita[1]!.txid);
     // prima scrittura su un task esistente senza canonico: crea-task da solo non può, il superuser nemmeno con «creazione»
     const senza = await seedIssue(app, companyId, agentId, "todo", "senza sezione");
@@ -180,6 +181,23 @@ describePostgres("confine della Verifica con ruoli veri", () => {
       approvazione_id = ${pendente!.id}, motivo = 'motivo scritto lungo abbastanza' WHERE issue_id = ${issueId}`)
       .rejects.toMatchObject({ code: "42501" });
     await expect(crea`DELETE FROM verifica.issue_verifiche WHERE issue_id = ${issueId}`).rejects.toMatchObject({ code: "42501" });
+  });
+
+  it("l'app non inserisce un task con Verifica (aggirerebbe crea-task); senza Verifica sì", async () => {
+    const { companyId, agentId } = await seedCompany(admin);
+    for (const status of ["todo", "done"]) {
+      await expect(seedIssue(app, companyId, agentId, status, DESC)).rejects.toMatchObject({ code: "42501" });
+    }
+    expect(await admin`SELECT 1 FROM issues WHERE company_id = ${companyId}`).toHaveLength(0);
+    const senza = await seedIssue(app, companyId, agentId, "todo", "senza sezione");
+    expect(await admin`SELECT 1 FROM verifica.issue_verifiche WHERE issue_id = ${senza}`).toHaveLength(0);
+  });
+
+  it("crea-task non scrive fuori dalla sua superficie: niente DELETE di task, niente UPDATE di colonne non sue", async () => {
+    const { issueId } = await nuovoTask();
+    await expect(crea`DELETE FROM issues WHERE id = ${issueId}`).rejects.toMatchObject({ code: "42501" });
+    await expect(crea`UPDATE issues SET status = 'done' WHERE id = ${issueId}`).rejects.toMatchObject({ code: "42501" });
+    await expect(crea`UPDATE agents SET name = 'x'`).rejects.toMatchObject({ code: "42501" });
   });
 
   it("una sezione «## Verifica» vuota alla nascita non diventa canonica", async () => {
@@ -238,7 +256,7 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     const { companyId, agentId } = await seedCompany(admin);
     const id = randomUUID();
     // come syncIssueLabels con un'etichetta inesistente: errore dopo l'INSERT del task, rollback di tutto
-    await expect(app.begin(async (tx) => {
+    await expect(crea.begin(async (tx) => {
       await tx`INSERT INTO issues (id, company_id, title, status, description, created_by_agent_id)
         VALUES (${id}, ${companyId}, 'Task fallito', 'todo', ${DESC}, ${agentId})`;
       expect((await tx`SELECT testo FROM verifica.issue_verifiche WHERE issue_id = ${id}`)[0]?.testo).toBe(VERIFICA);
@@ -253,7 +271,7 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     const { companyId, agentId } = await seedCompany(admin);
     const [aperto, chiuso, senza] = [randomUUID(), randomUUID(), randomUUID()];
     const chiusa = DESC.replace("1.2.3", "7.7.7");
-    await app`INSERT INTO issues (id, company_id, title, status, description, created_by_agent_id) VALUES
+    await crea`INSERT INTO issues (id, company_id, title, status, description, created_by_agent_id) VALUES
       (${aperto}, ${companyId}, 'Aperto', 'todo', ${DESC}, ${agentId}),
       (${chiuso}, ${companyId}, 'Chiuso', 'done', ${chiusa}, ${agentId}),
       (${senza}, ${companyId}, 'Senza', 'done', 'niente sezione', ${agentId})`;

@@ -42,8 +42,10 @@ nasce con il task (trigger nella stessa transazione) e la cambia solo la session
   - INSERT `creazione`: solo dal trigger `issues_verifica_alla_nascita` (AFTER INSERT su `issues`, SECURITY DEFINER,
     gira come proprietario della tabella), nella **stessa transazione** dell'INSERT del task, con il testo di
     `verifica.estrai_sezione(descrizione)` della riga appena inserita. Se il task non nasce (rollback per qualsiasi
-    motivo, anche dopo l'INSERT), non nascono né canonico né storico. Vale per ogni chiamante: creazione via API,
-    tool degli agenti, importazione di un'azienda. Più sezioni: si tiene la prima e il task va in `da_ricontrollare`;
+    motivo, anche dopo l'INSERT), non nascono né canonico né storico. Il task con una sezione non vuota deve essere
+    inserito dalla sessione `paperclip_crea_task` (strada B, decisione del lead del 5/12): da ogni altra sessione,
+    app compresa, l'INSERT è rifiutato con `42501`, così `scritta_da_db` alla nascita è sempre `paperclip_crea_task`.
+    Più sezioni: si tiene la prima e il task va in `da_ricontrollare`;
   - INSERT `crea-task`: non più ammesso (era una transazione separata da quella del task: riga orfana possibile);
   - INSERT o UPDATE `modifica-approvata`: solo `paperclip_crea_task`, con `motivo` e con un'approvazione
     `verification_change` in stato `approved`, della stessa company, collegata al task (`issue_approvals`), mai
@@ -62,9 +64,19 @@ nasce con il task (trigger nella stessa transazione) e la cambia solo la session
    `server/src/services/verifica-crea-task.ts`). Se non c'è la riga, il task non ha Verifica.
 2. Scrittura: solo con la connessione `paperclip_crea_task` del server (`requireCreaTaskDb()`), mai con quella
    dell'app e senza ripiego. Se manca: 503 `confine_verifica_assente`.
-   - Creazione e importazione del task: le scrive il trigger di nascita (sopra), non il server. Il server mette solo
-     `paperclip.attore` nella transazione del task, per lo storico. `scritta_da_db` è quindi la sessione dell'app:
-     la creazione non è una modifica e il testo viene dalla riga del task, non da un valore passato dal server.
+   - Creazione e importazione di un task con «## Verifica»: `issueService.create` e `importIssues` aprono la
+     transazione sulla connessione crea-task (`transazioneCreaTask()`), con tutte le righe collegate (etichette,
+     relazioni, documento del piano, accessi, watchdog, coda di risposta rapida). Il canonico lo scrive il trigger
+     di nascita nella stessa transazione; il server mette `paperclip.attore` per lo storico. Chi passa a `create`
+     una sua transazione per un task con Verifica deve averla aperta con `transazioneCreaTask()` (route POST,
+     dot-runner), altrimenti 500 `verifica_fuori_da_crea_task` prima dell'INSERT. I task senza sezione restano
+     sulla connessione dell'app.
+   - Superficie di crea-task (0336, `irrigidisci.sql`, `CREA_TASK_GRANTS`): SELECT sulle tabelle di `public` tranne
+     quelle il cui nome contiene secret, token, key, credential, oauth, password, session, invite; INSERT solo sulle
+     tabelle scritte dalla creazione; DELETE solo su `issue_labels`, `issue_relations`,
+     `issue_create_idempotency_keys`; UPDATE di colonne precise (`issues.description`, `companies.issue_counter`,
+     `execution_workspaces.metadata`, `dot_agent_bindings.updated_at`) e di `issue_watchdogs`, `documents`,
+     `instance_settings`. Nessun DELETE di task.
    - Modifica (o prima scrittura su un task esistente): `POST /api/issues/:id/verifica/richieste`, poi la decisione
      di un agente di un vendor diverso (o di Jegor) su `.../richieste/:requestId/decisione`. La regola del vendor si
      controlla prima; poi, in **una** transazione crea-task: approvazione `pending → approved`, canonico

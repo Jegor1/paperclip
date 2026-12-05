@@ -9,6 +9,7 @@ import {
   validateVerificaText,
   vendorsOfAgent,
   vendorsOverlap,
+  nasceConVerifica,
   verificaDaScrivereAllaCreazione,
   verificaHash,
 } from "./issue-verification.js";
@@ -118,6 +119,14 @@ describe("modifica (AGE-6934: vale la Verifica canonica)", () => {
     expect(verificaDaScrivereAllaCreazione(DESC)).toBe(CANONICA);
     expect(verificaDaScrivereAllaCreazione("solo testo")).toBeNull();
     expect(verificaDaScrivereAllaCreazione(`${OK}\n${OK}`)).toBeNull();
+  });
+  it("nasce da crea-task ogni task con almeno una sezione, anche vuota o doppia; non una sezione dentro un blocco di codice", () => {
+    expect(nasceConVerifica(DESC)).toBe(true);
+    expect(nasceConVerifica(`${OK}\n${OK}`)).toBe(true);
+    expect(nasceConVerifica("Fai.\n\n## Verifica\n\n## Note")).toBe(true);
+    expect(nasceConVerifica("solo testo")).toBe(false);
+    expect(nasceConVerifica(null)).toBe(false);
+    expect(nasceConVerifica("```\n## Verifica\n- x\n```")).toBe(false);
   });
 });
 

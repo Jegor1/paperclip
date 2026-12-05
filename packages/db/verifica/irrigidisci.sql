@@ -89,6 +89,29 @@ GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_app
 -- AGE-6934: nella stessa transazione crea-task chiude la richiesta approvata e riallinea la descrizione.
 GRANT UPDATE (status, payload, decision_note, decided_by_user_id, decided_at, updated_at) ON public.approvals TO paperclip_crea_task;
 GRANT UPDATE (description, updated_at) ON public.issues TO paperclip_crea_task;
+-- AGE-6934 (strada B): un task con Verifica nasce dalla connessione crea-task, nella transazione di issueService.create
+-- o di importIssues con tutte le righe collegate. Lettura: tabelle di public tranne quelle con segreti, chiavi, token
+-- e credenziali. Scrittura: solo le tabelle che quella transazione tocca; nessun DELETE di task, nessun UPDATE di altre
+-- colonne di issues.
+DO $crea$
+DECLARE r record;
+BEGIN
+	FOR r IN SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
+		AND c.relname !~ '(secret|token|key|credential|oauth|password|session|invite)' LOOP
+		EXECUTE format('GRANT SELECT ON public.%I TO paperclip_crea_task', r.relname);
+	END LOOP;
+END
+$crea$;
+GRANT INSERT ON public.issues, public.issue_attachments, public.issue_access_grants, public.activity_log,
+	public.chat_task_handoffs, public.issue_watchdogs, public.issue_labels, public.issue_relations, public.documents,
+	public.document_revisions, public.issue_documents, public.projects, public.project_access_members,
+	public.fast_response_requests, public.instance_settings TO paperclip_crea_task;
+GRANT SELECT, INSERT, DELETE ON public.issue_create_idempotency_keys TO paperclip_crea_task;
+GRANT DELETE ON public.issue_labels, public.issue_relations TO paperclip_crea_task;
+GRANT UPDATE ON public.issue_watchdogs, public.documents, public.instance_settings TO paperclip_crea_task;
+GRANT UPDATE (issue_counter, updated_at) ON public.companies TO paperclip_crea_task;
+GRANT UPDATE (metadata) ON public.execution_workspaces TO paperclip_crea_task;
+GRANT UPDATE (updated_at) ON public.dot_agent_bindings TO paperclip_crea_task;
 
 -- Il ruolo dell'app non deve poter scavalcare permessi e trigger. Da superuser lo fa tutto: si declassa
 -- solo con -v declassa_app=1 e solo se resta un altro superuser con login.
