@@ -1,5 +1,10 @@
 # Verifica separata (AGE-5947, AGE-5536)
 
+Per il provisioning corrente e la rotazione usare [PROCEDURA-RUOLO.md](PROCEDURA-RUOLO.md).
+Le sezioni API/UI sotto descrivono il lavoro storico AGE-5951: su `develop` il
+servizio e il gate all'avvio sono ancora da integrare in AGE-6934. Non attivare
+la scrittura dedicata basandosi soltanto su questa descrizione storica.
+
 La Verifica di un task non sta più solo nella descrizione: la copia che conta è in `verifica.issue_verifiche`,
 e la scrive solo la sessione Postgres `paperclip_crea_task`.
 
@@ -12,6 +17,7 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
 | `verifica/password-crea-task.sh` | da root sulla macchina di crea-task: mette la password del login, chiesta a terminale o da stdin, mai negli argomenti |
 | `verifica/controlla-confine.sh` | passo obbligatorio del rilascio: esce 0 solo se `verifica.stato_confine()` è tutto vero |
 | `verifica/prova-confine.sh` | prova con login veri: app rifiutata, crea-task accettato, storico intero oltre i 200 caratteri |
+| `verifica/prova-fixture-6935.sql`, `verifica/prova-ruoli-6935.sh` | fixture isolato e test ripetibile dei due ruoli, senza URL con password |
 | `verifica/ritira.sql` | da superuser: toglie guardia e trigger su `issues`, i dati restano |
 
 ### Tabelle
