@@ -3987,7 +3987,8 @@ async function listIssueBlockerAttentionMap(
       const issueId = issueIdByExecutionRunId.get(row.id);
       const node = issueId ? nodesById.get(issueId) : null;
       if (!node) continue;
-      if (row.issueId && row.issueId !== node.id) continue;
+      // The run must name this issue; a run without issueId proves nothing.
+      if (row.issueId !== node.id) continue;
       if (!executionAgentMatches(node, row.agentId)) continue;
       activeIssueIds.add(node.id);
     }
@@ -4061,8 +4062,10 @@ async function listIssueBlockerAttentionMap(
       if (!node || activeIssueIds.has(node.id)) continue;
       const live =
         row.status === "deferred_issue_execution"
-          ? isDeferredWakeLiveExecutionPath({
-              wake: { ...row, companyId },
+          ? // Only a live holder counts here: the freshness grace of the
+            // shared criterion would let an orphaned deferred wake cover.
+            isDeferredWakeLiveExecutionPath({
+              wake: { ...row, companyId, createdAt: null },
               issue: node,
               holderRuns,
               now: nowMs,
@@ -4287,7 +4290,16 @@ async function listIssueBlockerAttentionMap(
         sampleStalledBlockerIdentifier: null,
       };
     }
-    if (activeIssueIds.has(node.id)) {
+    const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
+      const blocker = nodesById.get(edge.blockerIssueId);
+      return (
+        blocker?.status !== "done" ||
+        pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
+      );
+    });
+    // Execution counts only on the final link: a run on an intermediate
+    // blocker does not cover a stopped blocker further down the chain.
+    if (downstream.length === 0 && activeIssueIds.has(node.id)) {
       return {
         covered: true,
         stalled: false,
@@ -4336,13 +4348,6 @@ async function listIssueBlockerAttentionMap(
       };
     }
 
-    const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
-      const blocker = nodesById.get(edge.blockerIssueId);
-      return (
-        blocker?.status !== "done" ||
-        pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
-      );
-    });
     if (downstream.length > 0) {
       const nextSeen = new Set(seen);
       nextSeen.add(nodeId);
@@ -4429,19 +4434,21 @@ async function listIssueBlockerAttentionMap(
     if (seen.has(nodeId)) return false;
     const node = nodesById.get(nodeId);
     if (!node || node.companyId !== companyId) return false;
-    if (activeIssueIds.has(node.id)) return true;
+
+    const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
+      const blocker = nodesById.get(edge.blockerIssueId);
+      return (
+        blocker?.status !== "done" ||
+        pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
+      );
+    });
+    if (downstream.length === 0) return activeIssueIds.has(node.id);
 
     const nextSeen = new Set(seen);
     nextSeen.add(nodeId);
-    return (edgesByIssueId.get(node.id) ?? []).some((edge) => {
-      const blocker = nodesById.get(edge.blockerIssueId);
-      if (
-        blocker?.status === "done" &&
-        !pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
-      )
-        return false;
-      return pathHasLiveWork(edge.blockerIssueId, nextSeen);
-    });
+    return downstream.some((edge) =>
+      pathHasLiveWork(edge.blockerIssueId, nextSeen),
+    );
   };
 
   const issueIdForSample = (sample: string | null | undefined) => {

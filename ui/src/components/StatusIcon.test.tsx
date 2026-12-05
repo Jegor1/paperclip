@@ -87,6 +87,30 @@ describe("StatusIcon", () => {
     expect(html).toContain("Blocked · review stalled on PAP-2279");
   });
 
+  it.each([
+    [1, "PAP-2280", "Blocked · explicit wait (person, approval, interaction or recovery) on PAP-2280, no active run"],
+    [1, null, "Blocked · explicit wait (person, approval, interaction or recovery), no active run"],
+    [2, "PAP-2280", "Blocked · 2 blockers on an explicit wait (person, approval, interaction or recovery), no active run"],
+  ])("surfaces explicit-wait blocked copy (%i, %s) on the accessible label", (count, sample, label) => {
+    const html = renderToStaticMarkup(
+      <StatusIcon
+        status="blocked"
+        blockerAttention={{
+          state: "stalled",
+          reason: "explicit_wait",
+          unresolvedBlockerCount: count,
+          coveredBlockerCount: 0,
+          stalledBlockerCount: 0,
+          waitingBlockerCount: count,
+          attentionBlockerCount: 0,
+          sampleBlockerIdentifier: sample,
+          sampleStalledBlockerIdentifier: null,
+        }}
+      />,
+    );
+    expect(html).toContain(label);
+  });
+
   it("uses an accessible native button for the icon-only picker trigger", () => {
     const html = renderToStaticMarkup(<StatusIcon status="todo" onChange={() => {}} />);
     expect(html).toContain('viewBox="0 0 24 24"');

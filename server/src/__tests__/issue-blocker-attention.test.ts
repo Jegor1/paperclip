@@ -272,7 +272,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       });
       await block({ companyId, blockerIssueId: middleId, blockedIssueId: parentId });
       await block({ companyId, blockerIssueId: leafId, blockedIssueId: middleId });
-      return { companyId, agentId, parentId, leafId };
+      return { companyId, agentId, parentId, middleId, leafId };
     }
 
     async function attentionOf(companyId: string, parentId: string) {
@@ -305,6 +305,29 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     it("does not cover a final link with only an orphaned deferred wake", async () => {
       const c = await chain("LVD", { status: "todo" });
       await wake({ ...c, issueId: c.leafId, status: "deferred_issue_execution", ageMs: 11 * 60_000 });
+      expect(await attentionOf(c.companyId, c.parentId)).toMatchObject({ ...notCovered, state: "needs_attention" });
+    });
+
+    it("does not cover a final link with only a recent orphaned deferred wake", async () => {
+      const c = await chain("LVM", { status: "todo" });
+      await wake({ ...c, issueId: c.leafId, status: "deferred_issue_execution", ageMs: 60_000 });
+      expect(await attentionOf(c.companyId, c.parentId)).toMatchObject({ ...notCovered, state: "needs_attention" });
+    });
+
+    it("does not cover a stopped final link through a run on the intermediate link", async () => {
+      const c = await chain("LVN", { status: "todo" });
+      await activeRun({ ...c, issueId: c.middleId, status: "running" });
+      expect(await attentionOf(c.companyId, c.parentId)).toMatchObject({
+        ...notCovered,
+        state: "needs_attention",
+        terminalBlockerIssueId: c.leafId,
+      });
+    });
+
+    it("does not cover with a current run whose context names no issue", async () => {
+      const c = await chain("LVO", { status: "todo" });
+      const runId = await activeRun({ ...c, issueId: c.leafId, status: "queued" });
+      await db.update(heartbeatRuns).set({ contextSnapshot: {} }).where(eq(heartbeatRuns.id, runId));
       expect(await attentionOf(c.companyId, c.parentId)).toMatchObject({ ...notCovered, state: "needs_attention" });
     });
 
@@ -1005,7 +1028,9 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     const rows = await svc.list(companyId, { attention: "blocked" });
     const byId = new Map(rows.map((row) => [row.id, row]));
 
-    expect(byId.has(freshParentId)).toBe(false);
+    // AGE-7106: a deferred wake without a live holder never covers the
+    // chain, however recent it is, so the fresh orphan stays visible.
+    expect(byId.has(freshParentId)).toBe(true);
     expect(byId.get(staleParentId)?.blockedInboxAttention).toMatchObject({
       reason: "blocked_by_assigned_backlog_issue",
       leafIssue: { id: staleLeafId },
