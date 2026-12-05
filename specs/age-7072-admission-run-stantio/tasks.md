@@ -8,6 +8,11 @@
 - [x] T6 Admission legacy in `queue.ts` con cancel vincolato a `queued`.
 - [x] T7 Typecheck e test mirati su agenzia-build.
 
+## Seguito (revisione)
+- [x] T8 Ramo holder già in `executionRunId`: un holder `queued` passa da `decideQueuedRunOwnership`
+  invece del solo confronto con l'assegnatario. Test negativo parametrizzato su entrambi i rami
+  (senza lock e con lock); rosso prima della modifica sul ramo con lock.
+
 ## Analyze
 - Copertura: R1→T3/T4/T6, R2→T1/T6, R3→T2, R4→T6 (predicato di stato, come il blocco esistente),
   R5→T6 (solo `queued`).
