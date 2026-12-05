@@ -18,6 +18,6 @@ CREATE TABLE "quota_window_observations" (
 --> statement-breakpoint
 ALTER TABLE "quota_window_observations" ADD CONSTRAINT "quota_window_observations_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE no action ON UPDATE no action;
 --> statement-breakpoint
-CREATE INDEX "quota_window_observations_company_observed_idx" ON "quota_window_observations" USING btree ("company_id","observed_at");
+CREATE INDEX "quota_window_observations_company_account_observed_idx" ON "quota_window_observations" USING btree ("company_id","account_key","observed_at");
 --> statement-breakpoint
 CREATE UNIQUE INDEX "quota_window_observations_reading_uq" ON "quota_window_observations" USING btree ("company_id","account_key","window_label","observed_at");

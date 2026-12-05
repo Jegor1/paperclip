@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, gte, lte } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, lte } from "drizzle-orm";
 import { quotaWindowObservations, type Db } from "@paperclipai/db";
 import type { QuotaHistory, QuotaHistorySeries, QuotaWindow } from "@paperclipai/shared";
 
@@ -61,16 +61,21 @@ export async function recordQuotaObservations(db: Db, input: QuotaObservationInp
 export async function quotaHistory(db: Db, companyId: string, accounts: QuotaAccountRef[], now = new Date()): Promise<QuotaHistory> {
   const from = new Date(now.getTime() - HISTORY_DAYS * 24 * 60 * 60 * 1000);
   const empty: QuotaHistory = { from: from.toISOString(), to: now.toISOString(), coverage: null, series: [] };
-  const allowed = new Set(accounts.map(account => quotaHistoryAccountKey(companyId, account)));
-  if (!allowed.size) return empty;
-  const rows = await db.select().from(quotaWindowObservations)
-    .where(and(eq(quotaWindowObservations.companyId, companyId), gte(quotaWindowObservations.observedAt, from), lte(quotaWindowObservations.observedAt, now)))
-    .orderBy(asc(quotaWindowObservations.observedAt), asc(quotaWindowObservations.windowLabel));
+  const allowed = [...new Set(accounts.map(account => quotaHistoryAccountKey(companyId, account)))];
+  if (!allowed.length) return empty;
+  // Visibility filter runs in SQL (index company_id, account_key, observed_at): never load other accounts' rows.
+  const t = quotaWindowObservations;
+  const rows = await db.select({
+    provider: t.provider, accountKey: t.accountKey, accountLabel: t.accountLabel, windowLabel: t.windowLabel,
+    usedPercent: t.usedPercent, resetsAt: t.resetsAt, source: t.source, observedAt: t.observedAt,
+  }).from(t)
+    .where(and(eq(t.companyId, companyId), inArray(t.accountKey, allowed), gte(t.observedAt, from), lte(t.observedAt, now)))
+    .orderBy(asc(t.observedAt), asc(t.windowLabel));
   const series = new Map<string, QuotaHistorySeries>();
   let first: Date | null = null;
   let last: Date | null = null;
   for (const row of rows) {
-    if (!allowed.has(row.accountKey) || row.usedPercent == null) continue;
+    if (row.usedPercent == null) continue;
     const key = JSON.stringify([row.provider, row.accountKey, row.windowLabel]);
     let entry = series.get(key);
     if (!entry) {

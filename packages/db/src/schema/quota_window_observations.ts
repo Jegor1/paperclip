@@ -21,7 +21,7 @@ export const quotaWindowObservations = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
-    companyObservedIdx: index("quota_window_observations_company_observed_idx").on(table.companyId, table.observedAt),
+    companyAccountObservedIdx: index("quota_window_observations_company_account_observed_idx").on(table.companyId, table.accountKey, table.observedAt),
     uniqueReading: uniqueIndex("quota_window_observations_reading_uq").on(table.companyId, table.accountKey, table.windowLabel, table.observedAt),
   }),
 );
