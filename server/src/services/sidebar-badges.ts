@@ -3,7 +3,6 @@ import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
 import { isHeartbeatRunVisibleInMine, type SidebarBadges } from "@paperclipai/shared";
 import { boardApprovalQueueCondition } from "../lib/board-approval-queue.js";
-import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
 
