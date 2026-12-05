@@ -50,6 +50,13 @@ interface IssueBaseOptions extends BaseClientOptions {
   match?: string;
 }
 
+interface IssueListOptions extends IssueBaseOptions {
+  parentId?: string;
+  limit?: string;
+  fields?: string;
+  q?: string;
+}
+
 interface IssueCreateOptions extends BaseClientOptions {
   title: string;
   description?: string;
@@ -180,14 +187,35 @@ export function registerIssueCommands(program: Command): void {
       .option("--status <csv>", "Comma-separated statuses")
       .option("--assignee-agent-id <id>", "Filter by assignee agent ID")
       .option("--project-id <id>", "Filter by project ID")
-      .option("--match <text>", "Local text match on identifier/title/description")
-      .action(async (opts: IssueBaseOptions) => {
+      .option("--parent-id <id>", "Filter by parent issue ID (server-side)")
+      .option("--limit <n>", "Maximum number of issues to return (server-side, default 500, max 1000)")
+      .option("--fields <csv>", "Comma-separated issue fields to project (server-side, e.g. identifier,title,status)")
+      .option("--q <text>", "Server-side text search over issues")
+      .option(
+        "--match <text>",
+        "Local text match on identifier/title/description. Also sent to the server as q (unless --q is given) so the search runs server-side; results are then refined locally. Use --limit to widen the server page.",
+      )
+      .action(async (opts: IssueListOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
           const params = new URLSearchParams();
           if (opts.status) params.set("status", opts.status);
           if (opts.assigneeAgentId) params.set("assigneeAgentId", opts.assigneeAgentId);
           if (opts.projectId) params.set("projectId", opts.projectId);
+          if (opts.parentId) params.set("parentId", opts.parentId);
+          if (opts.limit !== undefined) {
+            const limit = parseOptionalInt(opts.limit);
+            if (limit === undefined || !Number.isInteger(limit) || limit <= 0) {
+              throw new Error("--limit must be a positive integer");
+            }
+            params.set("limit", String(limit));
+          }
+          if (opts.fields) params.set("fields", opts.fields);
+          // --match stays a local filter for compatibility, but the search is also
+          // pushed to the server as q (unless --q is given) so matches outside the
+          // server page are found; rows are then refined locally as before.
+          const serverSearch = opts.q ?? opts.match;
+          if (serverSearch) params.set("q", serverSearch);
 
           const query = params.toString();
           const path = `${apiPath`/api/companies/${ctx.companyId}/issues`}${query ? `?${query}` : ""}`;
@@ -205,6 +233,11 @@ export function registerIssueCommands(program: Command): void {
           }
 
           for (const item of filtered) {
+            if (opts.fields) {
+              // The server already projected each row to the requested fields.
+              console.log(formatInlineRecord(item as unknown as Record<string, unknown>));
+              continue;
+            }
             console.log(
               formatInlineRecord({
                 identifier: item.identifier,
