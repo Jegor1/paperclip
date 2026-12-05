@@ -67,6 +67,14 @@ import {
 } from "../services/index.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
+import {
+  assertCancelledWaitCleanupOperator,
+  assertRecordedMeasurement,
+  countCancelledWaits,
+  deleteMeasuredCancelledWaits,
+  exportCancelledWaits,
+  measureCancelledWaits,
+} from "../services/cancelled-deliberate-wait-cleanup.js";
 import type { StorageService } from "../storage/types.js";
 import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
@@ -277,6 +285,53 @@ export interface CompanyRoutesOptions {
 
 export function companyRoutes(db: Db, storage?: StorageService, options?: CompanyRoutesOptions) {
   const router = Router();
+  const cleanupRequestSchema = z.object({
+    measuredAt: z.string().datetime({ offset: true }),
+    expectedCount: z.number().int().positive(),
+  }).strict();
+
+  async function assertCleanupAccess(req: Request) {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const actor = getActorInfo(req);
+    if (actor.actorType !== "agent") throw forbidden("AGE-7038 agent run required");
+    await assertCancelledWaitCleanupOperator(db, { companyId, agentId: actor.agentId, runId: actor.runId });
+    return { companyId, agentId: actor.agentId!, runId: actor.runId! };
+  }
+
+  router.get("/:companyId/maintenance/cancelled-deliberate-waits", async (req, res) => {
+    const actor = await assertCleanupAccess(req);
+    res.json(await measureCancelledWaits(db, actor));
+  });
+
+  router.get("/:companyId/maintenance/cancelled-deliberate-waits/export", async (req, res) => {
+    const { companyId, runId } = await assertCleanupAccess(req);
+    const { measuredAt, expectedCount } = cleanupRequestSchema.parse(req.query);
+    const cutoff = new Date(measuredAt);
+    await assertRecordedMeasurement(db, { companyId, runId, measuredAt: cutoff, expectedCount });
+    const measured = await countCancelledWaits(db, companyId, cutoff);
+    if (measured.total !== expectedCount) throw conflict("Measured set changed; count again before export");
+    res.setHeader("Content-Type", "application/x-ndjson");
+    res.setHeader("Content-Disposition", "attachment; filename=cancelled-deliberate-waits.ndjson");
+    try {
+      for await (const row of exportCancelledWaits(db, companyId, cutoff)) {
+        if (!res.write(`${JSON.stringify(row)}\n`)) await new Promise<void>(resolve => res.once("drain", resolve));
+      }
+      res.end();
+    } catch (error) {
+      res.destroy(error instanceof Error ? error : new Error("Recovery action export failed"));
+    }
+  });
+
+  router.post("/:companyId/maintenance/cancelled-deliberate-waits/delete", async (req, res) => {
+    const actor = await assertCleanupAccess(req);
+    const { measuredAt, expectedCount } = cleanupRequestSchema.parse(req.body);
+    res.json(await deleteMeasuredCancelledWaits(db, {
+      ...actor,
+      measuredAt: new Date(measuredAt),
+      expectedCount,
+    }));
+  });
   const importTransferSpoolRoot =
     options?.importTransferSpoolRoot ?? resolveDefaultImportTransferSpoolRoot();
   const svc = companyService(db, {
