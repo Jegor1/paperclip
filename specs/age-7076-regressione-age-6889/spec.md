@@ -10,8 +10,10 @@ rigiochi l'intera sequenza dell'incidente sui servizi reali.
 ## Requisiti
 - R1. Il test riproduce le quattro transizioni: commento differito durante il run di MD;
   riassegnazione al CIO con stop del run di MD (wake di MD orfana); chiusura del blocco con run del
-  CIO queued e `executionRunId` nullo; PATCH cross-issue che riassegna a MD.
-- R2. Dopo la wake di assegnazione MD ha un run queued, senza risveglio manuale; il run queued del
+  CIO queued e `executionRunId` nullo; PATCH cross-issue che riassegna a MD, eseguita sulla route
+  reale `PATCH /api/issues/:id` con il CIO come attore.
+- R2. Dopo la wake di assegnazione emessa dalla route (`source: assignment`, `mutation: update`)
+  MD ha un run queued con `invocationSource: assignment`, senza risveglio manuale; il run queued del
   CIO è cancellato con `lock_released_on_reassignment` e non diventa holder.
 - R3. `coalescedCount` della wake orfana resta 0: l'admission non fonde la wake di assegnazione.
 - R4. Due passaggi delle reti di recupero (riconciliazione assegnati, ripresa delle code di CIO e MD)
