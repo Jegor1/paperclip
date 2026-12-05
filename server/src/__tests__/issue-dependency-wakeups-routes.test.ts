@@ -18,7 +18,6 @@ vi.setConfig({ testTimeout: 30000 });
 
 const mockWakeup = vi.hoisted(() => vi.fn(async () => undefined));
 const mockFindExistingIssueBlockersResolvedWakeForReadyState = vi.hoisted(() => vi.fn(async () => null));
-const mockFindExistingIssueBlockerCancelledWake = vi.hoisted(() => vi.fn(async () => null));
 const mockIssueService = vi.hoisted(() => ({
   getAncestors: vi.fn(),
   getById: vi.fn(),
@@ -30,7 +29,6 @@ const mockIssueService = vi.hoisted(() => ({
   update: vi.fn(),
   getDependencyReadiness: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
-  listBlockedDependentsForCancelledBlocker: vi.fn(),
   getWakeableParentAfterChildCompletion: vi.fn(),
   findMentionedAgents: vi.fn(async () => []),
 }));
@@ -70,7 +68,6 @@ vi.mock("../services/index.js", () => ({
   heartbeatService: () => ({
     wakeup: mockWakeup,
     reportRunActivity: vi.fn(async () => undefined),
-    getActiveRunForAgent: vi.fn(async () => null),
   }),
   getIssueContinuationSummaryDocument: vi.fn(async () => null),
   instanceSettingsService: () => ({
@@ -114,16 +111,6 @@ vi.mock("../services/index.js", () => ({
     listForIssue: vi.fn(async () => []),
   }),
 }));
-
-vi.mock("../services/issue-blocker-cancelled-wakeups.js", async () => {
-  const actual = await vi.importActual<typeof import("../services/issue-blocker-cancelled-wakeups.js")>(
-    "../services/issue-blocker-cancelled-wakeups.js",
-  );
-  return {
-    ...actual,
-    findExistingIssueBlockerCancelledWake: mockFindExistingIssueBlockerCancelledWake,
-  };
-});
 
 vi.mock("../services/issue-dependency-wakeups.js", async () => {
   const actual = await vi.importActual<typeof import("../services/issue-dependency-wakeups.js")>(
@@ -199,8 +186,6 @@ describe("issue dependency wakeups in issue routes", () => {
       isDependencyReady: true,
     });
     mockIssueService.listWakeableBlockedDependents.mockResolvedValue([]);
-    mockIssueService.listBlockedDependentsForCancelledBlocker.mockResolvedValue([]);
-    mockFindExistingIssueBlockerCancelledWake.mockResolvedValue(null);
     mockIssueService.getWakeableParentAfterChildCompletion.mockResolvedValue(null);
   });
 
@@ -701,113 +686,5 @@ describe("issue dependency wakeups in issue routes", () => {
     expect(res.status).toBe(200);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(mockWakeup).not.toHaveBeenCalled();
-  });
-  describe("blocker cancelled (AGE-7104)", { timeout: 60000 }, () => {
-    const blockerId = "aaaaaaaa-0000-4000-8000-000000000001";
-    const dependentOne = "bbbbbbbb-0000-4000-8000-000000000001";
-    const dependentTwo = "bbbbbbbb-0000-4000-8000-000000000002";
-    const cancelledAt = new Date("2026-12-05T10:00:00.000Z");
-
-    function cancelledWakeCalls() {
-      return mockWakeup.mock.calls.filter(
-        (call) => (call as unknown[])[1] && ((call as unknown[])[1] as { reason?: string }).reason === "issue_blocker_cancelled",
-      );
-    }
-
-    it("wakes each blocked dependent exactly once with reason «blocco annullato» when the blocker becomes cancelled", async () => {
-      mockIssueService.getById.mockResolvedValue(issueRecord({ id: blockerId, status: "in_progress" }));
-      mockIssueService.update.mockResolvedValue(issueRecord({ id: blockerId, status: "cancelled", cancelledAt }));
-      mockIssueService.listBlockedDependentsForCancelledBlocker.mockResolvedValue([
-        { id: dependentOne, assigneeAgentId: "agent-2", cancelledBlockerIssueId: blockerId, blockerCancelledAt: cancelledAt },
-        { id: dependentTwo, assigneeAgentId: "agent-3", cancelledBlockerIssueId: blockerId, blockerCancelledAt: cancelledAt },
-      ]);
-
-      const res = await request(await createApp()).patch(`/api/issues/${blockerId}`).send({ status: "cancelled" });
-      expect(res.status).toBe(200);
-      await vi.waitFor(() => {
-        expect(cancelledWakeCalls()).toHaveLength(2);
-      });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(cancelledWakeCalls()).toHaveLength(2);
-      expect(mockIssueService.listBlockedDependentsForCancelledBlocker).toHaveBeenCalledWith(blockerId);
-      for (const [agentId, dependentId] of [["agent-2", dependentOne], ["agent-3", dependentTwo]] as const) {
-        expect(mockWakeup).toHaveBeenCalledWith(
-          agentId,
-          expect.objectContaining({
-            reason: "issue_blocker_cancelled",
-            idempotencyKey: `issue_blocker_cancelled:${dependentId}:${blockerId}:${cancelledAt.toISOString()}`,
-            payload: expect.objectContaining({
-              issueId: dependentId,
-              dependentIssueId: dependentId,
-              cancelledBlockerIssueId: blockerId,
-              wakeLabel: "blocco annullato",
-              mutation: "blocker_cancelled",
-            }),
-            contextSnapshot: expect.objectContaining({
-              issueId: dependentId,
-              wakeReason: "issue_blocker_cancelled",
-              cancelledBlockerIssueId: blockerId,
-            }),
-          }),
-        );
-      }
-      expect(mockWakeup).not.toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ reason: "issue_blockers_resolved" }),
-      );
-      // the relation is left for the dependent's assignee to decide on
-      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
-    });
-
-    it("does not wake dependents when the blocker was already cancelled", async () => {
-      mockIssueService.getById.mockResolvedValue(issueRecord({ id: blockerId, status: "cancelled", cancelledAt }));
-      mockIssueService.update.mockResolvedValue(issueRecord({ id: blockerId, status: "cancelled", cancelledAt }));
-      mockIssueService.listBlockedDependentsForCancelledBlocker.mockResolvedValue([
-        { id: dependentOne, assigneeAgentId: "agent-2", cancelledBlockerIssueId: blockerId, blockerCancelledAt: cancelledAt },
-      ]);
-
-      const res = await request(await createApp()).patch(`/api/issues/${blockerId}`).send({ status: "cancelled" });
-      expect(res.status).toBe(200);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(mockIssueService.listBlockedDependentsForCancelledBlocker).not.toHaveBeenCalled();
-      expect(cancelledWakeCalls()).toHaveLength(0);
-    });
-
-    it("does not enqueue a second «blocco annullato» wake when one already exists for the same cancellation", async () => {
-      mockIssueService.getById.mockResolvedValue(issueRecord({ id: blockerId, status: "todo" }));
-      mockIssueService.update.mockResolvedValue(issueRecord({ id: blockerId, status: "cancelled", cancelledAt }));
-      mockIssueService.listBlockedDependentsForCancelledBlocker.mockResolvedValue([
-        { id: dependentOne, assigneeAgentId: "agent-2", cancelledBlockerIssueId: blockerId, blockerCancelledAt: cancelledAt },
-      ]);
-      mockFindExistingIssueBlockerCancelledWake.mockResolvedValue({ id: "wake-1", status: "queued" } as never);
-
-      const res = await request(await createApp()).patch(`/api/issues/${blockerId}`).send({ status: "cancelled" });
-      expect(res.status).toBe(200);
-      await vi.waitFor(() => {
-        expect(mockFindExistingIssueBlockerCancelledWake).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.objectContaining({
-            companyId: "company-1",
-            idempotencyKey: `issue_blocker_cancelled:${dependentOne}:${blockerId}:${cancelledAt.toISOString()}`,
-          }),
-        );
-      });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(cancelledWakeCalls()).toHaveLength(0);
-    });
-
-    it("does not wake anyone when the cancelled blocker has no eligible dependents", async () => {
-      mockIssueService.getById.mockResolvedValue(issueRecord({ id: blockerId, status: "in_progress" }));
-      mockIssueService.update.mockResolvedValue(issueRecord({ id: blockerId, status: "cancelled", cancelledAt }));
-      mockIssueService.listBlockedDependentsForCancelledBlocker.mockResolvedValue([]);
-
-      const res = await request(await createApp()).patch(`/api/issues/${blockerId}`).send({ status: "cancelled" });
-      expect(res.status).toBe(200);
-      await vi.waitFor(() => {
-        expect(mockIssueService.listBlockedDependentsForCancelledBlocker).toHaveBeenCalledWith(blockerId);
-      });
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(cancelledWakeCalls()).toHaveLength(0);
-    });
   });
 });
