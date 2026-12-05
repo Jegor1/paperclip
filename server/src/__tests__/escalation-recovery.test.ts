@@ -29,9 +29,9 @@ describe("classifyEscalation (AGE-6911)", () => {
     expect(classifyEscalation({ ...base, ownerType: "agent", lastSystemComment: null, succeededAfter: true })).toBeNull();
     expect(classifyEscalation({ ...base, cause: "configuration_incomplete", lastSystemComment: null, succeededAfter: true })).toBeNull();
   });
-  it("waits nothing for a stale action and once; 10/30/120 min for a retried run", () => {
-    expect(escalationRetryDelayMs("stale_after_success", 0)).toBe(0);
-    expect(escalationRetryLimit("stale_after_success")).toBe(1);
+  it("waits nothing for the first stale restart, then 10/30 min; 10/30/120 min for a retried run", () => {
+    expect([0, 1, 2].map((n) => escalationRetryDelayMs("stale_after_success", n))).toEqual([0, 10 * MIN, 30 * MIN]);
+    expect(escalationRetryLimit("stale_after_success")).toBe(3);
     expect([0, 1, 2].map((n) => escalationRetryDelayMs("retried_run", n))).toEqual([10 * MIN, 30 * MIN, 120 * MIN]);
   });
 });

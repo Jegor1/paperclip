@@ -23,6 +23,13 @@ import { escalationRecoveryService } from "../services/recovery/escalation-recov
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
+describe("recovery gaps wiring", () => {
+  it("runs in the periodic pass and at startup, each time with a catch", () => {
+    const source = readFileSync(fileURLToPath(new URL("../index.ts", import.meta.url)), "utf8");
+    expect(source.match(/heartbeat\.reconcileRecoveryGaps\(\)\.catch/g) ?? []).toHaveLength(2);
+  });
+});
+
 describe("escalation recovery wiring", () => {
   it("runs in the periodic pass and at startup, each time with a catch", () => {
     const source = readFileSync(fileURLToPath(new URL("../index.ts", import.meta.url)), "utf8");
