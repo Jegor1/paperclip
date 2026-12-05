@@ -98,6 +98,7 @@ import { budgetService } from "../budgets.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import {
+  LEGACY_RECOVERY_CAUSE,
   legacyExecutionNeedsReconciliationWithEvidence,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
@@ -1216,6 +1217,27 @@ export function recoveryService(
     ]);
 
     return Boolean(run || deferredWake || nativeRecovery);
+  }
+
+  /** A durable hold (any status) already owns the uncertain outcome of this run. */
+  async function hasLegacyExecutionHold(
+    companyId: string,
+    issueId: string,
+    runId: string,
+  ) {
+    return db
+      .select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.sourceIssueId, issueId),
+          eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+          eq(issueRecoveryActions.fingerprint, `legacy-execution:${runId}`),
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
   }
 
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
@@ -4775,14 +4797,29 @@ export function recoveryService(
             ),
           );
         if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
-          await terminalizeLegacyExecution({
+          // AGE-7221: escalation counts only a hold this pass persisted. A hold
+          // already settled for this run is left alone: rewriting the run would
+          // re-notify its status without creating a path, and the uncertain
+          // provider outcome must never be replayed from here.
+          if (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id)) {
+            result.skipped += 1;
+            continue;
+          }
+          const terminalized = await terminalizeLegacyExecution({
             db,
             run: source,
             status: source.status,
             fromStatuses: [source.status],
           });
-          result.escalated += 1;
-          result.issueIds.push(issue.id);
+          if (
+            terminalized &&
+            (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id))
+          ) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
           continue;
         }
       }
