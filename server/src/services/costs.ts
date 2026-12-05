@@ -633,6 +633,8 @@ export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           eq(costEvents.companyId, companyId),
           inArray(costEvents.billingType, [...SUBSCRIPTION_BILLING_TYPES]),
           inArray(costEvents.provider, [...SUBSCRIPTION_TREND_PROVIDERS]),
+          // Trend of runs: events not attached to a heartbeat run are excluded.
+          isNotNull(costEvents.heartbeatRunId),
           gte(costEvents.occurredAt, from),
           lte(costEvents.occurredAt, now),
         ))

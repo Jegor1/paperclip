@@ -11,7 +11,7 @@ Requisiti:
    `subscription_included|subscription_overage` e provider `anthropic|openai`; escluse `metered_api`,
    `unknown`, altri provider e altre aziende.
 3. R3 — Per giorno e provider: `inputTokens` (input ordinario, stessa normalizzazione di `byProvider`),
-   `cachedInputTokens`, `outputTokens`, `runCount` (run distinti `heartbeat_run_id`).
+   `cachedInputTokens`, `outputTokens`, `runCount` (run distinti `heartbeat_run_id`). Gli eventi senza `heartbeat_run_id` sono esclusi (trend dei run, rilievo QA).
 4. R4 — Solo board con accesso all'azienda e permesso di lettura costi: agente → 403,
    azienda non propria → 403, visibilità costi negata → 403.
 5. R5 — Nessuna lettura di credenziali, nessuna scrittura/cancellazione/retention; `quota-windows`
