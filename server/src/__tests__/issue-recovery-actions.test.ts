@@ -244,6 +244,104 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   }
 
+  it.each([
+    ["B: old human-owned wait", { assigneeAgentId: null, assigneeUserId: "waiting-user" }],
+    ["F: old review without participant", { assigneeAgentId: null, assigneeUserId: null }],
+  ])("creates one agent-owned verification for %s", async (_label, assignment) => {
+    const { companyId, coderId, managerId, sourceIssueId } = await seedCompany();
+    await db.update(issues).set({
+      status: "in_review",
+      createdByAgentId: coderId,
+      ...assignment,
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }).where(eq(issues.id, sourceIssueId));
+
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+    await recovery.reconcileStrandedAssignedIssues();
+    const verification = await db.select().from(issues).where(and(
+      eq(issues.companyId, companyId),
+      eq(issues.originKind, "stranded_issue_recovery"),
+      eq(issues.originId, sourceIssueId),
+    ));
+    expect(verification).toHaveLength(1);
+    expect(verification[0]).toMatchObject({ assigneeAgentId: managerId, status: "todo" });
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
+      reason: "stale_review_wait_verification",
+      payload: expect.objectContaining({ issueId: verification[0]!.id, sourceIssueId }),
+    }));
+    const [source] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(source).toMatchObject({ status: "in_review", ...assignment });
+    expect(await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
+      eq(issueRecoveryActions.ownerType, "board"),
+    ))).toHaveLength(0);
+  });
+
+  it("keeps one verification for the same episode after closure, then resets on source change", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null,
+      createdByAgentId: coderId, updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }).where(eq(issues.id, sourceIssueId));
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+    await Promise.all([recovery.reconcileStrandedAssignedIssues(), recovery.reconcileStrandedAssignedIssues()]);
+    let checks = await db.select().from(issues).where(and(
+      eq(issues.companyId, companyId), eq(issues.originKind, "stranded_issue_recovery"),
+      eq(issues.originId, sourceIssueId),
+    ));
+    expect(checks).toHaveLength(1);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, checks[0]!.id));
+    await recovery.reconcileStrandedAssignedIssues();
+    checks = await db.select().from(issues).where(eq(issues.originId, sourceIssueId));
+    expect(checks).toHaveLength(1);
+
+    await db.update(issues).set({ statusVersion: 1, updatedAt: new Date("2026-02-01T00:00:00.000Z") })
+      .where(eq(issues.id, sourceIssueId));
+    await recovery.reconcileStrandedAssignedIssues();
+    checks = await db.select().from(issues).where(eq(issues.originId, sourceIssueId));
+    expect(checks).toHaveLength(2);
+    expect(new Set(checks.map(check => check.originFingerprint)).size).toBe(2);
+  });
+
+  it("does not disturb a recent human input or a valid pending review interaction", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null,
+      assigneeUserId: "waiting-user", createdByAgentId: coderId,
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }).where(eq(issues.id, sourceIssueId));
+    await db.insert(issueComments).values({ companyId, issueId: sourceIssueId,
+      body: "I will provide the requested answer shortly.", authorType: "user", authorUserId: "waiting-user",
+    });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(await db.select().from(issues).where(eq(issues.originId, sourceIssueId))).toHaveLength(0);
+
+    await db.update(issues).set({ assigneeUserId: null }).where(eq(issues.id, sourceIssueId));
+    await db.insert(issueThreadInteractions).values({
+      companyId, issueId: sourceIssueId, kind: "ask_user_questions", status: "pending",
+      payload: { version: 1, questions: [{ id: "detail", prompt: "What should happen next?" }] },
+    });
+    await db.update(issueComments).set({ updatedAt: new Date("2026-01-01T00:00:00.000Z") })
+      .where(eq(issueComments.issueId, sourceIssueId));
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(await db.select().from(issues).where(eq(issues.originId, sourceIssueId))).toHaveLength(0);
+  });
+
+  it("leaves an old review visible without creating board work when no responsible agent is invokable", async () => {
+    const { companyId, coderId, managerId, sourceIssueId } = await seedCompany();
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null,
+      createdByAgentId: coderId, updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }).where(eq(issues.id, sourceIssueId));
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, coderId));
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, managerId));
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) })
+      .reconcileStrandedAssignedIssues();
+    expect(result.reviewWaitsUnroutable).toBe(1);
+    expect(await db.select().from(issues).where(eq(issues.originId, sourceIssueId))).toHaveLength(0);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, sourceIssueId))).toHaveLength(0);
+  });
+
   function createApp(
     actor: any = { type: "board", source: "local_implicit" },
     opts: Parameters<typeof issueRoutes>[2] = {},
