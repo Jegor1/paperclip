@@ -5282,6 +5282,20 @@ export function recoveryService(
         (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id))?.ownerType !== "board" &&
         !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)),
       );
+      // A pending interaction owns the wait: neither the legacy continuation
+      // nor the board escalation may act while it is open.
+      if (
+        legacyOwner &&
+        legacyOwner.companyId === issue.companyId &&
+        !legacyOwnerUninvokable &&
+        !isAgentAwaitingSetup(legacyOwner) &&
+        legacyOwner.status !== "paused" &&
+        !(await isAgentInvokable(legacyOwner)) &&
+        (await hasPendingWakeInteraction(issue.companyId, issue.id))
+      ) {
+        result.skipped += 1;
+        continue;
+      }
       if (latestRun?.status === "succeeded" && issue.status !== "in_review" && !legacyOwnerUninvokable) {
         const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
         if (source?.runtimeMode !== "native") {
