@@ -25,6 +25,7 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectA
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
+import { assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -2709,7 +2710,7 @@ export async function runWorkspaceIsFinalized(
   return heartbeatRunIsTerminalOrMissing(dbOrTx, runId);
 }
 
-async function listIssueDependencyReadinessMap(
+export async function listIssueDependencyReadinessMap(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
   issueIds: string[],
@@ -5778,6 +5779,7 @@ async function listIssueBlockedInboxAttentionMap(
             )`,
             agentId: agentWakeupRequests.agentId,
             status: agentWakeupRequests.status,
+            createdAt: agentWakeupRequests.createdAt,
           })
           .from(agentWakeupRequests)
           .where(
@@ -5973,12 +5975,14 @@ async function listIssueBlockedInboxAttentionMap(
         issueId: string | null;
         agentId: string | null;
         status: string;
+        createdAt?: Date | null;
       }>),
       ...(scheduledRetryRows as Array<{
         companyId: string;
         issueId: string | null;
         agentId: string | null;
         status: string;
+        createdAt?: Date | null;
       }>),
     ].flatMap((row) =>
       row.issueId
@@ -5988,6 +5992,7 @@ async function listIssueBlockedInboxAttentionMap(
               issueId: row.issueId,
               agentId: row.agentId,
               status: row.status,
+              createdAt: row.createdAt ?? null,
             },
           ]
         : [],
@@ -10089,6 +10094,12 @@ export function issueService(db: Db) {
         onDeduplicated,
         ...issueData
       } = data;
+      // Verifica obbligatoria (AGE-5163): un task creato da un agente deve avere la sezione «## Verifica».
+      assertVerificaOnCreate({
+        createdByAgentId: issueData.createdByAgentId,
+        description: issueData.description,
+        originKind: issueData.originKind,
+      });
       const explicitTitle = issueData.title?.trim();
       const provisionalTitle = issueData.description
         ? provisionalTitleFromDescription(issueData.description)
@@ -11041,6 +11052,9 @@ export function issueService(db: Db) {
         .where(idPredicate)
         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
       if (!existing) return null;
+      // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
+      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      // AGE-5208: il vincolo «verifica prima del lavoro» è solo su done: qui non si blocca (faceva fallire i giri).
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
       }
@@ -12002,11 +12016,20 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
     ) => {
       const issueCompany = await db
-        .select({ companyId: issues.companyId })
+        .select({
+          companyId: issues.companyId,
+          description: issues.description,
+          createdAt: issues.createdAt,
+          originKind: issues.originKind,
+          identifier: issues.identifier,
+        })
         .from(issues)
         .where(eq(issues.id, id))
         .then((rows) => rows[0] ?? null);
       if (!issueCompany) throw notFound("Issue not found");
+      // AGE-5208: niente blocco al checkout. Un task arrivato senza verifica deve poter essere preso
+      // dall'agente proprio per scrivergliela; rifiutarlo qui faceva fallire il giro in setup
+      // (agente in errore, task bloccato). Il vincolo resta su done (assertVerificaOnUpdate).
       await assertAssignableAgent(db, issueCompany.companyId, agentId, {
         kind: "work",
       });

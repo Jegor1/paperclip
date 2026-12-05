@@ -99,8 +99,9 @@ export function executionBlockerPredicate() {
     not(preDispatchExecutionWaitRecoveryActionPredicate()),
     or(unreconciledNativeExportPredicate(), and(
       inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
-      or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
+      // Literal statuses keep the partial index usable under cached plans.
+      sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+        or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked')`,
     )),
   );
 }

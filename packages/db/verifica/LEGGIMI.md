@@ -1,0 +1,88 @@
+# Verifica separata (AGE-5947, AGE-5536)
+
+La Verifica di un task non sta più solo nella descrizione: la copia che conta è in `verifica.issue_verifiche`,
+e la scrive solo la sessione Postgres `paperclip_crea_task`.
+
+## Cosa c'è
+
+| oggetto | cosa fa |
+|---|---|
+| `src/migrations/0418_issue_verifica_separata.sql` | schema `verifica`, tabelle, trigger, copia delle Verifiche dei task aperti, elenco da ricontrollare |
+| `verifica/irrigidisci.sql` | da superuser, una volta: proprietario senza login, login `paperclip_crea_task`, permessi, guardia sui trigger, `verifica.stato_confine()` |
+| `verifica/password-crea-task.sh` | da root sulla macchina di crea-task: mette la password del login, chiesta a terminale o da stdin, mai negli argomenti |
+| `verifica/controlla-confine.sh` | passo obbligatorio del rilascio: esce 0 solo se `verifica.stato_confine()` è tutto vero |
+| `verifica/prova-confine.sh` | prova con login veri: app rifiutata, crea-task accettato, storico intero oltre i 200 caratteri |
+| `verifica/ritira.sql` | da superuser: toglie guardia e trigger su `issues`, i dati restano |
+
+### Tabelle
+
+- `verifica.issue_verifiche`: `issue_id` (chiave), `company_id`, `testo`, `versione`, `origine`
+  (`crea-task`, `modifica-approvata`, `migrazione-0335`), `scritta_per_agente_id`, `scritta_per_utente_id`,
+  `scritta_da_db`, `scritta_il`, `aggiornata_da_db`, `aggiornata_il`, `approvazione_id`.
+- `verifica.revisioni`: una riga per ogni INSERT o UPDATE di descrizione (`campo = 'descrizione'`) e Verifica
+  (`campo = 'verifica'`), con `prima` e `dopo` interi, `db_session_user`, `db_current_user`, `txid`,
+  `registrata_il`. Solo in aggiunta: UPDATE, DELETE e TRUNCATE rifiutati.
+  `attore_dichiarato` viene da `SET LOCAL paperclip.attore = '<agente o utente>'`: è un'indicazione del server,
+  il chiamante la può scrivere, quindi non vale come prova d'identità. L'identità certa è `db_session_user`.
+- `verifica.da_ricontrollare`: task aperti alla migrazione con descrizione cambiata dopo la creazione
+  (`dettagli.modifiche`: chi e quando dall'activity_log, `modificata_da_altri`), più sezioni Verifica, Verifica
+  vuota. Chi abbia cambiato la Verifica non si ricava: lo storico vecchio tiene 200 caratteri.
+
+### Il confine
+
+- Il trigger `issue_verifiche_scrittura` accetta INSERT e UPDATE solo se `session_user = 'paperclip_crea_task'`.
+  `session_user` non cambia con `SET ROLE` né con variabili di sessione; solo un superuser può cambiarlo.
+- DELETE della Verifica: rifiutato a tutti. `issue_id` e `company_id` non si cambiano.
+- Dopo `irrigidisci.sql` le tabelle sono di `paperclip_verifica_owner` (senza login): l'app ha solo SELECT;
+  la guardia `verifica_guardia_trigger` annulla ogni DDL che toglie, disattiva o mette in replica i trigger.
+- Il confine regge solo se il ruolo dell'app non è superuser né ha CREATEROLE o BYPASSRLS.
+  `SELECT * FROM verifica.stato_confine(session_user)` lo dice riga per riga.
+
+## Contratto per il subtask API/UI
+
+1. Lettura: `SELECT testo, versione, scritta_il, aggiornata_il FROM verifica.issue_verifiche WHERE issue_id = $1`,
+   con la connessione normale dell'app. Se non c'è la riga, il task non ha Verifica.
+2. Scrittura: solo dal servizio crea-task, con la sua connessione (`paperclip_crea_task`). INSERT alla creazione
+   del task; UPDATE solo con una richiesta di modifica approvata (`origine = 'modifica-approvata'`,
+   `approvazione_id`). Il servizio mette `scritta_per_agente_id` / `scritta_per_utente_id`.
+3. Ogni scrittura dell'app sulla Verifica dà errore `42501` (`insufficient_privilege`): l'API lo trasforma in 403
+   e lo registra come tentativo.
+4. Le chiusure (`PROVA n`) contano le condizioni da `verifica.issue_verifiche.testo`, non dalla descrizione.
+5. La sezione `## Verifica` nella descrizione resta finché l'API non legge dalla tabella; poi una migrazione
+   successiva la toglie dalla descrizione (il testo intero resta in `verifica.revisioni`).
+6. Prima di ogni UPDATE della descrizione il server fa `SET LOCAL paperclip.attore = '<id>'` nella stessa
+   transazione, così lo storico porta anche l'agente.
+
+## La credenziale di crea-task
+
+Gli agenti girano come utente `agenzia` e leggono tutto quello che legge lui, `config.json` di Paperclip
+compreso. La password di `paperclip_crea_task` quindi non va in nessun file leggibile da `agenzia`: sta solo
+nel servizio crea-task, su un'altra macchina o in un container con il segreto di root, e gli agenti lo chiamano
+con il loro token.
+
+`irrigidisci.sql` crea il login senza password: finché non c'è, nessuno entra come `paperclip_crea_task`.
+La password la mette `password-crea-task.sh`, lanciato da root sulla macchina di crea-task:
+
+```
+PGHOST=<db> PGPORT=<porta> PGUSER=<superuser> PGDATABASE=<db> ./password-crea-task.sh
+```
+
+La connessione da superuser viene da `~/.pgpass` di root (o `PGSERVICE`), non da URL o `PGPASSWORD`: lo script
+rifiuta argomenti, `PGPASSWORD` e `DATABASE_URL`. La password si scrive alla richiesta senza vederla (o arriva
+da stdin, per esempio da un file di root: `./password-crea-task.sh < /run/secrets/crea-task`); `\password` di
+psql la trasforma in hash SCRAM prima di mandarla, così nel DB e nei log del server non c'è il testo in chiaro.
+Non usare mai `ALTER ROLE … PASSWORD '…'` né `psql -v …=<segreto>`: finiscono negli argomenti dei processi,
+nella cronologia della shell e con `log_statement` nei log.
+
+## Messa in produzione (Merge & Deploy, IT)
+
+1. Copia del DB, poi la migrazione col rilascio. È SQL puro: nel ramo `develop` precedente era la 0335,
+   dopo l'integrazione con `master` è la 0418; sulla linea 2026.1117 è la 0452. Provate la migrazione
+   della linea da rilasciare sulla copia del DB.
+2. Da superuser: `irrigidisci.sql -v app_role=<ruolo dell'app>`. Se il ruolo dell'app è superuser serve prima
+   un altro superuser per l'amministrazione, poi `-v declassa_app=1`.
+3. Sulla macchina di crea-task, da root: `password-crea-task.sh`.
+4. **Passo obbligatorio**: `controlla-confine.sh` con la connessione dell'app. Se non esce 0 il rilascio si
+   ferma: la sola migrazione lascia l'app proprietaria delle tabelle e il confine aperto. Il risultato (le righe
+   stampate) va nel task del rilascio.
+5. Ritiro: `ritira.sql` e il codice di prima; nessun dato perso.

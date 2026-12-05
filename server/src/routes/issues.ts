@@ -5,6 +5,9 @@ import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-noti
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
 import { parseObject } from "../adapters/utils.js";
+import { registerIssueVerificationRoutes } from "./issue-verification.js";
+import { assertCancelReason, assertClosingProofs } from "../services/issue-verification.js";
+import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import { listIssueSummaries } from "../services/issue-summaries.js";
@@ -2879,6 +2882,39 @@ class AutoApprovalIssueMissingError extends Error {
     super("Issue not found during auto-approval transaction");
     this.name = "AutoApprovalIssueMissingError";
   }
+}
+
+// Query parameters the company issue list understands. Agents that guess a
+// name (page_size, statuses, created_after…) used to get the default 500 rows
+// of every status back silently, and then filtered them in the model context.
+const ISSUE_LIST_QUERY_KEYS = new Set([
+  "afterId", "assigneeAgentId", "assigneeUserId", "attention", "createdFromIssueId", "descendantOf",
+  "excludeRoutineExecutions", "executionWorkspaceId", "fields", "hasPlanDocument", "inboxArchivedByUserId",
+  "includeBlockedBy", "includeBlockedInboxAttention", "includeLiveDescendantSummary", "includePluginOperations",
+  "includeRoutineExecutions", "labelId", "limit", "offset", "originId", "originKind", "originKindPrefix",
+  "parentId", "parentIssueId", "participantAgentId", "projectId", "q", "sortDir", "sortField", "status",
+  "touchedByUserId", "unreadForUserId", "updatedSince", "view", "workspaceId",
+]);
+const ISSUE_LIST_FIELD_NAME = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
+
+/** `fields=identifier,title,status` keeps only those keys on each row. */
+function parseIssueListFields(raw: unknown): string[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") return null;
+  const fields = [...new Set(raw.split(",").map((field) => field.trim()).filter(Boolean))];
+  if (fields.length === 0 || fields.length > 64 || fields.some((field) => !ISSUE_LIST_FIELD_NAME.test(field))) return null;
+  return fields;
+}
+
+function projectIssueListRows(rows: unknown, fields: string[] | undefined) {
+  if (!fields || !Array.isArray(rows)) return rows;
+  return rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (const field of fields) {
+      if (row && typeof row === "object" && Object.hasOwn(row, field)) out[field] = (row as Record<string, unknown>)[field];
+    }
+    return out;
+  });
 }
 
 function toCompactIssue(issue: any): CompactIssue {
@@ -8392,6 +8428,25 @@ export function issueRoutes(
       });
       return;
     }
+    if (req.actor.type === "agent") {
+      const unknownFilters = Object.keys(req.query).filter((key) => !ISSUE_LIST_QUERY_KEYS.has(key));
+      if (unknownFilters.length > 0) {
+        res.status(400).json({
+          error: `Unknown issue-list parameter(s): ${unknownFilters.join(", ")}. ` +
+            "Filter on the server instead of reading the whole list, e.g. " +
+            "?status=todo,in_progress&assigneeAgentId=<id>&limit=50&fields=identifier,title,status",
+          supportedParameters: [...ISSUE_LIST_QUERY_KEYS].sort(),
+        });
+        return;
+      }
+    }
+    const listFields = parseIssueListFields(req.query.fields);
+    if (listFields === null) {
+      res.status(400).json({
+        error: "fields must be a comma-separated list of issue property names (e.g. identifier,title,status)",
+      });
+      return;
+    }
     const assigneeUserFilterRaw = req.query.assigneeUserId as
       string | undefined;
     const touchedByUserFilterRaw = req.query.touchedByUserId as
@@ -8782,10 +8837,14 @@ export function issueRoutes(
 
     if (coordinated.response.kind === "compact") {
       res.setHeader("Cache-Control", coordinated.response.cacheControl);
-      res.setHeader("ETag", coordinated.response.etag);
+      // A projected body is a different representation of the same rows.
+      const listEtag = listFields && coordinated.response.etag.endsWith('"')
+        ? `${coordinated.response.etag.slice(0, -1)}.f-${createHash("sha256").update(listFields.join(",")).digest("hex").slice(0, 12)}"`
+        : coordinated.response.etag;
+      res.setHeader("ETag", listEtag);
       const etagMatched = requestMatchesEtag(
         req.header("if-none-match"),
-        coordinated.response.etag,
+        listEtag,
       );
       logIssueListRequest({
         req,
@@ -8804,7 +8863,7 @@ export function issueRoutes(
         res.status(304).end();
         return;
       }
-      res.json(coordinated.response.body);
+      res.json(projectIssueListRows(coordinated.response.body, listFields));
       return;
     }
 
@@ -8819,7 +8878,7 @@ export function issueRoutes(
       etagOutcome: "none",
       identicalInFlightCount: coordinated.identicalInFlightCount,
     });
-    res.json(coordinated.response.body);
+    res.json(projectIssueListRows(coordinated.response.body, listFields));
   });
 
   router.get("/companies/:companyId/issues/count", async (req, res) => {
@@ -11108,6 +11167,18 @@ export function issueRoutes(
       res.status(result.created ? 201 : 200).json(doc);
     },
   );
+
+  registerIssueVerificationRoutes(router, {
+    db,
+    getIssue: (id) => svc.getById(id) as any,
+    getAccessibleResource: getAccessibleResource as any,
+    assertReadAllowed: (req, res, issue) => assertIssueReadAllowed(req, res, issue as any),
+    assertMutationAllowed: (req, res, issue) => assertAgentIssueMutationAllowed(req, res, issue as any, { allowVisibleIssueWrite: true }),
+    applyDescription: (issueId, description, actor) =>
+      svc.update(issueId, { description, actorAgentId: actor.agentId ?? null, actorUserId: actor.userId ?? null }),
+    addComment: (issueId, body, actor) => svc.addComment(issueId, body, actor),
+    wakeup: (agentId, options) => heartbeat.wakeup(agentId, options as any),
+  });
 
   router.post("/issues/:id/documents/:key/lock", async (req, res) => {
     const id = req.params.id as string;
@@ -13933,6 +14004,25 @@ export function issueRoutes(
           : issueWriteAuthorizationReason(req, true);
 
       const actor = getActorInfo(req);
+      if (
+        ((req.body.status === "done" && existing.status !== "done") ||
+          (req.body.status === "cancelled" && existing.status !== "cancelled")) &&
+        req.actor.type !== "board"
+      ) {
+        // prova di chiusura (AGE-5163) e motivo di annullamento (AGE-5208): nel commento di questa richiesta, o nell'ultimo commento di chi chiude
+        let closingBody: string | null = typeof req.body.comment === "string" ? req.body.comment : null;
+        if (!closingBody && actor.agentId) {
+          const recent = await db
+            .select({ body: issueComments.body })
+            .from(issueComments)
+            .where(and(eq(issueComments.issueId, existing.id), eq(issueComments.authorAgentId, actor.agentId)))
+            .orderBy(desc(issueComments.createdAt))
+            .limit(1);
+          closingBody = recent[0]?.body ?? null;
+        }
+        if (req.body.status === "done") assertClosingProofs(existing, closingBody);
+        else assertCancelReason(existing, closingBody);
+      }
       const isClosed = isClosedIssueStatus(existing.status);
       const isBlocked = existing.status === "blocked";
       const normalizedAssigneeAgentId =
@@ -16092,6 +16182,56 @@ export function issueRoutes(
                 childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
               },
             });
+          }
+        }
+
+        if (becameTerminal) {
+          // Catena autonoma (AGE-5208): chi aspettava questo task, e il padre, riprende subito.
+          try {
+            const targets = await listChainTargets(db, {
+              id: issue.id,
+              companyId: issue.companyId,
+              parentId: issue.parentId ?? null,
+            });
+            const statuses = await agentStatuses(
+              db,
+              targets.map((t) => t.assigneeAgentId).filter((x): x is string => !!x),
+            );
+            const toWake = await resumeChain({
+              closed: { id: issue.id, identifier: issue.identifier ?? null, status: issue.status },
+              onError: (failedId, err) => logger.warn({ err, issueId: failedId }, "chain resume failed for one task"),
+              targets,
+              agentStatus: async (agentId) => statuses.get(agentId) ?? null,
+              addComment: (issueId, body) =>
+                svc.addComment(issueId, body, {}, { authorType: "system" }),
+            });
+            for (const w of toWake) {
+              if (wakeups.has(`${w.agentId}:${w.issueId}`)) continue;
+              addWakeup(w.agentId, {
+                source: "automation",
+                triggerDetail: "system",
+                reason: "issue_commented",
+                payload: {
+                  issueId: w.issueId,
+                  ...(w.commentId ? { commentId: w.commentId } : {}),
+                  mutation: "chain_resume",
+                },
+                requestedByActorType: "system",
+                requestedByActorId: "issue_chain_resume",
+                contextSnapshot: {
+                  issueId: w.issueId,
+                  taskId: w.issueId,
+                  ...(w.commentId ? { commentId: w.commentId, wakeCommentId: w.commentId } : {}),
+                  source: "issue.chain_resume",
+                  wakeReason: "issue_commented",
+                  closedIssueId: issue.id,
+                  closedIssueStatus: issue.status,
+                  chainRole: w.motivo,
+                },
+              });
+            }
+          } catch (err) {
+            logger.warn({ err, issueId: issue.id }, "chain resume after issue close failed");
           }
         }
 

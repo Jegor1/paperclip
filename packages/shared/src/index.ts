@@ -2853,6 +2853,7 @@ export { prepareWorkspaceRepositorySchema, type PrepareWorkspaceRepository } fro
 export * from "./muse-protocol.js";
 export * from "./muse-invitations.js";
 export * from "./fast-response.js";
+export * from "./verification-change-queue.js";
 
 export { HUMAN_TASK_ORIGIN_KINDS, isAgentCreatedIssue, type IssueCreationSourceFields } from "./issue-creation-source.js";
 

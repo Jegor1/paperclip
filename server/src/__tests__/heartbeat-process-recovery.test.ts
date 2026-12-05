@@ -15,6 +15,11 @@ import { aiConnectionCredentialNotSharedFailure } from "../services/ai-connectio
 import * as executionContinuation from "../services/execution-continuation.js";
 import * as environmentOrchestrator from "../services/environment-run-orchestrator.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+import {
+  ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY,
+  ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS,
+  promoteOrphanDeferredWake,
+} from "../services/recovery/orphan-deferred-promotion.js";
 import { legacyDispositionFingerprint, LEGACY_DISPOSITION_REPAIR_INSTRUCTION } from "../services/recovery/legacy-continuation.js";
 import * as controllerLeases from "../services/legacy-controller-lease.js";
 import * as instructionWorkingCopies from "../services/agent-instruction-working-copies.js";
@@ -7657,6 +7662,68 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     );
   });
 
+  it("treats a cancelled blocker as a durable wait, like wake admission does", async () => {
+    // Wake admission keeps a dependent closed until every blocker is done; a
+    // cancelled blocker stays unresolved. Recovery used to ignore it, scheduled
+    // a repair, saw admission reject it and repeated that every pass (AGE-2676).
+    const { companyId, issueId } = await seedStrandedIssueFixture({
+      status: "todo",
+      runStatus: "succeeded",
+    });
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    const cancelledBlockerId = randomUUID();
+    const doneBlockerId = randomUUID();
+    await db.insert(issues).values([
+      {
+        id: cancelledBlockerId,
+        companyId,
+        title: "Cancelled blocker",
+        status: "cancelled",
+        priority: "medium",
+        issueNumber: 30,
+        identifier: `${issuePrefix}-30`,
+      },
+      {
+        id: doneBlockerId,
+        companyId,
+        title: "Done blocker",
+        status: "done",
+        priority: "medium",
+        issueNumber: 31,
+        identifier: `${issuePrefix}-31`,
+      },
+    ]);
+    const sourceIssue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0]!);
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: doneBlockerId,
+      relatedIssueId: issueId,
+      type: "blocks",
+    });
+    const onlyDone = await collectDispositionRepairSourceState(db, { issue: sourceIssue });
+    expect(onlyDone.hasDurableWaitingPath).toBe(false);
+    expect(onlyDone.dependencyIssueIds).not.toContain(doneBlockerId);
+
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: cancelledBlockerId,
+      relatedIssueId: issueId,
+      type: "blocks",
+    });
+    const withCancelled = await collectDispositionRepairSourceState(db, { issue: sourceIssue });
+    expect(withCancelled).toMatchObject({
+      hasDurableWaitingPath: true,
+      durablePathReason: "blocker",
+    });
+    expect(withCancelled.dependencyIssueIds).toEqual([cancelledBlockerId]);
+    const admission = await issueService(db).listDependencyReadiness(companyId, [issueId]);
+    expect(admission.get(issueId)?.unresolvedBlockerIssueIds).toEqual([cancelledBlockerId]);
+  });
+
   it("folds a persisted disposition-repair action when a current typed wait appears", async () => {
     const { companyId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",
@@ -11621,6 +11688,287 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     if (runId) {
       await waitForRunToSettle(heartbeat, runId);
     }
+  });
+
+  it("re-enqueues continuation for stranded in-progress work with no active run", async () => {
+    const { companyId, agentId, issueId, runId } =
+      await seedStrandedIssueFixture({
+        status: "in_progress",
+        runStatus: "failed",
+      });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.dispatchRequeued).toBe(0);
+    expect(result.continuationRequeued).toBe(1);
+    expect(result.escalated).toBe(0);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const runs = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs).toHaveLength(2);
+
+    const retryRun = runs.find((row) => row.id !== runId);
+    expect(retryRun?.id).toBeTruthy();
+    expect(
+      (retryRun?.contextSnapshot as Record<string, unknown>)?.retryReason,
+    ).toBe("transient_failure");
+    expect(
+      retryRun?.contextSnapshot as Record<string, unknown>,
+    ).not.toHaveProperty("modelProfile");
+    expect(retryRun).toMatchObject({
+      status: "scheduled_retry",
+      scheduledRetryAttempt: 1,
+    });
+  });
+
+  describe("deferred wakes as execution paths (AGE-7073)", () => {
+    async function seedDeferredWake(input: { companyId: string; agentId: string; issueId: string; ageMs: number }) {
+      const createdAt = new Date(Date.now() - input.ageMs);
+      const id = randomUUID();
+      await db.insert(agentWakeupRequests).values({
+        id, companyId: input.companyId, agentId: input.agentId, source: "assignment", triggerDetail: "system",
+        reason: "issue_assigned", payload: { issueId: input.issueId }, status: "deferred_issue_execution",
+        requestedAt: createdAt, createdAt, updatedAt: createdAt,
+      });
+      return id;
+    }
+
+    it("recovers stranded work whose only path is a deferred wake older than 10 minutes without a holder run", async () => {
+      const { companyId, agentId, issueId } = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "failed" });
+      await seedDeferredWake({ companyId, agentId, issueId, ageMs: 11 * 60_000 });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(1);
+      expect(result.issueIds).toEqual([issueId]);
+    });
+
+    it("leaves stranded work alone while its deferred wake is younger than 10 minutes", async () => {
+      const { companyId, agentId, issueId } = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "failed" });
+      await seedDeferredWake({ companyId, agentId, issueId, ageMs: 9 * 60_000 });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(0);
+      expect(result.issueIds).not.toContain(issueId);
+    });
+
+    it("leaves stranded work alone while an old deferred wake has a scheduled_retry holder", async () => {
+      const { companyId, agentId, issueId } = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "failed" });
+      await seedDeferredWake({ companyId, agentId, issueId, ageMs: 60 * 60_000 });
+      await db.insert(heartbeatRuns).values({
+        id: randomUUID(), companyId, agentId, invocationSource: "automation", triggerDetail: "system",
+        status: "scheduled_retry", scheduledRetryAt: new Date(Date.now() + 60 * 60_000), scheduledRetryAttempt: 1,
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
+      });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(0);
+      expect(result.issueIds).not.toContain(issueId);
+    });
+
+    it("recovers stranded work when the only deferred wake belongs to an ex-assignee", async () => {
+      const { companyId, issueId } = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "failed" });
+      const exAssigneeId = randomUUID();
+      await db.insert(agents).values({
+        id: exAssigneeId, companyId, name: "ExAssignee", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      await seedDeferredWake({ companyId, agentId: exAssigneeId, issueId, ageMs: 60_000 });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(1);
+      expect(result.issueIds).toEqual([issueId]);
+    });
+  });
+
+  describe("orphaned deferred wake promotion (AGE-7074)", () => {
+    async function seedOrphanWake(input: {
+      companyId: string; agentId: string; issueId: string; ageMs: number;
+      source?: string; payload?: Record<string, unknown>;
+    }) {
+      const createdAt = new Date(Date.now() - input.ageMs);
+      const id = randomUUID();
+      await db.insert(agentWakeupRequests).values({
+        id, companyId: input.companyId, agentId: input.agentId, source: input.source ?? "assignment",
+        triggerDetail: "system", reason: "issue_assigned",
+        payload: { issueId: input.issueId, ...input.payload }, status: "deferred_issue_execution",
+        requestedAt: createdAt, createdAt, updatedAt: createdAt,
+      });
+      return id;
+    }
+
+    async function runsOfIssue(issueId: string) {
+      return db.select().from(heartbeatRuns)
+        .where(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`);
+    }
+
+    it("promotes the same orphaned wake into one run and starts nothing new on the next pass", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      const wakeId = await seedOrphanWake({ companyId, agentId, issueId, ageMs: 11 * 60_000 });
+      const heartbeat = heartbeatService(db);
+
+      const first = await heartbeat.reconcileStrandedAssignedIssues();
+
+      expect(first.orphanDeferredPromoted).toBe(1);
+      expect(first.assignmentDispatched).toBe(0);
+      expect(first.issueIds).toEqual([issueId]);
+      const runs = await runsOfIssue(issueId);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({ companyId, agentId, wakeupRequestId: wakeId });
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]).toMatchObject({ id: wakeId, runId: runs[0]!.id });
+      expect(wakes[0]!.status).not.toBe("deferred_issue_execution");
+      expect(wakes[0]!.payload).toMatchObject({ [ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY]: 1 });
+
+      const second = await heartbeat.reconcileStrandedAssignedIssues();
+
+      expect(second.orphanDeferredPromoted).toBe(0);
+      expect(second.assignmentDispatched).toBe(0);
+      expect(await runsOfIssue(issueId)).toHaveLength(1);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .toHaveLength(1);
+    });
+
+    it("leaves an old deferred wake waiting while a running holder owns the issue", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      const wakeId = await seedOrphanWake({ companyId, agentId, issueId, ageMs: 60 * 60_000 });
+      const holderAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: holderAgentId, companyId, name: "Holder", role: "engineer", status: "running",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      await db.insert(heartbeatRuns).values({
+        id: randomUUID(), companyId, agentId: holderAgentId, invocationSource: "automation", triggerDetail: "system",
+        status: "running", startedAt: new Date(), contextSnapshot: { issueId, taskId: issueId },
+      });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.orphanDeferredPromoted).toBe(0);
+      expect(result.assignmentDispatched).toBe(0);
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect((await runsOfIssue(issueId)).filter((run) => run.agentId === agentId)).toHaveLength(0);
+    });
+
+    it("cancels an ex-assignee assignment wake without starting the ex-assignee", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      const exAssigneeId = randomUUID();
+      await db.insert(agents).values({
+        id: exAssigneeId, companyId, name: "ExAssignee", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const wakeId = await seedOrphanWake({ companyId, agentId: exAssigneeId, issueId, ageMs: 11 * 60_000 });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(wake).toMatchObject({ status: "cancelled", runId: null });
+      const runs = await runsOfIssue(issueId);
+      expect(runs.filter((run) => run.agentId === exAssigneeId)).toHaveLength(0);
+      expect(result.orphanDeferredPromoted).toBe(0);
+      expect(result.assignmentDispatched).toBe(1);
+      expect(runs.every((run) => run.agentId === agentId)).toBe(true);
+    });
+
+    it("stops promoting the same wake after the attempt cap and blocks the issue", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      // The wake was already promoted up to the cap and parked again each time.
+      const wakeId = await seedOrphanWake({
+        companyId, agentId, issueId, ageMs: 11 * 60_000,
+        payload: { [ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY]: ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS },
+      });
+      const heartbeat = heartbeatService(db);
+
+      const capped = await heartbeat.reconcileStrandedAssignedIssues();
+
+      expect(capped.orphanDeferredPromoted).toBe(0);
+      expect(capped.escalated).toBe(1);
+      expect(capped.assignmentDispatched).toBe(0);
+      expect(await runsOfIssue(issueId)).toHaveLength(0);
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(wake?.status).toBe("failed");
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue?.status).toBe("blocked");
+      const comments = await selectRecoveryCommentsForIssue(issueId);
+      expect(comments.some((comment) => comment.body?.includes("Paperclip promoted the pending wake"))).toBe(true);
+    });
+
+    it("holds the issue lock from failing the capped wake to blocking, so a reassignment or a second sweep waits", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      const assigneeB = randomUUID();
+      await db.insert(agents).values({
+        id: assigneeB, companyId, name: "AssigneeB", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const wakeId = await seedOrphanWake({
+        companyId, agentId, issueId, ageMs: 11 * 60_000,
+        payload: { [ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY]: ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS },
+      });
+      const hooks = { resolveResponsibleUserId: async () => "user-1" };
+      const settled = (promise: Promise<unknown>) => {
+        let done = false;
+        void promise.finally(() => { done = true; });
+        return () => done;
+      };
+      let reassignment: Promise<unknown> | null = null;
+      let secondSweep: ReturnType<typeof promoteOrphanDeferredWake> | null = null;
+
+      const sweepA = await promoteOrphanDeferredWake(db, { companyId, issueId }, {
+        ...hooks,
+        afterWakeExhausted: async (pausedWakeId) => {
+          expect(pausedWakeId).toBe(wakeId);
+          reassignment = issueService(db).update(issueId, { assigneeAgentId: assigneeB, companyGuard: companyId });
+          secondSweep = promoteOrphanDeferredWake(db, { companyId, issueId }, hooks);
+          const reassignmentDone = settled(reassignment);
+          const secondSweepDone = settled(secondSweep);
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          // Both need the issue row this transaction still holds.
+          expect(reassignmentDone()).toBe(false);
+          expect(secondSweepDone()).toBe(false);
+        },
+      });
+
+      expect(sweepA).toMatchObject({ kind: "exhausted", wakeId });
+      if (sweepA.kind !== "exhausted") throw new Error("expected exhausted");
+      // A blocked the issue while it still belonged to A, in the wake's transaction.
+      expect(sweepA.blockedIssue).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
+      await reassignment;
+      expect(await secondSweep).toMatchObject({ kind: "none" });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue?.assigneeAgentId).toBe(assigneeB);
+      expect(await runsOfIssue(issueId)).toHaveLength(0);
+    });
+
+    it("does not block an issue reassigned to B before the capped sweep takes the lock", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      const assigneeB = randomUUID();
+      await db.insert(agents).values({
+        id: assigneeB, companyId, name: "AssigneeB", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const wakeId = await seedOrphanWake({
+        companyId, agentId, issueId, ageMs: 11 * 60_000,
+        payload: { [ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY]: ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS },
+      });
+      await issueService(db).update(issueId, { assigneeAgentId: assigneeB, companyGuard: companyId });
+
+      const outcome = await promoteOrphanDeferredWake(
+        db, { companyId, issueId }, { resolveResponsibleUserId: async () => "user-1" },
+      );
+
+      expect(outcome.kind).toBe("none");
+      expect(outcome.cancelledExAssigneeWakeIds).toEqual([wakeId]);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue).toMatchObject({ status: "todo", assigneeAgentId: assigneeB });
+    });
   });
 
   it("does not run generic continuation recovery for a paused unfinished session goal", async () => {

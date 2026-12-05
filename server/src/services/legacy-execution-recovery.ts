@@ -67,6 +67,10 @@ export function legacyExecutionNeedsReconciliation(
   // a resource wait, not a failed provider attempt or permission to replay work.
   if (run.status === "cancelled" && (run.errorCode === "ai_connection_busy" || run.errorCode === "ai_connection_pool_exhausted") &&
       evidence?.kind === "ai_connection_wait" && evidence.providerWorkStarted === false) return false;
+  // The claim gate cancelled a queued run of the former assignee before it
+  // started. Its release hands the issue to the new assignee's deferred wake.
+  if (run.status === "cancelled" && run.errorCode === "issue_assignee_changed" &&
+      evidence?.kind === "stale_queued_run" && evidence.providerWorkStarted === false) return false;
   if (run.status === "cancelled" && run.errorCode === "workspace_busy" &&
       evidence?.kind === "workspace_wait" && evidence.providerWorkStarted === false) return false;
   // Setup owns the bounded retry budget for temporary workspace scans. Its

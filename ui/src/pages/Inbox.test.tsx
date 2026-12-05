@@ -566,6 +566,58 @@ describe("Inbox toolbar", () => {
     act(() => root.unmount());
   });
 
+  it.each([true, false])("shows a board verification change with task, reason and diff, without generic approve/reject (AGE-6372, streamlined=%s)", async (streamlined) => {
+    apiMocks.experimentalSettings.mockResolvedValue({ enableIsolatedWorkspaces: false, enableStreamlinedUi: streamlined });
+    routerMock.location.pathname = "/inbox/mine";
+    localStorage.setItem("paperclip:inbox:group-by", "none");
+    apiMocks.approvalsList.mockResolvedValue([
+      createApproval({
+        id: "vc-1",
+        type: "verification_change" as Approval["type"],
+        requestedByAgentId: null,
+        payload: {
+          issueId: "issue-42",
+          issueIdentifier: "AGE-42",
+          motivo: "La condizione sul deploy non è verificabile dal QA",
+          attuale: "- PROVA deploy eseguito",
+          proposta: "- PROVA test verdi su develop",
+        },
+      }),
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 0, gcTime: 0 } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Inbox />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("AGE-42"));
+
+    const row = [...container.querySelectorAll("[data-inbox-item]")]
+      .find((item) => item.textContent?.includes("AGE-42"));
+    expect(row).toBeDefined();
+    expect(row?.querySelector('a[to="/issues/AGE-42"]')).not.toBeNull();
+    expect(row?.textContent).toContain("La condizione sul deploy non è verificabile dal QA");
+    expect(row?.querySelector('[data-testid="verifica-attuale"]')?.textContent).toContain("PROVA deploy eseguito");
+    expect(row?.querySelector('[data-testid="verifica-proposta"]')?.textContent).toContain("PROVA test verdi su develop");
+    expect(row?.querySelector('[data-diff="tolta"]')?.textContent).toContain("PROVA deploy eseguito");
+    expect(row?.querySelector('[data-diff="aggiunta"]')?.textContent).toContain("PROVA test verdi su develop");
+
+    const buttonLabels = [...(row?.querySelectorAll("button") ?? [])].map((button) => button.textContent);
+    expect(buttonLabels).not.toContain("Approve");
+    expect(buttonLabels).not.toContain("Reject");
+    expect(row?.querySelector('[data-testid="verifica-approva"]')).toBeNull();
+    expect(row?.querySelector('a[to="/approvals/vc-1"][data-verifica-decidi]')).not.toBeNull();
+
+    act(() => root.unmount());
+  });
+
   it("restores folded and unfolded sub-tasks across remounts", async () => {
     routerMock.location.pathname = "/inbox/mine";
     const storageKey = "paperclip:inbox:collapsed-parents:company-1";
