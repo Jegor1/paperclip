@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
   agentWakeupRequests,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRuns,
   issueComments,
@@ -20,17 +23,25 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
-const mockWakeup = vi.hoisted(() => vi.fn(async () => undefined));
+const mockWakeup = vi.hoisted(() => vi.fn(async (_agentId: string, _opts?: unknown): Promise<unknown> => undefined));
 
+// The route tests load the whole issue router: any other heartbeat method is a
+// no-op, `then` stays undefined so the service is not mistaken for a promise.
 vi.mock("../services/heartbeat.js", () => ({
-  heartbeatService: () => ({
-    wakeup: mockWakeup,
-    cancelRun: vi.fn(async () => undefined),
-  }),
+  heartbeatService: () =>
+    new Proxy({ wakeup: mockWakeup } as Record<string, unknown>, {
+      get: (target, prop) => {
+        if (prop in target) return target[prop as string];
+        if (prop === "then") return undefined;
+        return vi.fn(async () => null);
+      },
+    }),
 }));
 
 const { issueService, executeIssuePostCommitActions } = await import("../services/issues.js");
 const { issueTreeControlService } = await import("../services/issue-tree-control.js");
+const { issueRoutes } = await import("../routes/issues.js");
+const { errorHandler } = await import("../middleware/index.js");
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -72,6 +83,7 @@ describeEmbeddedPostgres("blocker cancelled wakes (AGE-7104)", () => {
     await db.delete(issues);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
+    await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -265,5 +277,167 @@ describeEmbeddedPostgres("blocker cancelled wakes (AGE-7104)", () => {
 
     await executeIssuePostCommitActions(db, [...actions, ...actions]);
     expectOneWakePerDependent(seeded.blockerId, [[seeded.agentTwo, seeded.dependentTwo]]);
+  });
+
+  it("wakes dependents when a concurrent reopen commits before this cancel takes the row lock", async () => {
+    // B reads the blocker while it is still cancelled; A reopens it and commits;
+    // B then takes the lock and cancels it again: a new cancellation, a new wake.
+    const seeded = await seed("cancelled");
+    let releaseReopen!: () => void;
+    const reopenHeld = new Promise<void>((resolve) => { releaseReopen = resolve; });
+    let reopenLocked!: () => void;
+    const reopenHasLock = new Promise<void>((resolve) => { reopenLocked = resolve; });
+    const reopen = db.transaction(async (tx) => {
+      await tx.update(issues).set({ status: "todo", cancelledAt: null }).where(eq(issues.id, seeded.blockerId));
+      reopenLocked();
+      await reopenHeld;
+    });
+    await reopenHasLock;
+
+    const cancel = issueService(db).update(seeded.blockerId, { status: "cancelled" });
+    await vi.waitFor(async () => {
+      const waiting = await db.execute(sql`select count(*)::int as n from pg_locks where not granted`);
+      expect(Number((waiting as unknown as Array<{ n: number }>)[0]?.n ?? (waiting as any).rows?.[0]?.n)).toBeGreaterThan(0);
+    }, { timeout: 10_000, interval: 20 });
+    releaseReopen();
+    await reopen;
+    await cancel;
+
+    expectOneWakePerDependent(seeded.blockerId, [
+      [seeded.agentOne, seeded.dependentOne],
+      [seeded.agentTwo, seeded.dependentTwo],
+    ]);
+  });
+
+  it("still wakes the other dependents and retries the one whose wake failed, without duplicates", async () => {
+    const seeded = await seed();
+    let failures = 0;
+    mockWakeup.mockImplementation(async (agentId: string) => {
+      if (agentId === seeded.agentOne && failures === 0) {
+        failures += 1;
+        throw new Error("wakeup rejected");
+      }
+      return undefined;
+    });
+    try {
+      await issueService(db).update(seeded.blockerId, { status: "cancelled" });
+    } finally {
+      mockWakeup.mockImplementation(async () => undefined);
+    }
+
+    const calls = cancelledWakeCalls();
+    const toAgent = (agentId: string) => calls.filter(([calledAgent]) => calledAgent === agentId);
+    expect(failures).toBe(1);
+    expect(toAgent(seeded.agentOne)).toHaveLength(2);
+    expect(toAgent(seeded.agentTwo)).toHaveLength(1);
+    expect((toAgent(seeded.agentTwo)[0][1].payload as { dependentIssueId: string }).dependentIssueId)
+      .toBe(seeded.dependentTwo);
+  });
+
+  it("skips the retry of a failed wake that was recorded before the error", async () => {
+    const seeded = await seed();
+    mockWakeup.mockImplementation(async (agentId: string, opts?: unknown) => {
+      if (agentId === seeded.agentOne) {
+        const wake = opts as { idempotencyKey: string };
+        await db.insert(agentWakeupRequests).values({
+          companyId: seeded.companyId,
+          agentId,
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_blocker_cancelled",
+          status: "queued",
+          idempotencyKey: wake.idempotencyKey,
+        });
+        throw new Error("rejected after recording the wake");
+      }
+      return undefined;
+    });
+    try {
+      await issueService(db).update(seeded.blockerId, { status: "cancelled" });
+    } finally {
+      mockWakeup.mockImplementation(async () => undefined);
+    }
+
+    const calls = cancelledWakeCalls();
+    expect(calls.filter(([agentId]) => agentId === seeded.agentOne)).toHaveLength(1);
+    expect(calls.filter(([agentId]) => agentId === seeded.agentTwo)).toHaveLength(1);
+  });
+
+  describe("issue routes", () => {
+    async function createApp(companyId: string) {
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: "board-user",
+        status: "active",
+        membershipRole: "admin",
+      });
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = {
+          type: "board",
+          userId: "board-user",
+          companyIds: [companyId],
+          memberships: [{ companyId, membershipRole: "admin", status: "active" }],
+          isInstanceAdmin: false,
+          source: "session",
+        } as Express.Request["actor"];
+        next();
+      });
+      app.use("/api", issueRoutes(db, {} as any));
+      app.use(errorHandler);
+      return app;
+    }
+
+    it("PATCH to cancelled wakes each blocked dependent once and a repeated PATCH adds none", async () => {
+      const seeded = await seed();
+      const app = await createApp(seeded.companyId);
+
+      const res = await request(app).patch(`/api/issues/${seeded.blockerId}`).send({ status: "cancelled" });
+      expect({ status: res.status, body: res.body }).toMatchObject({ status: 200 });
+      await vi.waitFor(() => expect(cancelledWakeCalls()).toHaveLength(2));
+      expectOneWakePerDependent(seeded.blockerId, [
+        [seeded.agentOne, seeded.dependentOne],
+        [seeded.agentTwo, seeded.dependentTwo],
+      ]);
+
+      const again = await request(app).patch(`/api/issues/${seeded.blockerId}`).send({ status: "cancelled" });
+      expect(again.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(cancelledWakeCalls()).toHaveLength(2);
+      expect(await relationTargets(seeded.blockerId)).toHaveLength(5);
+    });
+
+    it("comment routes never wake on their own; a reopen comment and a new cancel wake again once", async () => {
+      // The comment decision only moves an issue to done (review approval) or
+      // to todo (reopen): it cannot cancel, so it must never emit this wake.
+      const seeded = await seed();
+      const app = await createApp(seeded.companyId);
+      await request(app).patch(`/api/issues/${seeded.blockerId}`).send({ status: "cancelled" }).expect(200);
+      await vi.waitFor(() => expect(cancelledWakeCalls()).toHaveLength(2));
+      mockWakeup.mockClear();
+
+      const comment = await request(app)
+        .post(`/api/issues/${seeded.blockerId}/comments`)
+        .send({ body: "Nota sul blocco annullato" });
+      expect(comment.status).toBe(201);
+      const reopen = await request(app)
+        .post(`/api/issues/${seeded.blockerId}/comments`)
+        .send({ body: "Riapro", reopen: true });
+      expect(reopen.status).toBe(201);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(cancelledWakeCalls()).toHaveLength(0);
+      const [reopened] = await db.select().from(issues).where(eq(issues.id, seeded.blockerId));
+      expect(reopened.status).toBe("todo");
+
+      await request(app).patch(`/api/issues/${seeded.blockerId}`).send({ status: "cancelled" }).expect(200);
+      await vi.waitFor(() => expect(cancelledWakeCalls()).toHaveLength(2));
+      expectOneWakePerDependent(seeded.blockerId, [
+        [seeded.agentOne, seeded.dependentOne],
+        [seeded.agentTwo, seeded.dependentTwo],
+      ]);
+      expect(await relationTargets(seeded.blockerId)).toHaveLength(5);
+    });
   });
 });

@@ -24,6 +24,18 @@ Requisiti:
    riaperto e annullato di nuovo ha un nuovo `cancelledAt` e quindi una nuova wake.
 6. R6 — Nessuna wake se il blocker era già `cancelled`, se il dipendente non è `blocked`, non ha
    un agente assegnatario, o la relazione/il dipendente sono di un'altra company.
+7. R7 — La transizione a `cancelled` si riconosce sullo stato letto sotto il blocco della riga
+   (`FOR UPDATE`), non sulla lettura precedente alla transazione: se un'altra richiesta riapre il
+   blocker e committa prima, il nuovo annullamento sveglia di nuovo (secondo KO QA).
+8. R8 — Un errore nella wake di un dipendente non ferma gli altri. Il dipendente fallito viene
+   ritentato (3 tentativi in tutto, attesa crescente); prima di ogni nuovo tentativo si cerca la
+   wake per chiave, così una wake già registrata non si duplica. Se resta non consegnata, il log
+   di errore riporta gli ID; il recupero durevole oltre il processo è il backstop periodico della
+   correzione 2 di AGE-7079, che usa la stessa chiave.
+9. R9 — Percorsi di route: PATCH a `cancelled` sveglia una volta; un secondo PATCH non aggiunge
+   wake. Il commento con decisione porta solo a `done` (approvazione di review) o a `todo`
+   (riapertura), mai a `cancelled`: non deve generare questa wake; dopo una riapertura da
+   commento un nuovo annullamento sveglia una volta.
 
 ## Clarify
 
