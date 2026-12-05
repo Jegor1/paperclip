@@ -1,7 +1,7 @@
 # Verifica separata (AGE-5947, AGE-5536, AGE-6934)
 
 La Verifica di un task non sta più solo nella descrizione: la copia che conta è in `verifica.issue_verifiche`,
-e la scrive solo la sessione Postgres `paperclip_crea_task`.
+nasce con il task (trigger nella stessa transazione) e la cambia solo la sessione Postgres `paperclip_crea_task`.
 
 ## Cosa c'è
 
@@ -19,7 +19,8 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
 ### Tabelle
 
 - `verifica.issue_verifiche`: `issue_id` (chiave), `company_id`, `testo`, `versione`, `origine`
-  (`crea-task`, `modifica-approvata`, `migrazione-0335`, `migrazione-0336`), `scritta_per_agente_id`,
+  (`creazione`, `modifica-approvata`, `migrazione-0335`, `migrazione-0336`; `crea-task` solo per righe già scritte),
+  `scritta_per_agente_id`,
   `scritta_per_utente_id`, `scritta_da_db`, `scritta_il`, `aggiornata_da_db`, `aggiornata_il`, `approvazione_id`,
   e dalla 0336 `motivo`, `richiesta_da_agente_id`, `richiesta_da_utente_id` (chi ha chiesto la modifica approvata).
 - `verifica.revisioni`: una riga per ogni INSERT o UPDATE di descrizione (`campo = 'descrizione'`) e Verifica
@@ -38,7 +39,12 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
   `session_user` non cambia con `SET ROLE` né con variabili di sessione; solo un superuser può cambiarlo.
 - DELETE della Verifica: rifiutato a tutti. `issue_id` e `company_id` non si cambiano.
 - Dalla 0336 la regola dipende dall'origine:
-  - INSERT `crea-task`: solo `paperclip_crea_task`, senza approvazione (creazione del task);
+  - INSERT `creazione`: solo dal trigger `issues_verifica_alla_nascita` (AFTER INSERT su `issues`, SECURITY DEFINER,
+    gira come proprietario della tabella), nella **stessa transazione** dell'INSERT del task, con il testo di
+    `verifica.estrai_sezione(descrizione)` della riga appena inserita. Se il task non nasce (rollback per qualsiasi
+    motivo, anche dopo l'INSERT), non nascono né canonico né storico. Vale per ogni chiamante: creazione via API,
+    tool degli agenti, importazione di un'azienda. Più sezioni: si tiene la prima e il task va in `da_ricontrollare`;
+  - INSERT `crea-task`: non più ammesso (era una transazione separata da quella del task: riga orfana possibile);
   - INSERT o UPDATE `modifica-approvata`: solo `paperclip_crea_task`, con `motivo` e con un'approvazione
     `verification_change` in stato `approved`, della stessa company, collegata al task (`issue_approvals`), mai
     usata prima, con `payload->>'proposta'` uguale al testo scritto. Così anche la prima Verifica di un task che
@@ -56,8 +62,9 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
    `server/src/services/verifica-crea-task.ts`). Se non c'è la riga, il task non ha Verifica.
 2. Scrittura: solo con la connessione `paperclip_crea_task` del server (`requireCreaTaskDb()`), mai con quella
    dell'app e senza ripiego. Se manca: 503 `confine_verifica_assente`.
-   - Creazione del task: se la descrizione ha una sola sezione `## Verifica` non vuota, il server la scrive come
-     `crea-task` sulla connessione crea-task, dopo l'INSERT del task e prima del suo COMMIT.
+   - Creazione e importazione del task: le scrive il trigger di nascita (sopra), non il server. Il server mette solo
+     `paperclip.attore` nella transazione del task, per lo storico. `scritta_da_db` è quindi la sessione dell'app:
+     la creazione non è una modifica e il testo viene dalla riga del task, non da un valore passato dal server.
    - Modifica (o prima scrittura su un task esistente): `POST /api/issues/:id/verifica/richieste`, poi la decisione
      di un agente di un vendor diverso (o di Jegor) su `.../richieste/:requestId/decisione`. La regola del vendor si
      controlla prima; poi, in **una** transazione crea-task: approvazione `pending → approved`, canonico
@@ -73,7 +80,7 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
 6. Storico: `GET /api/issues/:id/verifica/storico` → `{ issueId, revisioni: [...] }` con campo, operazione, prima,
    dopo, versione, motivo, `approvazioneId`, richiedente, `dbSessionUser`, `txid`, data. Canonico, descrizione e
    decisione della stessa modifica hanno lo stesso `txid`.
-7. `paperclip.attore` lo mette il server (`set_config(..., true)`) nella transazione crea-task.
+7. `paperclip.attore` lo mette il server (`set_config(..., true)`) nella transazione crea-task e in quella che crea il task.
 8. Il payload della richiesta ha `attuale: null` quando il task non ha ancora un canonico (la UI scrive «prima
    scrittura»).
 
@@ -90,8 +97,8 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
 
 ### Limiti noti
 
-- La creazione usa due connessioni: se la transazione dell'app fallisce dopo la scrittura crea-task, resta una
-  riga canonica di un task mai nato (id casuale, nessuno la legge, non si cancella: DELETE rifiutato).
+- Un task cancellato e reinserito con lo stesso `id` non nasce se aveva già un canonico (chiave duplicata): il
+  canonico non si cancella.
 - `paperclip_crea_task` può aggiornare `issues.description` e `updated_at` (e le colonne della decisione in
   `approvals`): serve a riallineare la vista nella stessa transazione. Ogni UPDATE della descrizione finisce
   comunque in `verifica.revisioni` con `db_session_user`.

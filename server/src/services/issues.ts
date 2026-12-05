@@ -1,6 +1,6 @@
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
 import { assertVerificaOnCreate, assertVerificaOnUpdate, verificaDaScrivereAllaCreazione } from "./issue-verification.js";
-import { scriviVerificaAllaCreazione, verificaCanonica } from "./verifica-crea-task.js";
+import { dichiaraAttore, verificaCanonica } from "./verifica-crea-task.js";
 import { recordChatHandoff, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -10421,18 +10421,12 @@ export function issueService(db: Db) {
           }),
         );
 
-        const [issue] = await tx.insert(issues).values(values).returning();
-        // AGE-6934: la Verifica canonica nasce con il task, scritta dalla connessione crea-task prima del COMMIT.
-        const verificaIniziale = verificaDaScrivereAllaCreazione(issue.description);
-        if (verificaIniziale !== null) {
-          await scriviVerificaAllaCreazione({
-            issueId: issue.id,
-            companyId: issue.companyId,
-            testo: verificaIniziale,
-            agentId: issueData.createdByAgentId ?? null,
-            userId: issueData.createdByUserId ?? null,
-          });
+        // AGE-6934: la Verifica canonica la scrive il trigger issues_verifica_alla_nascita nella stessa transazione
+        // dell'INSERT (se il task non nasce, non nasce neanche lei); qui si dichiara solo chi la chiede, per lo storico.
+        if (verificaDaScrivereAllaCreazione(values.description) !== null) {
+          await dichiaraAttore(tx, { agentId: issueData.createdByAgentId ?? null, userId: issueData.createdByUserId ?? null });
         }
+        const [issue] = await tx.insert(issues).values(values).returning();
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
         if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
           await tx.insert(issueAccessGrants).values({

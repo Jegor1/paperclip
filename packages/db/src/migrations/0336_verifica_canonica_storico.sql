@@ -13,7 +13,7 @@ ALTER TABLE "verifica"."issue_verifiche" ADD COLUMN IF NOT EXISTS "richiesta_da_
 ALTER TABLE "verifica"."issue_verifiche" DROP CONSTRAINT IF EXISTS "issue_verifiche_origine_check";
 --> statement-breakpoint
 ALTER TABLE "verifica"."issue_verifiche" ADD CONSTRAINT "issue_verifiche_origine_check"
-	CHECK ("origine" IN ('crea-task', 'modifica-approvata', 'migrazione-0335', 'migrazione-0336'));
+	CHECK ("origine" IN ('crea-task', 'creazione', 'modifica-approvata', 'migrazione-0335', 'migrazione-0336'));
 --> statement-breakpoint
 ALTER TABLE "verifica"."revisioni" ADD COLUMN IF NOT EXISTS "richiedente_agente_id" uuid;
 --> statement-breakpoint
@@ -29,7 +29,10 @@ CREATE INDEX IF NOT EXISTS "revisioni_approvazione_idx" ON "verifica"."revisioni
 	WHERE "approvazione_id" IS NOT NULL;
 --> statement-breakpoint
 -- Chi scrive e come:
---  - INSERT «crea-task»: solo la sessione paperclip_crea_task, senza approvazione (creazione del task);
+--  - INSERT «creazione»: solo il trigger issues_verifica_alla_nascita, nella transazione che inserisce il task, con
+--    il testo della sezione «## Verifica» della descrizione appena inserita (task, canonico e storico insieme);
+--  - INSERT «crea-task»: non più ammesso (era la prima scrittura dalla connessione crea-task, in una transazione
+--    separata da quella del task: AGE-6934, riga orfana se il task falliva dopo);
 --  - INSERT o UPDATE «modifica-approvata»: solo paperclip_crea_task, con motivo e con un'approvazione
 --    verification_change approvata, collegata al task, mai usata prima, la cui proposta è il testo scritto;
 --  - INSERT «migrazione-0336»: solo superuser o proprietario della tabella, riga nuova, testo uguale alla sezione
@@ -59,6 +62,22 @@ BEGIN
 		NEW.approvazione_id := NULL;
 		RETURN NEW;
 	END IF;
+	IF TG_OP = 'INSERT' AND NEW.origine = 'creazione' THEN
+		-- Solo dal trigger di nascita (SECURITY DEFINER, gira come proprietario della tabella): il ruolo dell'app
+		-- non ha INSERT e non può chiamare una funzione trigger; il testo viene dalla riga del task appena inserita.
+		SELECT r.rolsuper OR c.relowner = r.oid INTO privilegiato
+		FROM pg_roles r, pg_class c WHERE r.rolname = current_user AND c.oid = TG_RELID;
+		IF NOT coalesce(privilegiato, false) OR pg_trigger_depth() < 2 OR NEW.approvazione_id IS NOT NULL THEN
+			RAISE EXCEPTION 'Verifica «creazione» di % ammessa solo dal trigger di nascita del task (AGE-6934)', NEW.issue_id
+				USING ERRCODE = 'insufficient_privilege';
+		END IF;
+		NEW.versione := 1;
+		NEW.scritta_da_db := session_user;
+		NEW.scritta_il := now();
+		NEW.aggiornata_da_db := NULL;
+		NEW.aggiornata_il := NULL;
+		RETURN NEW;
+	END IF;
 	IF session_user <> 'paperclip_crea_task' THEN
 		RAISE EXCEPTION 'Verifica scrivibile solo da paperclip_crea_task, non da % (AGE-5536)', session_user
 			USING ERRCODE = 'insufficient_privilege';
@@ -84,8 +103,8 @@ BEGIN
 	ELSIF TG_OP = 'UPDATE' THEN
 		RAISE EXCEPTION 'La Verifica di % si cambia solo con una modifica approvata (AGE-6934)', NEW.issue_id
 			USING ERRCODE = 'insufficient_privilege';
-	ELSIF NEW.origine <> 'crea-task' OR NEW.approvazione_id IS NOT NULL THEN
-		RAISE EXCEPTION 'Origine % non ammessa per una Verifica nuova (AGE-6934)', NEW.origine
+	ELSE
+		RAISE EXCEPTION 'Una Verifica nuova nasce con il task o con una modifica approvata, non con origine % (AGE-6934)', NEW.origine
 			USING ERRCODE = 'insufficient_privilege';
 	END IF;
 	IF TG_OP = 'INSERT' THEN
@@ -124,6 +143,37 @@ BEGIN
 		CASE WHEN NEW.origine = 'modifica-approvata' THEN NEW.richiesta_da_utente_id ELSE NEW.scritta_per_utente_id END,
 		NEW.motivo, NEW.approvazione_id, NEW.versione);
 	RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+-- La Verifica canonica nasce con il task: stessa transazione dell'INSERT su issues, qualunque sia il chiamante
+-- (creazione, importazione di un'azienda, prove). Se il task non nasce, non nasce nemmeno la Verifica.
+CREATE OR REPLACE FUNCTION "verifica"."verifica_alla_nascita"() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+	s record;
+BEGIN
+	SELECT * INTO s FROM verifica.estrai_sezione(NEW.description);
+	IF s.testo IS NULL THEN
+		RETURN NULL;
+	END IF;
+	INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id, scritta_per_utente_id)
+	VALUES (NEW.id, NEW.company_id, s.testo, 'creazione', NEW.created_by_agent_id, NEW.created_by_user_id);
+	IF s.sezioni > 1 THEN
+		INSERT INTO verifica.da_ricontrollare (issue_id, motivo, dettagli)
+		VALUES (NEW.id, 'piu_sezioni_verifica', jsonb_build_object('sezioni', s.sezioni, 'origine', 'creazione'))
+		ON CONFLICT DO NOTHING;
+	END IF;
+	RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+	IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.issues'::regclass AND tgname = 'issues_verifica_alla_nascita') THEN
+		CREATE TRIGGER "issues_verifica_alla_nascita" AFTER INSERT ON "issues"
+			FOR EACH ROW EXECUTE FUNCTION "verifica"."verifica_alla_nascita"();
+	END IF;
 END
 $$;
 --> statement-breakpoint

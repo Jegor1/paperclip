@@ -7,13 +7,16 @@ canonico della Verifica. La sezione «## Verifica» della descrizione resta una 
 
 1. **Lettura canonica.** Stato della verifica, prova di chiusura (`PROVA n`), controllo «done senza verifica» e
    base delle richieste di modifica leggono `verifica.issue_verifiche`, non la descrizione.
-2. **Scrittura solo dal servizio crea-task.** Il server scrive il canonico solo con una connessione dedicata,
+2. **Modifica solo dal servizio crea-task.** Il server cambia il canonico solo con una connessione dedicata,
    sessione Postgres `paperclip_crea_task`, credenziali diverse da quelle dell'app. Niente ripiego sulla
    connessione dell'app: senza connessione crea-task la scrittura fallisce (503) e, con DB esterno, il server
    non parte.
-3. **Creazione.** Un task creato con una sola sezione valida nasce con la riga canonica (`origine = crea-task`,
-   autore agente o utente). La riga si scrive dentro la transazione di creazione del task: se fallisce, il task
-   non nasce.
+3. **Creazione (rivista dopo il KO QA del 5/12).** Ogni task inserito con una sezione `## Verifica` nasce con la
+   riga canonica (`origine = creazione`, autore agente o utente del task) scritta dal trigger DB
+   `issues_verifica_alla_nascita` nella **stessa transazione** dell'INSERT: task, canonico e storico sono atomici.
+   Se il task fallisce anche dopo l'INSERT (es. etichetta inesistente), non resta niente. Vale per ogni chiamante,
+   compresa l'importazione di un'azienda (task aperti e chiusi). Il testo viene dalla riga del task, non da un
+   valore del server; la sessione DB registrata è quella dell'app, perché la creazione non è una modifica.
 4. **Nessuna scrittura diretta.** Un PATCH della descrizione che aggiunge (prima scrittura), cambia o toglie la
    sezione rispetto al canonico riceve 422 `verifica_immutabile` / `verifica_prima_scrittura_diretta`.
    Vale per agenti e board.

@@ -10,7 +10,7 @@ export const issueVerifiche = verificaSchema.table("issue_verifiche", {
   companyId: uuid("company_id").notNull(),
   testo: text("testo").notNull(),
   versione: integer("versione").notNull().default(1),
-  origine: text("origine").$type<"crea-task" | "modifica-approvata" | "migrazione-0335" | "migrazione-0336">().notNull(),
+  origine: text("origine").$type<"crea-task" | "creazione" | "modifica-approvata" | "migrazione-0335" | "migrazione-0336">().notNull(),
   scrittaPerAgenteId: uuid("scritta_per_agente_id"),
   scrittaPerUtenteId: text("scritta_per_utente_id"),
   scrittaDaDb: text("scritta_da_db"),

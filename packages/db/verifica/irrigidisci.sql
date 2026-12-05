@@ -115,10 +115,11 @@ BEGIN
 	SELECT count(*) INTO attivi
 	FROM pg_trigger t
 	WHERE t.tgenabled IN ('O', 'A') AND (
-		(t.tgrelid = to_regclass('public.issues') AND t.tgname IN ('issues_storico_descrizione_insert', 'issues_storico_descrizione_update'))
+		(t.tgrelid = to_regclass('public.issues') AND t.tgname IN ('issues_storico_descrizione_insert', 'issues_storico_descrizione_update',
+			'issues_verifica_alla_nascita'))
 		OR (t.tgrelid = to_regclass('verifica.issue_verifiche') AND t.tgname IN ('issue_verifiche_scrittura', 'issue_verifiche_storico', 'issue_verifiche_niente_truncate'))
 		OR (t.tgrelid = to_regclass('verifica.revisioni') AND t.tgname IN ('revisioni_immutabili', 'revisioni_niente_truncate')));
-	IF attivi <> 7 THEN
+	IF attivi <> 8 THEN
 		RAISE EXCEPTION 'I trigger della Verifica non si tolgono né si disattivano (AGE-5536): comando annullato'
 			USING ERRCODE = 'insufficient_privilege';
 	END IF;
@@ -165,6 +166,10 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
 			OR has_table_privilege('paperclip_crea_task', 'public.approvals', 'INSERT')
 			OR has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'DELETE')
 			OR has_table_privilege('paperclip_crea_task', 'verifica.revisioni', 'INSERT')), ''
+	UNION ALL
+	SELECT 'la Verifica nasce con il task (trigger issues_verifica_alla_nascita, AGE-6934)',
+		EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.issues'::regclass AND tgname = 'issues_verifica_alla_nascita'
+			AND tgenabled IN ('O', 'A')), ''
 	UNION ALL
 	SELECT 'guardia sui trigger attiva', EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'verifica_guardia_trigger' AND evtenabled <> 'D'), ''
 	UNION ALL

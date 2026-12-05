@@ -44,3 +44,17 @@
 - Prima scrittura via PATCH: ora 422 con istruzioni per la richiesta.
 - Rilascio: prima AGE-6935 (ruolo, file URL, `irrigidisci.sql` aggiornato), poi la 0336 con URL di migrazione del
   proprietario se `irrigidisci.sql` è già stato lanciato.
+
+## Revisione dopo KO QA (5/12)
+
+- KO 1: la prima scrittura usava una seconda transazione (crea-task) confermata prima di quella del task; un errore
+  tardivo lasciava una riga orfana. Due connessioni non si rendono atomiche senza 2PC, e molti chiamanti passano
+  già una transazione dell'app (route, tool del runner, chat, dot-runner). Scelta: trigger `AFTER INSERT` su
+  `issues` (SECURITY DEFINER, del proprietario di `verifica`) che scrive il canonico con origine `creazione`;
+  `proteggi_verifica` accetta `creazione` solo da proprietario/superuser dentro un trigger (`pg_trigger_depth() >= 2`)
+  e non accetta più l'INSERT `crea-task`. Il server toglie `scriviVerificaAllaCreazione` e mette solo
+  `paperclip.attore`.
+- KO 2: l'importazione inserisce direttamente in `issues`: con il trigger il canonico nasce anche lì, senza codice
+  a parte.
+- Guardia dei trigger a 8, `stato_confine` controlla il trigger di nascita, `ritira.sql` lo toglie.
+

@@ -51,11 +51,14 @@ describePostgres("migrazione 0336: Verifica canonica di task aperti e chiusi", (
 
   it("copia la Verifica di task aperti e chiusi senza cambiare le descrizioni, e si può rilanciare", async () => {
     const { companyId, agentId } = await seedCompany(sql);
+    // task nati prima della 0336: senza trigger di nascita, quindi senza canonico
+    await sql`ALTER TABLE issues DISABLE TRIGGER issues_verifica_alla_nascita`;
     const aperto = await seedIssue(sql, companyId, agentId, "in_progress", DESC);
     const fatto = await seedIssue(sql, companyId, agentId, "done", DESC.replace("1.2.3", "9.9.9"));
     const annullato = await seedIssue(sql, companyId, agentId, "cancelled", DESC);
     const senza = await seedIssue(sql, companyId, agentId, "done", "nessuna sezione");
     const doppia = await seedIssue(sql, companyId, agentId, "done", `${DESC}\n\n## Verifica\n- altro`);
+    await sql`ALTER TABLE issues ENABLE TRIGGER issues_verifica_alla_nascita`;
     const ids = [aperto, fatto, annullato, senza, doppia];
     const prima = await sql`SELECT id, description, status, updated_at FROM issues WHERE id IN ${sql(ids)} ORDER BY id`;
 
@@ -132,19 +135,21 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     await database?.cleanup();
   });
 
+  // Il task nasce con la connessione dell'app: il canonico lo scrive il trigger di nascita nella stessa transazione.
   async function nuovoTask() {
     const { companyId, agentId } = await seedCompany(admin);
-    const issueId = await seedIssue(admin, companyId, agentId, "in_progress", DESC);
+    const issueId = await seedIssue(app, companyId, agentId, "in_progress", DESC);
     return { companyId, agentId, issueId };
   }
 
   it("il ruolo dell'app riceve permission denied su INSERT e UPDATE della Verifica e non diventa crea-task", async () => {
     const { companyId, agentId, issueId } = await nuovoTask();
-    await expect(app`INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id)
-      VALUES (${issueId}, ${companyId}, ${VERIFICA}, 'crea-task', ${agentId})`)
-      .rejects.toMatchObject({ code: "42501" });
-    await crea`INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id)
-      VALUES (${issueId}, ${companyId}, ${VERIFICA}, 'crea-task', ${agentId})`;
+    const senza = await seedIssue(app, companyId, agentId, "todo", "senza sezione");
+    for (const origine of ["crea-task", "creazione", "modifica-approvata"]) {
+      await expect(app`INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id)
+        VALUES (${senza}, ${companyId}, ${VERIFICA}, ${origine}, ${agentId})`)
+        .rejects.toMatchObject({ code: "42501" });
+    }
     await expect(app`UPDATE verifica.issue_verifiche SET testo = ${NUOVA} WHERE issue_id = ${issueId}`)
       .rejects.toMatchObject({ code: "42501" });
     await expect(app`UPDATE verifica.revisioni SET dopo = 'x' WHERE issue_id = ${issueId}`).rejects.toMatchObject({ code: "42501" });
@@ -152,12 +157,20 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     expect((await app`SELECT testo FROM verifica.issue_verifiche WHERE issue_id = ${issueId}`)[0]?.testo).toBe(VERIFICA);
   });
 
-  it("crea-task scrive alla creazione; una modifica senza approvazione valida è rifiutata", async () => {
+  it("la Verifica nasce con il task, nella sua transazione; crea-task non la scrive senza approvazione", async () => {
     const { companyId, agentId, issueId } = await nuovoTask();
-    await crea`INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id)
-      VALUES (${issueId}, ${companyId}, ${VERIFICA}, 'crea-task', ${agentId})`;
-    const [riga] = await crea`SELECT scritta_da_db, versione FROM verifica.issue_verifiche WHERE issue_id = ${issueId}`;
-    expect(riga).toEqual({ scritta_da_db: "paperclip_crea_task", versione: 1 });
+    const [riga] = await crea`SELECT testo, origine, scritta_da_db, versione, scritta_per_agente_id FROM verifica.issue_verifiche
+      WHERE issue_id = ${issueId}`;
+    expect(riga).toEqual({ testo: VERIFICA, origine: "creazione", scritta_da_db: appRole, versione: 1, scritta_per_agente_id: agentId });
+    const nascita = await app`SELECT campo, txid FROM verifica.revisioni WHERE issue_id = ${issueId} AND operazione = 'INSERT' ORDER BY id`;
+    expect(nascita.map((r) => r.campo)).toEqual(["descrizione", "verifica"]);
+    expect(nascita[0]!.txid).toBe(nascita[1]!.txid);
+    // prima scrittura su un task esistente senza canonico: crea-task da solo non può, il superuser nemmeno con «creazione»
+    const senza = await seedIssue(app, companyId, agentId, "todo", "senza sezione");
+    await expect(crea`INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id)
+      VALUES (${senza}, ${companyId}, ${VERIFICA}, 'crea-task', ${agentId})`).rejects.toMatchObject({ code: "42501" });
+    await expect(admin`INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine)
+      VALUES (${senza}, ${companyId}, ${VERIFICA}, 'creazione')`).rejects.toMatchObject({ code: "42501" });
     await expect(crea`UPDATE verifica.issue_verifiche SET testo = ${NUOVA} WHERE issue_id = ${issueId}`)
       .rejects.toMatchObject({ code: "42501" });
     const [pendente] = await app`INSERT INTO approvals (company_id, type, requested_by_agent_id, status, payload)
@@ -171,8 +184,6 @@ describePostgres("confine della Verifica con ruoli veri", () => {
 
   it("decisione approvata, canonico, descrizione e storico nella stessa transazione di crea-task", async () => {
     const { companyId, agentId, issueId } = await nuovoTask();
-    await crea`INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id)
-      VALUES (${issueId}, ${companyId}, ${VERIFICA}, 'crea-task', ${agentId})`;
     const [richiesta] = await app`INSERT INTO approvals (company_id, type, requested_by_agent_id, status, payload)
       VALUES (${companyId}, 'verification_change', ${agentId}, 'pending', ${app.json({ proposta: NUOVA })}) RETURNING id`;
     const approvalId = richiesta!.id as string;
@@ -202,8 +213,6 @@ describePostgres("confine della Verifica con ruoli veri", () => {
 
   it("se la transazione fallisce non resta niente: né decisione né canonico né storico", async () => {
     const { companyId, agentId, issueId } = await nuovoTask();
-    await crea`INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id)
-      VALUES (${issueId}, ${companyId}, ${VERIFICA}, 'crea-task', ${agentId})`;
     const [richiesta] = await app`INSERT INTO approvals (company_id, type, requested_by_agent_id, status, payload)
       VALUES (${companyId}, 'verification_change', ${agentId}, 'pending', ${app.json({ proposta: "- un'altra proposta diversa dal testo" })}) RETURNING id`;
     await app`INSERT INTO issue_approvals (company_id, issue_id, approval_id) VALUES (${companyId}, ${issueId}, ${richiesta!.id})`;
@@ -215,5 +224,33 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     expect((await app`SELECT status FROM approvals WHERE id = ${richiesta!.id}`)[0]?.status).toBe("pending");
     expect((await app`SELECT testo, versione FROM verifica.issue_verifiche WHERE issue_id = ${issueId}`)[0]).toEqual({ testo: VERIFICA, versione: 1 });
     expect(await app`SELECT 1 FROM verifica.revisioni WHERE issue_id = ${issueId} AND operazione = 'UPDATE'`).toHaveLength(0);
+  });
+
+  it("se il task fallisce dopo l'INSERT non resta niente: né canonico né storico (AGE-6934)", async () => {
+    const { companyId, agentId } = await seedCompany(admin);
+    const id = randomUUID();
+    // come syncIssueLabels con un'etichetta inesistente: errore dopo l'INSERT del task, rollback di tutto
+    await expect(app.begin(async (tx) => {
+      await tx`INSERT INTO issues (id, company_id, title, status, description, created_by_agent_id)
+        VALUES (${id}, ${companyId}, 'Task fallito', 'todo', ${DESC}, ${agentId})`;
+      expect((await tx`SELECT testo FROM verifica.issue_verifiche WHERE issue_id = ${id}`)[0]?.testo).toBe(VERIFICA);
+      await tx`INSERT INTO issue_labels (company_id, issue_id, label_id) VALUES (${companyId}, ${id}, ${randomUUID()})`;
+    })).rejects.toMatchObject({ code: "23503" });
+    expect(await admin`SELECT 1 FROM issues WHERE id = ${id}`).toHaveLength(0);
+    expect(await admin`SELECT 1 FROM verifica.issue_verifiche WHERE issue_id = ${id}`).toHaveLength(0);
+    expect(await admin`SELECT 1 FROM verifica.revisioni WHERE issue_id = ${id}`).toHaveLength(0);
+  });
+
+  it("un INSERT di più task (importazione) scrive il canonico di aperti e chiusi", async () => {
+    const { companyId, agentId } = await seedCompany(admin);
+    const [aperto, chiuso, senza] = [randomUUID(), randomUUID(), randomUUID()];
+    const chiusa = DESC.replace("1.2.3", "7.7.7");
+    await app`INSERT INTO issues (id, company_id, title, status, description, created_by_agent_id) VALUES
+      (${aperto}, ${companyId}, 'Aperto', 'todo', ${DESC}, ${agentId}),
+      (${chiuso}, ${companyId}, 'Chiuso', 'done', ${chiusa}, ${agentId}),
+      (${senza}, ${companyId}, 'Senza', 'done', 'niente sezione', ${agentId})`;
+    const righe = await app`SELECT issue_id, testo, origine FROM verifica.issue_verifiche WHERE issue_id IN ${app([aperto, chiuso, senza])}`;
+    expect(new Map(righe.map((r) => [r.issue_id, r.testo]))).toEqual(new Map([[aperto, VERIFICA], [chiuso, VERIFICA.replace("1.2.3", "7.7.7")]]));
+    expect(righe.every((r) => r.origine === "creazione")).toBe(true);
   });
 });

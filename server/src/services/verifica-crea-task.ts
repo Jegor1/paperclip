@@ -1,5 +1,6 @@
-// AGE-6934: la Verifica canonica (verifica.issue_verifiche) la scrive solo la connessione paperclip_crea_task, con
-// credenziali diverse da quelle dell'app. L'app la legge soltanto. Senza questa connessione il server non scrive
+// AGE-6934: la Verifica canonica (verifica.issue_verifiche) nasce con il task (trigger issues_verifica_alla_nascita,
+// stessa transazione dell'INSERT) e la cambia solo la connessione paperclip_crea_task, con credenziali diverse da
+// quelle dell'app, dopo un'approvazione. L'app la legge soltanto. Senza questa connessione il server non modifica
 // Verifiche (503) e, con un DB esterno, non parte: niente ripiego sulle credenziali ordinarie.
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -43,32 +44,6 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export async function dichiaraAttore(tx: Tx, actor: { agentId?: string | null; userId?: string | null }) {
   await tx.execute(sql`SELECT set_config('paperclip.attore', ${attoreDichiarato(actor)}, true)`);
-}
-
-/**
- * Prima scrittura alla creazione del task, sulla connessione crea-task. Va chiamata dopo l'INSERT del task e
- * prima del suo COMMIT: se fallisce, il task non nasce. Se invece fallisce dopo la transazione dell'app, resta una
- * riga canonica di un task mai nato (id casuale, nessuno la legge): è il caso documentato in LEGGIMI.md.
- */
-export async function scriviVerificaAllaCreazione(input: {
-  issueId: string;
-  companyId: string;
-  testo: string;
-  agentId: string | null;
-  userId: string | null;
-}) {
-  const db = requireCreaTaskDb();
-  await db.transaction(async (tx) => {
-    await dichiaraAttore(tx, { agentId: input.agentId, userId: input.userId });
-    await tx.insert(issueVerifiche).values({
-      issueId: input.issueId,
-      companyId: input.companyId,
-      testo: input.testo,
-      origine: "crea-task",
-      scrittaPerAgenteId: input.agentId,
-      scrittaPerUtenteId: input.userId,
-    });
-  });
 }
 
 /** Testo canonico della Verifica (null se il task non ne ha una). Lettura con il ruolo dell'app. */
