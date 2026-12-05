@@ -78,6 +78,16 @@ export const ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS: ReadonlySet<string> = 
   "issue_reopened_via_comment",
   "issue_comment_mentioned",
 ] as const);
+/**
+ * Wakes that may run on an issue whose blockers are unresolved, in bounded
+ * interaction mode. Besides comments, the backlog-blocker alarm (AGE-7105) asks
+ * the assignee to decide about a blocker parked in backlog; the dependency gate
+ * must not swallow it. Pause holds and ownership keep the narrower set above.
+ */
+export const DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS: ReadonlySet<string> = new Set([
+  ...ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+  "issue_blocker_backlog_stale",
+]);
 const ISSUE_TREE_CONTROL_INTERACTION_WAKE_SOURCES: Readonly<Record<string, ReadonlySet<string>>> = {
   issue_commented: new Set(["issue.comment"]),
   issue_reopened_via_comment: new Set(["issue.comment.reopen"]),

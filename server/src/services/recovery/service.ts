@@ -145,6 +145,7 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { reconcileBacklogBlockerAlarms } from "./backlog-blocker-alarm.js";
 import {
   collectDispositionRepairSourceState,
   dispositionRepairDelayMs,
@@ -6369,6 +6370,8 @@ export function recoveryService(
     legacyRepairDispatchBlock,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
+    reconcileBacklogBlockerAlarms: (opts?: { now?: Date; companyId?: string | null; runId?: string | null }) =>
+      reconcileBacklogBlockerAlarms(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
     readRecoveryTimerIntervalMs,
   };
 }
