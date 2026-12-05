@@ -7095,10 +7095,14 @@ export function issueRoutes(
       companyId: string;
       status: string;
       assigneeAgentId: string | null;
+      assigneeUserId: string | null;
       checkoutRunId?: string | null;
       executionRunId?: string | null;
       executionState?: unknown;
     },
+    activeRecoveryAction: Awaited<
+      ReturnType<typeof recoveryActionsSvc.getActiveForIssue>
+    >,
   ) {
     if (req.actor.type !== "agent") return;
     const actorAgentId = req.actor.agentId;
@@ -7107,15 +7111,28 @@ export function issueRoutes(
     const isSourceOwner = issue.assigneeAgentId === actorAgentId;
     const isExecutionParticipant =
       activeExecutionParticipantAgentId(issue) === actorAgentId;
+    // An unassigned source has no assignee to anchor the management grant.
+    // Its recovery owner is the only agent authority available for repair.
+    const recoveryOwnerAgentId =
+      !issue.assigneeAgentId && !issue.assigneeUserId
+        ? activeRecoveryAction?.ownerAgentId ?? null
+        : null;
+    const isRecoveryOwner = recoveryOwnerAgentId === actorAgentId;
+    const authorityTargetAgentId = issue.assigneeAgentId ?? recoveryOwnerAgentId;
     const hasPolicyGrant = Boolean(
-      issue.assigneeAgentId &&
+      authorityTargetAgentId &&
       (await hasActiveCheckoutManagementOverride(
         actorAgentId,
         issue.companyId,
-        issue.assigneeAgentId,
+        authorityTargetAgentId,
       )),
     );
-    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant) {
+    if (
+      !isSourceOwner &&
+      !isExecutionParticipant &&
+      !isRecoveryOwner &&
+      !hasPolicyGrant
+    ) {
       throw forbidden(
         "Recovery ownership does not authorize this source issue mutation",
         {
@@ -9987,7 +10004,11 @@ export function issueRoutes(
               recoveryAction: activeRecoveryAction,
             });
           } else {
-            await requireRecoverySourceMutationAuthority(req, lockedIssue);
+            await requireRecoverySourceMutationAuthority(
+              req,
+              lockedIssue,
+              activeRecoveryAction,
+            );
           }
 
           if (
@@ -13874,7 +13895,11 @@ export function issueRoutes(
               typeof updateFields.status === "string" &&
               updateFields.status !== existing.status));
         if (recoveryRestrictedSourceMutationRequested) {
-          await requireRecoverySourceMutationAuthority(req, existing);
+          await requireRecoverySourceMutationAuthority(
+            req,
+            existing,
+            activeRecoveryActionBeforeUpdate,
+          );
         }
       }
       if (
