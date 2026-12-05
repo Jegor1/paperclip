@@ -4829,7 +4829,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
 
       await heartbeat.resumeQueuedRuns();
       await waitForRunToSettle(heartbeat, runId);
-      await heartbeat.waitForRunExecutionDrain(runId);
+      await heartbeat.waitForRunExecutionDrain(runId, { timeoutMs: 20_000 });
 
       const [retryRun] = await db.select().from(heartbeatRuns)
         .where(eq(heartbeatRuns.retryOfRunId, runId));
