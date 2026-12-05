@@ -328,6 +328,15 @@ export function costRoutes(
     res.json(rows);
   });
 
+  // AGE-7560: seven-day subscription usage trend (Claude/Codex) from the ledger. Board-only, read-only.
+  router.get("/companies/:companyId/costs/subscription-trend", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoard(req);
+    assertCompanyAccess(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    res.json(await costs.subscriptionTrend(companyId));
+  });
+
   router.get("/companies/:companyId/costs/quota-windows", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);

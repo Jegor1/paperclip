@@ -1,0 +1,2 @@
+- [x] T1 test servizio · [x] T2 test route (rossi prima del codice: route 4/4 KO) · [x] T3 tipi · [x] T4 servizio · [x] T5 route + OpenAPI · [x] T6 client UI · [x] T7 test mirati e typecheck su agenzia-build
+- [x] T8 rilievo QA: esclusi eventi senza heartbeat run (test di regressione rosso → verde)
