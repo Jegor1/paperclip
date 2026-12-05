@@ -149,6 +149,7 @@ import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
 import { assertBlockedHasPath } from "./blocked-path.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
+import { wakeCancelledBlockerDependents } from "./issue-blocker-cancelled-wakeups.js";
 import { parseObject } from "../adapters/utils.js";
 import {
   hydrateSuccessfulRunHandoffLiveness,
@@ -288,12 +289,22 @@ const ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS = [
   "issue.tree_hold_wakeup_deferred",
 ] as const;
 
-export type IssuePostCommitAction = {
-  type: "cancel_native_question_run";
-  runId: string;
-  issueId: string;
-  issueStatus: string;
-};
+export type IssuePostCommitAction =
+  | {
+      type: "cancel_native_question_run";
+      runId: string;
+      issueId: string;
+      issueStatus: string;
+    }
+  | {
+      // Blocco annullato (AGE-7104): queued by every transition to cancelled
+      // that goes through `update`, so all cancellation paths wake dependents.
+      type: "wake_cancelled_blocker_dependents";
+      companyId: string;
+      blockerIssueId: string;
+      requestedByActorType: "agent" | "user" | "system";
+      requestedByActorId: string | null;
+    };
 
 /** Execute side effects that must never run before the issue transaction commits. */
 export async function executeIssuePostCommitActions(
@@ -301,14 +312,40 @@ export async function executeIssuePostCommitActions(
   actions: readonly IssuePostCommitAction[],
 ): Promise<void> {
   if (actions.length === 0) return;
-  const { heartbeatService } = await import("./heartbeat.js");
-  const heartbeat = heartbeatService(db);
+  // Loaded on first use: most cancellations have no blocked dependent to wake.
+  let heartbeatInstance: ReturnType<typeof import("./heartbeat.js").heartbeatService> | null = null;
+  const getHeartbeat = async () => {
+    if (!heartbeatInstance) {
+      const { heartbeatService } = await import("./heartbeat.js");
+      heartbeatInstance = heartbeatService(db);
+    }
+    return heartbeatInstance;
+  };
   const cancelledRunIds = new Set<string>();
+  const wokenBlockerIds = new Set<string>();
   for (const action of actions) {
+    if (action.type === "wake_cancelled_blocker_dependents") {
+      if (wokenBlockerIds.has(action.blockerIssueId)) continue;
+      wokenBlockerIds.add(action.blockerIssueId);
+      try {
+        await wakeCancelledBlockerDependents(db, {
+          ...action,
+          listDependents: (blockerIssueId) =>
+            issueService(db).listBlockedDependentsForCancelledBlocker(blockerIssueId),
+          wakeup: async (agentId, opts) => (await getHeartbeat()).wakeup(agentId, opts),
+        });
+      } catch (err) {
+        logger.warn(
+          { err, issueId: action.blockerIssueId },
+          "failed to wake dependents of cancelled blocker",
+        );
+      }
+      continue;
+    }
     if (cancelledRunIds.has(action.runId)) continue;
     cancelledRunIds.add(action.runId);
     try {
-      await heartbeat.cancelRun(
+      await (await getHeartbeat()).cancelRun(
         action.runId,
         "Task closed while waiting for operator input",
         {
@@ -11637,6 +11674,15 @@ export function issueService(db: Db) {
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });
+        }
+        if (existing.status !== "cancelled" && updated.status === "cancelled") {
+          queuedPostCommitActions.push({
+            type: "wake_cancelled_blocker_dependents",
+            companyId: updated.companyId,
+            blockerIssueId: updated.id,
+            requestedByActorType: actorAgentId ? "agent" : actorUserId ? "user" : "system",
+            requestedByActorId: actorAgentId ?? actorUserId ?? null,
+          });
         }
         if (workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
