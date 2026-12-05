@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agentWakeupRequests,
   agents,
   approvals,
   companies,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
   issues,
@@ -38,6 +40,8 @@ describeEmbeddedPostgres("verification approver wake (AGE-7228)", () => {
   afterEach(async () => {
     await db.delete(issueApprovals);
     await db.delete(approvals);
+    await db.delete(activityLog);
+    await db.delete(heartbeatRunEvents);
     await db.delete(agentWakeupRequests);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -144,7 +148,7 @@ describeEmbeddedPostgres("verification approver wake (AGE-7228)", () => {
           if (opts.idempotencyKey && keys.has(opts.idempotencyKey)) return null;
           if (opts.idempotencyKey) keys.add(opts.idempotencyKey);
           calls.push({ agentId, opts });
-          return null;
+          return { id: randomUUID() };
         },
       };
     }

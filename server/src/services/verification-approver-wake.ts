@@ -64,7 +64,7 @@ type ApproverWakeup = (
     requestedByActorId: null;
     contextSnapshot: Record<string, unknown>;
   },
-) => Promise<unknown>;
+) => Promise<unknown | null>;
 
 /**
  * Re-wakes the named approver of pending verification changes whose wake was
@@ -144,7 +144,7 @@ export async function reconcileStrandedVerificationApprovers(
         approvalId: request.approvalId,
         wakeReason: VERIFICATION_APPROVER_WAKE_REASON,
       },
-    }).then(() => true, () => false);
+    }).then((run) => run != null, () => false);
     if (!queued) continue;
     result.woken += 1;
     result.approvalIds.push(request.approvalId);
