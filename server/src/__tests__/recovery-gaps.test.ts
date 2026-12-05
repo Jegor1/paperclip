@@ -91,7 +91,7 @@ describeEmbeddedPostgres("recoveryGapsService", () => {
       fingerprint: `hold:${issueId}`, evidence: { runId, automaticRecovery: { replay: "blocked" } },
       nextAction: "Board operator: inspect the run.", wakePolicy: { type: "board_escalation" },
     });
-    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "dismissed", resolvedAt: now }).where(eq(issueRecoveryActions.id, action.id));
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", resolvedAt: now }).where(eq(issueRecoveryActions.id, action.id));
     return action.id;
   }
   async function seedBoardAction(team: Team, issueId: string, evidence: Record<string, unknown> = {}) {
