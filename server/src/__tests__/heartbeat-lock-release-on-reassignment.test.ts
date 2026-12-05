@@ -442,19 +442,22 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     expect(issue?.executionRunId).not.toBe(holderRunId);
   });
 
-  it("keeps an unlocked queued run of the current review participant on an in_review issue", async () => {
+  it.each([
+    { lock: "an unlocked", holdsLock: false },
+    { lock: "a lock-holding", holdsLock: true },
+  ])("keeps $lock queued run of the current review participant on an in_review issue", async ({ holdsLock }) => {
     const { companyId, coderAgentId, reviewerAgentId, issueId, holderRunId } =
       await seedCrossAgentScenario({ holderStatus: "queued" });
     // The coder holds the assignment; the reviewer owns the review stage and
-    // has a queued run that has not claimed the lock yet.
+    // has a queued run, either still unlocked or already in executionRunId.
     await db.update(heartbeatRuns).set({ agentId: reviewerAgentId }).where(eq(heartbeatRuns.id, holderRunId));
     await db
       .update(issues)
       .set({
         assigneeAgentId: coderAgentId,
-        executionRunId: null,
-        executionAgentNameKey: null,
-        executionLockedAt: null,
+        ...(holdsLock
+          ? {}
+          : { executionRunId: null, executionAgentNameKey: null, executionLockedAt: null }),
         executionState: {
           status: "pending",
           currentStageId: randomUUID(),
