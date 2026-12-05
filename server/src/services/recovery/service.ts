@@ -561,6 +561,9 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
+// AGE-7069: age after which a deferred_issue_execution wake with no live run on
+// the issue is considered orphaned (its lock holder is gone) by liveness checks.
+const DEFERRED_ISSUE_WAKE_ORPHAN_AFTER_MS = 10 * 60 * 1000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 
 const PROVIDER_QUOTA_ERROR_RE =
@@ -1129,6 +1132,14 @@ export function recoveryService(
           and(
             eq(agentWakeupRequests.companyId, companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            // AGE-7069: a deferral is only promoted when the lock holder
+            // releases. Once it is older than the orphan window and no live run
+            // exists for the issue (the `run` branch above), nothing will ever
+            // promote it, so it must not hide the issue from the stranded sweep.
+            gt(
+              agentWakeupRequests.createdAt,
+              new Date(Date.now() - DEFERRED_ISSUE_WAKE_ORPHAN_AFTER_MS),
+            ),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
             agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
           ),

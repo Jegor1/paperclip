@@ -38,6 +38,9 @@ const TASK_WATCHDOG_TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed
 // false-positive stopped-subtree review. The periodic watchdog reconciler
 // re-evaluates after the window, so a genuinely idle issue still triggers.
 const TASK_WATCHDOG_FIRST_RUN_GRACE_MS = 15_000;
+// AGE-7069: an assigned todo leaf with no run, blocker, wait or fresh wake for
+// this long is reported as stopped even if other issues in the subtree are live.
+const TASK_WATCHDOG_STALLED_LEAF_AFTER_MS = 30 * 60 * 1000;
 
 type ActorFields = {
   agentId?: string | null;
@@ -81,6 +84,8 @@ export type TaskWatchdogClassifierPath = {
   issueId: string | null;
   agentId?: string | null;
   status: string;
+  // Used by the stalled-leaf rule to tell a fresh wake from an orphaned one.
+  createdAt?: Date | string | null;
 };
 
 export type TaskWatchdogClassifierWaitingPath = {
@@ -204,6 +209,11 @@ export type TaskWatchdogClassifierInput = {
   // Such issues are never treated as "pending first run" — they have
   // demonstrably executed, so a stop is genuine rather than a snapshot race.
   completedRunIssueIds?: string[];
+  // AGE-7069: when set (with `evaluatedAt`), an assigned `todo` leaf with no run
+  // of its own, no blocker, no pending wait, no fresh wake and no activity for
+  // this long is a stalled leaf. A live path elsewhere in the subtree (or an
+  // orphaned wake on the leaf itself) no longer masks it as `live`.
+  stalledLeafAfterMs?: number | null;
 };
 
 type TaskWatchdogWakeupOptions = {
@@ -368,6 +378,39 @@ function isShrinkOfReviewedSnapshot(
   });
 }
 
+// AGE-7069: assigned todo leaves that no execution path is going to pick up.
+function findStalledLeafIds(
+  input: TaskWatchdogClassifierInput,
+  included: TaskWatchdogClassifierIssue[],
+) {
+  const stalled = new Set<string>();
+  const evaluatedAtMs = toEpochMs(input.evaluatedAt);
+  const afterMs = input.stalledLeafAfterMs ?? 0;
+  if (evaluatedAtMs == null || afterMs <= 0) return stalled;
+  const companyId = input.watchdog.companyId;
+  const parentIds = new Set(included.map((issue) => issue.parentId).filter((id): id is string => Boolean(id)));
+  const blockedIds = new Set((input.blockers ?? [])
+    .filter((relation) => relation.companyId === companyId)
+    .map((relation) => relation.blockedIssueId));
+  const runIds = pathIssueIds(input.activeRuns, companyId);
+  const isOld = (value: Date | string | null | undefined) => {
+    const ms = toEpochMs(value);
+    return ms != null && evaluatedAtMs - ms >= afterMs;
+  };
+  for (const issue of included) {
+    if (issue.status !== "todo" || !issue.assigneeAgentId || parentIds.has(issue.id)) continue;
+    if (blockedIds.has(issue.id) || runIds.has(issue.id)) continue;
+    if (waitingPathIds(input.pendingInteractions, companyId, issue.id).length > 0) continue;
+    if (waitingPathIds(input.pendingApprovals, companyId, issue.id).length > 0) continue;
+    if (!isOld(issue.updatedAt) || (issue.latestCommentAt != null && !isOld(issue.latestCommentAt))) continue;
+    const wakes = (input.queuedWakeRequests ?? []).filter((path) =>
+      path.companyId === companyId && path.issueId === issue.id);
+    if (!wakes.every((path) => isOld(path.createdAt))) continue;
+    stalled.add(issue.id);
+  }
+  return stalled;
+}
+
 export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput): TaskWatchdogClassifierResult {
   const issuesById = new Map(input.issues.map((issue) => [issue.id, issue]));
   const root = issuesById.get(input.watchdog.issueId);
@@ -413,7 +456,8 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
     ...pathIssueIds(input.queuedWakeRequests, input.watchdog.companyId),
   ].filter((issueId) => includedIdSet.has(issueId));
   const uniqueLiveIssueIds = [...new Set(liveIssueIds)].sort();
-  if (uniqueLiveIssueIds.length > 0) {
+  const stalledLeafIds = findStalledLeafIds(input, included);
+  if (uniqueLiveIssueIds.length > 0 && stalledLeafIds.size === 0) {
     return {
       state: "live",
       reason: "At least one issue in the watched subtree has a live run, queued wake, or scheduled retry.",
@@ -987,6 +1031,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           agentId: agentWakeupRequests.agentId,
           status: agentWakeupRequests.status,
           payload: agentWakeupRequests.payload,
+          createdAt: agentWakeupRequests.createdAt,
         })
         .from(agentWakeupRequests)
         .where(and(
@@ -1114,12 +1159,14 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         agentId: row.agentId,
         status: row.status,
         issueId: issueIdFromWakePayload(row.payload),
+        createdAt: row.createdAt,
       })),
       blockers: blockerRows,
       pendingInteractions: interactionRows,
       pendingApprovals: approvalRows,
       evaluatedAt,
       firstRunGraceMs: TASK_WATCHDOG_FIRST_RUN_GRACE_MS,
+      stalledLeafAfterMs: TASK_WATCHDOG_STALLED_LEAF_AFTER_MS,
       completedRunIssueIds,
     } satisfies TaskWatchdogClassifierInput;
   }
