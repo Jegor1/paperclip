@@ -136,6 +136,30 @@ describe.skipIf(!support.supported)("heartbeat run completion boundary", () => {
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, expected, expect.any(String), expect.objectContaining({ keepIdleOnFailure: result.errorCode === "provider_quota" }));
   });
 
+  it.each(["acpx_handshake_timeout", "acpx_connection_close", "duplex_channel_lost"])(
+    "returns the agent to idle only when retry is scheduled for %s",
+    async (errorCode) => {
+      const f = await fixture();
+      Object.assign(f.input.adapterResult, { exitCode: 1, errorCode, errorMessage: errorCode });
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled", run: f.run, dueAt: new Date(), reusedExisting: false } as never);
+      await f.completion.completeRun(f.input);
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledOnce();
+      expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", errorCode, expect.objectContaining({ keepIdleOnFailure: true }));
+    },
+  );
+
+  it("keeps the agent in error after the retry budget is exhausted", async () => {
+    const f = await fixture();
+    Object.assign(f.input.adapterResult, {
+      exitCode: 1, errorCode: "acpx_handshake_timeout", errorMessage: "acpx_handshake_timeout",
+    });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 });
+    await f.completion.completeRun(f.input);
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      f.agent.id, "failed", "acpx_handshake_timeout", expect.objectContaining({ keepIdleOnFailure: false }),
+    );
+  });
+
   it.each(["completeRun", "failRun"] as const)("waits for an owned Stop before %s can write a competing outcome", async operation => {
     const f = await fixture();
     let settle!: () => void;

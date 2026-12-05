@@ -7263,7 +7263,7 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
   // A runtime whose one turn fails. The `beforeResult` hook runs at the exact
   // point the ACP terminal resolves, so the test orders channel activity before
   // the failed finalization when it needs to.
-  function runtimeWithFailedResult(beforeResult?: () => void) {
+  function runtimeWithFailedResult(beforeResult?: () => void, failure = new Error("agent failed")) {
     return {
       ensureSession: async () => ({
         backendSessionId: "backend-session",
@@ -7276,7 +7276,7 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
         })(),
         result: (async () => {
           beforeResult?.();
-          return { status: "failed" as const, error: new Error("agent failed") };
+          return { status: "failed" as const, error: failure };
         })(),
         cancel: async () => {},
       }),
@@ -7471,6 +7471,22 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     fake.emitLoss("provider_exit");
     expect(fake.readDisposition().failed).toBe(true);
     expect(fake.readDisposition().lossReason).toBe("provider_exit");
+  });
+
+  it("classifies a closed ACP connection as a transient retry candidate", async () => {
+    const sandbox = await setupRemoteSandbox();
+    const fake = createFakeBridgeHandle();
+    const failure = Object.assign(new Error("ACP agent disconnected during request (connection_close, exit=null, signal=null)"), {
+      detailCode: "AGENT_DISCONNECTED", reason: "connection_close",
+    });
+    const result = await runRemote(fake.handle, runtimeWithFailedResult(undefined, failure), sandbox);
+
+    expect(result).toMatchObject({
+      exitCode: 1,
+      errorCode: "acpx_connection_close",
+      errorFamily: "transient_upstream",
+      resultJson: { status: "failed", errorFamily: "transient_upstream" },
+    });
   });
 
   it("marks an orderly completion on a failed terminal so the teardown loss emits no false loss", async () => {
@@ -7808,10 +7824,29 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
       // The run terminalizes promptly on its own; no server restart needed.
       expect(result.exitCode).not.toBe(0);
       expect(result.errorCode).toBe("acpx_handshake_timeout");
+      expect(result.errorMeta).toMatchObject({ retryable: true });
       expect(result.resultJson).toMatchObject({ phase: "ensure_session" });
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("marks an ACP connection_close during the handshake as retryable", async () => {
+    const root = await makeTempRoot();
+    const failure = Object.assign(new Error("ACP agent disconnected during request (connection_close, exit=null, signal=null)"), {
+      detailCode: "AGENT_DISCONNECTED", reason: "connection_close",
+    });
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({ ensureSession: async () => { throw failure; }, close: async () => {} }) as never,
+    });
+    const result = await execute({
+      runId: "run-connection-close",
+      agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") },
+      context: {}, onLog: async () => {}, onMeta: async () => {},
+    } as never);
+
+    expect(result).toMatchObject({ errorCode: "acpx_connection_close", errorMeta: { retryable: true } });
   });
 
   it("never promotes a late ensureSession resolution into the live handle after a guard rejection", async () => {
