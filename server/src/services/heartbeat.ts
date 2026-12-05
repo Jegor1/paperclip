@@ -514,6 +514,7 @@ import {
 } from "./recovery/stranded-notice.js";
 
 import { recoveryService } from "./recovery/service.js";
+import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
 import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
 import {
   createRunDispatch,
@@ -1790,6 +1791,12 @@ export function heartbeatService(
     return recovery.reconcileStrandedAssignedIssues({
       issueCreatedAtGte: await getWorktreeExecutionCutoff(),
     });
+  }
+
+  let escalationRecovery: ReturnType<typeof escalationRecoveryService> | null = null;
+  async function reconcileEscalationBlockedIssues(opts?: Parameters<ReturnType<typeof escalationRecoveryService>["reconcile"]>[0]) {
+    escalationRecovery ??= escalationRecoveryService(db, { enqueueWakeup });
+    return escalationRecovery.reconcile(opts);
   }
 
   async function sweepStaleIssueLocks() {
@@ -5305,6 +5312,7 @@ export function heartbeatService(
     scheduleBoundedRetry,
 
     reconcileStrandedAssignedIssues,
+    reconcileEscalationBlockedIssues,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 

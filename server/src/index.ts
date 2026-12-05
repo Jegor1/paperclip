@@ -1571,6 +1571,13 @@ async function startServerWithDatabaseTeardown(
             "startup session-goal recovery resumed durable agent goals",
           );
         }
+        const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
+          logger.error({ err }, "startup escalation recovery failed");
+          return null;
+        });
+        if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
+          logger.warn({ ...escalationRestored }, "startup recovery restarted tasks blocked by a board escalation");
+        }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
         if (
           promotion.promoted > 0 ||
@@ -1809,6 +1816,13 @@ async function startServerWithDatabaseTeardown(
             .then(() => heartbeat.promoteDueScheduledRetries())
             .then(async (promotion) => {
               await heartbeat.resumeQueuedRuns();
+              const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
+                logger.error({ err }, "periodic escalation recovery failed");
+                return null;
+              });
+              if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
+                logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
+              }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
               if (
                 promotion.promoted > 0 ||
