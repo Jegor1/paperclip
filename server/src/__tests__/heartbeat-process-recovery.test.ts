@@ -14,6 +14,7 @@ import { remoteTerminationReceipt } from "../services/remote-execution-terminati
 import {
   ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY,
   ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS,
+  promoteOrphanDeferredWake,
 } from "../services/recovery/orphan-deferred-promotion.js";
 import { legacyDispositionFingerprint, LEGACY_DISPOSITION_REPAIR_INSTRUCTION } from "../services/recovery/legacy-continuation.js";
 import * as controllerLeases from "../services/legacy-controller-lease.js";
@@ -12217,6 +12218,75 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       expect(wake?.status).toBe("failed");
       const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(issue?.status).toBe("blocked");
+    });
+
+    it("holds the issue lock from failing the capped wake to blocking, so a reassignment or a second sweep waits", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      const assigneeB = randomUUID();
+      await db.insert(agents).values({
+        id: assigneeB, companyId, name: "AssigneeB", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const wakeId = await seedOrphanWake({
+        companyId, agentId, issueId, ageMs: 11 * 60_000,
+        payload: { [ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY]: ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS },
+      });
+      const hooks = { resolveResponsibleUserId: async () => "user-1" };
+      const settled = (promise: Promise<unknown>) => {
+        let done = false;
+        void promise.finally(() => { done = true; });
+        return () => done;
+      };
+      let reassignment: Promise<unknown> | null = null;
+      let secondSweep: ReturnType<typeof promoteOrphanDeferredWake> | null = null;
+
+      const sweepA = await promoteOrphanDeferredWake(db, { companyId, issueId }, {
+        ...hooks,
+        afterWakeExhausted: async (pausedWakeId) => {
+          expect(pausedWakeId).toBe(wakeId);
+          reassignment = issueService(db).update(issueId, { assigneeAgentId: assigneeB, companyGuard: companyId });
+          secondSweep = promoteOrphanDeferredWake(db, { companyId, issueId }, hooks);
+          const reassignmentDone = settled(reassignment);
+          const secondSweepDone = settled(secondSweep);
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          // Both need the issue row this transaction still holds.
+          expect(reassignmentDone()).toBe(false);
+          expect(secondSweepDone()).toBe(false);
+        },
+      });
+
+      expect(sweepA).toMatchObject({ kind: "exhausted", wakeId });
+      if (sweepA.kind !== "exhausted") throw new Error("expected exhausted");
+      // A blocked the issue while it still belonged to A, in the wake's transaction.
+      expect(sweepA.blockedIssue).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
+      await reassignment;
+      expect(await secondSweep).toMatchObject({ kind: "none" });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue?.assigneeAgentId).toBe(assigneeB);
+      expect(await runsOfIssue(issueId)).toHaveLength(0);
+    });
+
+    it("does not block an issue reassigned to B before the capped sweep takes the lock", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      const assigneeB = randomUUID();
+      await db.insert(agents).values({
+        id: assigneeB, companyId, name: "AssigneeB", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const wakeId = await seedOrphanWake({
+        companyId, agentId, issueId, ageMs: 11 * 60_000,
+        payload: { [ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY]: ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS },
+      });
+      await issueService(db).update(issueId, { assigneeAgentId: assigneeB, companyGuard: companyId });
+
+      const outcome = await promoteOrphanDeferredWake(
+        db, { companyId, issueId }, { resolveResponsibleUserId: async () => "user-1" },
+      );
+
+      expect(outcome.kind).toBe("none");
+      expect(outcome.cancelledExAssigneeWakeIds).toEqual([wakeId]);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue).toMatchObject({ status: "todo", assigneeAgentId: assigneeB });
     });
   });
 

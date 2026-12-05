@@ -4064,6 +4064,8 @@ export function recoveryService(
     notice?: StrandedRecoveryNoticeSeed | null;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
+    /** The caller already blocked the issue under its own lock; only record and notify. */
+    alreadyBlocked?: typeof issues.$inferSelect;
   }) {
     if (isStrandedIssueRecoveryIssue(input.issue)) {
       return escalateStrandedRecoveryIssueInPlace({
@@ -4100,7 +4102,7 @@ export function recoveryService(
       input.issue.companyId,
       input.issue.id,
     );
-    const updated = await issuesSvc.update(input.issue.id, {
+    const updated = input.alreadyBlocked ?? await issuesSvc.update(input.issue.id, {
       status: "blocked",
       blockedByIssueIds: blockerIds,
     });
@@ -5296,7 +5298,19 @@ export function recoveryService(
           continue;
         }
         if (orphanPromotion?.kind === "exhausted") {
-          const updated = await escalateStrandedAssignedIssue({
+          // The block itself was written with the wake failure. Notify only
+          // while the issue is still that blocked one: a later reassignment
+          // or run owns it now.
+          const [current] = await db
+            .select()
+            .from(issues)
+            .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+          const stillBlockedForAssignee =
+            current?.status === "blocked" &&
+            current.assigneeAgentId === orphanPromotion.blockedIssue.assigneeAgentId &&
+            current.assigneeUserId === orphanPromotion.blockedIssue.assigneeUserId;
+          const updated = stillBlockedForAssignee ? await escalateStrandedAssignedIssue({
+            alreadyBlocked: current,
             issue,
             previousStatus: "todo",
             latestRun,
@@ -5308,7 +5322,7 @@ export function recoveryService(
               title: "Pending wake never started",
               tone: "danger",
             },
-          });
+          }) : null;
           if (updated) {
             result.escalated += 1;
             result.issueIds.push(issue.id);
