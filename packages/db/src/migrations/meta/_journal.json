@@ -2339,6 +2339,13 @@
       "when": 1793370224505,
       "tag": "0335_issue_verifica_separata",
       "breakpoints": true
+    },
+    {
+      "idx": 336,
+      "version": "7",
+      "when": 1796382000000,
+      "tag": "0336_run_model_snapshot",
+      "breakpoints": true
     }
   ]
 }

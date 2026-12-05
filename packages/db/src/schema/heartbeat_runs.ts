@@ -55,6 +55,11 @@ export const heartbeatRuns = pgTable(
     usageJson: jsonb("usage_json").$type<Record<string, unknown>>(),
     resultJson: jsonb("result_json").$type<Record<string, unknown>>(),
     runtimeMode: text("runtime_mode").notNull().default("legacy"),
+    // Resolved at dispatch time, after task overrides and native model fallback.
+    adapterTypeSnapshot: text("adapter_type_snapshot"),
+    providerSnapshot: text("provider_snapshot"),
+    modelSnapshot: text("model_snapshot"),
+    taskPhaseSnapshot: text("task_phase_snapshot"),
     runtimeModeResolverVersion: text("runtime_mode_resolver_version"),
     runtimeModeReason: text("runtime_mode_reason"),
     runtimeModeResolvedAt: timestamp("runtime_mode_resolved_at", { withTimezone: true }),
