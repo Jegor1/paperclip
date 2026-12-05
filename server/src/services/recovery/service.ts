@@ -4201,21 +4201,22 @@ export function recoveryService(
       // Recovery observes candidates before asynchronous policy checks. Serialize
       // its effects with operator decisions; a stale observation grants no new
       // authority to block, assign, or create a recovery action for this task.
+      const observed = input.alreadyBlocked ?? input.issue;
       const current = await tx.select().from(issues).where(and(
         eq(issues.companyId, input.issue.companyId),
         eq(issues.id, input.issue.id),
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || current.hiddenAt
-        || current.status !== input.issue.status
+        || current.status !== observed.status
         || ["done", "cancelled"].includes(current.status)
-        || current.statusVersion !== input.issue.statusVersion
-        || current.lastStatusDecisionId !== input.issue.lastStatusDecisionId
-        || current.assigneeAgentId !== input.issue.assigneeAgentId
-        || current.assigneeUserId !== input.issue.assigneeUserId
-        || current.executionRunId !== input.issue.executionRunId
-        || current.checkoutRunId !== input.issue.checkoutRunId
-        || current.executionAgentNameKey !== input.issue.executionAgentNameKey
-        || current.updatedAt.getTime() !== input.issue.updatedAt.getTime()) {
+        || current.statusVersion !== observed.statusVersion
+        || current.lastStatusDecisionId !== observed.lastStatusDecisionId
+        || current.assigneeAgentId !== observed.assigneeAgentId
+        || current.assigneeUserId !== observed.assigneeUserId
+        || current.executionRunId !== observed.executionRunId
+        || current.checkoutRunId !== observed.checkoutRunId
+        || current.executionAgentNameKey !== observed.executionAgentNameKey
+        || current.updatedAt.getTime() !== observed.updatedAt.getTime()) {
         return null;
       }
 

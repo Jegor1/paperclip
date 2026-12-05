@@ -11890,12 +11890,15 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       const capped = await heartbeat.reconcileStrandedAssignedIssues();
 
       expect(capped.orphanDeferredPromoted).toBe(0);
+      expect(capped.escalated).toBe(1);
       expect(capped.assignmentDispatched).toBe(0);
       expect(await runsOfIssue(issueId)).toHaveLength(0);
       const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
       expect(wake?.status).toBe("failed");
       const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(issue?.status).toBe("blocked");
+      const comments = await selectRecoveryCommentsForIssue(issueId);
+      expect(comments.some((comment) => comment.body?.includes("Paperclip promoted the pending wake"))).toBe(true);
     });
 
     it("holds the issue lock from failing the capped wake to blocking, so a reassignment or a second sweep waits", async () => {

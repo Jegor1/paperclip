@@ -116,6 +116,7 @@ async function deliverLocalCallback(target: URL) {
 
 /** Run a provider sign-in in the private home of one managed connection attempt. */
 export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "google", home: string): LocalBrowserLoginState {
+  if (provider === "google") return startAntigravityBrowserLogin(home);
   const controller = new AbortController();
   const state: LocalBrowserLoginState = { abort: () => controller.abort() };
   const args = provider === "anthropic" ? ["auth", "login", "--claudeai"] : ["login", "--device-auth"];
