@@ -7,7 +7,8 @@
      è di quel task e, con agente assegnatario, di quell'agente;
    - run holder: run `queued`/`running`/`scheduled_retry` con `contextSnapshot.issueId` nel grafo;
    - wake: la query legge `agentId`, `status`, `createdAt`; `queued` vale con lo stesso agente,
-     `deferred_issue_execution` passa da `isDeferredWakeLiveExecutionPath`;
+     `deferred_issue_execution` passa da `isDeferredWakeLiveExecutionPath`
+     con `createdAt` nullo, cioè vale solo con holder vivo (niente finestra di freschezza);
    - `classifyPath`: percorso vivo → covered; attesa esplicita/persona → `waiting`; `in_review` →
      stalled; il resto come oggi; nei rami intermedi la precedenza è attention > stalled > waiting;
    - radice: `waitingBlockerCount`, stato `stalled` con `reason: "explicit_wait"`;

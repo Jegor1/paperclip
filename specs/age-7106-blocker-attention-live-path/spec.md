@@ -37,8 +37,9 @@ Requisiti:
 
 ## Clarify
 
-- Wake differita «recente senza holder»: vale il criterio condiviso di AGE-7073 (finestra di 10
-  minuti), per non divergere da grafo, recupero e watchdog. La wake orfana vecchia non conta.
+- Wake differita «recente senza holder»: non copre, a qualunque età. In blockerAttention conta solo
+  l'holder vivo (R1c); la finestra di freschezza di AGE-7073 resta valida per grafo, recupero e
+  watchdog, non per marcare una catena `covered`.
 - Run in esecuzione di un ex assegnatario: non copre (il task non è più suo).
 - Attesa esplicita a monte di una catena: l'anello che ha l'attesa è l'anello finale di quel ramo,
   come oggi.
