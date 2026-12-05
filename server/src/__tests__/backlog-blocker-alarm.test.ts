@@ -431,5 +431,41 @@ describeEmbeddedPostgres("backlog blocker alarm", () => {
         await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.reason, BACKLOG_BLOCKER_ALARM_WAKE_REASON)),
       ).toHaveLength(1);
     });
+
+    it("keeps retrying while the real queue skips the wake, then queues it once", async () => {
+      const now = new Date(Date.now() + 10 * HOUR);
+      const { agentId, dependentIssueId } = await seedChain({ backlogEnteredAt: new Date() });
+      const setWakeOnDemand = (wakeOnDemand: boolean) =>
+        db
+          .update(agents)
+          .set({ runtimeConfig: { heartbeat: { wakeOnDemand, maxConcurrentRuns: 1 } } })
+          .where(eq(agents.id, agentId));
+      const agentWakes = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+
+      await setWakeOnDemand(false);
+      const first = await heartbeatService(db).reconcileBacklogBlockerAlarms({ now });
+      expect(first.alarmed).toBe(0);
+      const skipped = await agentWakes();
+      expect(skipped.length).toBeGreaterThan(0);
+      expect(skipped.every((wake) => wake.status === "skipped")).toBe(true);
+
+      // The skipped row carries the episode key but is not a queued wake.
+      const second = await heartbeatService(db).reconcileBacklogBlockerAlarms({ now });
+      expect(second.checked).toBe(1);
+      expect(second.alarmed).toBe(0);
+      expect(second.alreadyAlarmed).toBe(0);
+
+      await setWakeOnDemand(true);
+      const third = await heartbeatService(db).reconcileBacklogBlockerAlarms({ now });
+      expect(third.alarmed).toBe(1);
+      const effective = (await agentWakes()).filter((wake) => wake.status !== "skipped");
+      expect(effective).toHaveLength(1);
+      expect(effective[0]!.reason).toBe(BACKLOG_BLOCKER_ALARM_WAKE_REASON);
+
+      const fourth = await heartbeatService(db).reconcileBacklogBlockerAlarms({ now });
+      expect(fourth.checked).toBe(0);
+      expect((await agentWakes()).filter((wake) => wake.status !== "skipped")).toHaveLength(1);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, dependentIssueId))).toHaveLength(1);
+    });
   });
 });

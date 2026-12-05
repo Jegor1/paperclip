@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, lte, notExists, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, lte, notExists, notInArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agentWakeupRequests, agents, issueRelations, issues } from "@paperclipai/db";
@@ -17,6 +17,7 @@ import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js"
  */
 export const BACKLOG_BLOCKER_ALARM_THRESHOLD_MS = 3 * 60 * 60 * 1000;
 export const BACKLOG_BLOCKER_ALARM_WAKE_REASON = "issue_blocker_backlog_stale";
+const BACKLOG_BLOCKER_ALARM_NOT_QUEUED_STATUSES = ["skipped", "failed", "cancelled"];
 export const BACKLOG_BLOCKER_ALARM_ACTIVITY_ACTION = "issue.blocker_backlog_alarm_emitted";
 export const BACKLOG_BLOCKER_ALARM_WAKE_QUEUED_ACTION = "issue.blocker_backlog_alarm_wake_queued";
 const BACKLOG_BLOCKER_ALARM_ACTOR_ID = "issue_blocker_backlog_alarm";
@@ -153,6 +154,10 @@ export async function reconcileBacklogBlockerAlarms(
       .where(and(
         eq(agentWakeupRequests.companyId, candidate.companyId),
         eq(agentWakeupRequests.idempotencyKey, episodeKey),
+        // The queue stores a refused wake (wakeOnDemand off, budget hold) as a
+        // skipped row with the same key: only a wake actually queued closes
+        // the episode.
+        notInArray(agentWakeupRequests.status, BACKLOG_BLOCKER_ALARM_NOT_QUEUED_STATUSES),
       ))
       .limit(1);
 
