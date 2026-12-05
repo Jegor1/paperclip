@@ -491,4 +491,100 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       .where(eq(heartbeatRuns.id, holderRunId));
     expect(reviewerRun).toEqual({ status: "queued", errorCode: null });
   });
+
+  // AGE-7075: the former assignee's queued run reaches the claim gate after the
+  // reassignment. The stale cancellation must hand the issue to the new
+  // assignee's deferred wake instead of leaving it orphaned.
+  async function seedStaleClaimScenario() {
+    const seeded = await seedCrossAgentScenario({ holderStatus: "queued" });
+    await db
+      .update(issues)
+      .set({ status: "todo", executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+      .where(eq(issues.id, seeded.issueId));
+    const deferredWakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: deferredWakeId,
+      companyId: seeded.companyId,
+      agentId: seeded.reviewerAgentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId: seeded.issueId },
+      status: "deferred_issue_execution",
+      requestedByActorType: "user",
+      requestedByActorId: "local-board",
+    });
+    await occupyOnlySlot(seeded.companyId, seeded.reviewerAgentId);
+    return { ...seeded, deferredWakeId };
+  }
+
+  async function reviewerQueuedRuns(companyId: string, reviewerAgentId: string) {
+    return db
+      .select({ id: heartbeatRuns.id, wakeupRequestId: heartbeatRuns.wakeupRequestId })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.agentId, reviewerAgentId),
+          eq(heartbeatRuns.status, "queued"),
+        ),
+      );
+  }
+
+  it("promotes the new assignee's deferred wake when the claim gate cancels the former assignee's queued run", async () => {
+    const { companyId, coderAgentId, reviewerAgentId, holderRunId, deferredWakeId } =
+      await seedStaleClaimScenario();
+
+    await heartbeat.resumeQueuedRunsForAgent(companyId, coderAgentId);
+
+    const [holder] = await db
+      .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, holderRunId));
+    expect(holder).toEqual({ status: "cancelled", errorCode: "issue_assignee_changed" });
+    const queued = await reviewerQueuedRuns(companyId, reviewerAgentId);
+    expect(queued).toHaveLength(1);
+    const [wake] = await db
+      .select({ status: agentWakeupRequests.status })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, deferredWakeId));
+    expect(wake?.status).not.toBe("deferred_issue_execution");
+
+    // A second pass over the same state is idempotent.
+    await heartbeat.resumeQueuedRunsForAgent(companyId, coderAgentId);
+    expect(await reviewerQueuedRuns(companyId, reviewerAgentId)).toHaveLength(1);
+  });
+
+  it("does not promote pending wakes or start a run when the operator stops the former assignee's run", async () => {
+    const { companyId, coderAgentId, reviewerAgentId, holderRunId, deferredWakeId } =
+      await seedStaleClaimScenario();
+
+    // The former assignee's run already started; the operator stops it and the
+    // provider acknowledges, as in the board operator Stop route.
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "running", startedAt: new Date() })
+      .where(eq(heartbeatRuns.id, holderRunId));
+    await heartbeat.cancelRun(holderRunId, "Cancelled by a board operator", {
+      resultJson: {
+        cancelledByActorType: "user",
+        cancelledByUserId: "local-board",
+        executionCancellation: { state: "acknowledged" },
+      },
+    });
+    await heartbeat.resumeQueuedRunsForAgent(companyId, coderAgentId);
+    await heartbeat.resumeQueuedRunsForAgent(companyId, reviewerAgentId);
+
+    const [holder] = await db
+      .select({ status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, holderRunId));
+    expect(holder?.status).toBe("cancelled");
+    expect(await reviewerQueuedRuns(companyId, reviewerAgentId)).toHaveLength(0);
+    const [wake] = await db
+      .select({ status: agentWakeupRequests.status })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, deferredWakeId));
+    expect(wake?.status).toBe("deferred_issue_execution");
+  });
 });
