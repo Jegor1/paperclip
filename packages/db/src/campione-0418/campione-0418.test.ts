@@ -242,6 +242,26 @@ describeEmbedded("campione 0418 su Postgres embedded", () => {
     expect(esito.coerente).toBe(true);
     expect((await inspectMigrations(destinazione)).status).toBe("upToDate");
     expect(await contaVerifica(destinazione)).toEqual(campione.attese_0418);
+    // AGE-7772: prove sintetiche puntuali della migrazione 0418/0335 per i casi
+    // assenti nel DB operativo della company default. Non sono prove operative.
+    const sqlDest = postgres(destinazione, { max: 1, onnotice: () => {} });
+    try {
+      const caso = (n: number) => campione.casi.find((c) => c.caso === n)!.issue_id;
+      const descrizione = (n: number) => String(campione.tabelle.issues.find((i) => i.id === caso(n))!.description);
+      const verifica2 = await sqlDest<{ testo: string }[]>`select testo from verifica.issue_verifiche where issue_id = ${caso(2)}`;
+      expect(verifica2).toHaveLength(1);
+      expect(verifica2[0]!.testo).toBe(leggiVerifica(descrizione(2)).testo);
+      expect(await sqlDest`select motivo from verifica.da_ricontrollare where issue_id = ${caso(2)} and motivo = 'piu_sezioni_verifica'`).toHaveLength(1);
+
+      const verifica3 = await sqlDest<{ testo: string }[]>`select testo from verifica.issue_verifiche where issue_id = ${caso(3)}`;
+      expect(verifica3).toEqual([{ testo: "" }]);
+      expect(await sqlDest`select motivo from verifica.da_ricontrollare where issue_id = ${caso(3)} and motivo = 'verifica_vuota'`).toHaveLength(1);
+
+      expect(await sqlDest`select issue_id from verifica.issue_verifiche where issue_id = ${caso(4)}`).toHaveLength(0);
+      expect(await sqlDest`select motivo from verifica.da_ricontrollare where issue_id = ${caso(4)}`).toHaveLength(0);
+    } finally {
+      await sqlDest.end({ timeout: 1 });
+    }
     // Il DB non vuoto viene rifiutato: niente import su database già in uso.
     await expect(importaCampione(destinazione, campione, { applicaSuccessive: false })).rejects.toThrow(/vuoto/);
     await rm(polmone, { recursive: true, force: true });
