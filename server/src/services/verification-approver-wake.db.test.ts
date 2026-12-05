@@ -10,8 +10,11 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
+  issueRelations,
+  issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
+import { and, eq, like } from "drizzle-orm";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -38,6 +41,8 @@ describeEmbeddedPostgres("verification approver wake (AGE-7228)", () => {
     db = createDb(tempDb.connectionString);
   }, 20_000);
   afterEach(async () => {
+    await db.delete(issueThreadInteractions);
+    await db.delete(issueRelations);
     await db.delete(issueApprovals);
     await db.delete(approvals);
     await db.delete(activityLog);
@@ -194,6 +199,92 @@ describeEmbeddedPostgres("verification approver wake (AGE-7228)", () => {
       for (let i = 0; i < VERIFICATION_APPROVER_MAX_WAKES; i += 1) await seedApproverWake(s, "cancelled", later(i * 20));
       const r = recorder();
       expect((await reconcileStrandedVerificationApprovers(db, { enqueueWakeup: r.enqueueWakeup, now: later(600) })).woken).toBe(0);
+    });
+
+    // Writes to the real agent_wakeup_requests table, so only the database can
+    // refuse a duplicate key. The barrier makes both passes read wakes=1 before
+    // either one enqueues.
+    function persistentQueue(parties: number) {
+      let arrived = 0;
+      let release!: () => void;
+      const barrier = new Promise<void>((resolve) => { release = resolve; });
+      return {
+        enqueueWakeup: async (agentId: string, opts: Record<string, any> = {}) => {
+          arrived += 1;
+          if (arrived >= parties) release();
+          await barrier;
+          const [agent] = await db.select({ companyId: agents.companyId }).from(agents).where(eq(agents.id, agentId));
+          const [row] = await db.insert(agentWakeupRequests).values({
+            companyId: agent!.companyId,
+            agentId, source: opts.source, triggerDetail: opts.triggerDetail, reason: opts.reason,
+            payload: opts.payload, status: "queued", idempotencyKey: opts.idempotencyKey,
+          }).returning({ id: agentWakeupRequests.id });
+          return row ?? null;
+        },
+      };
+    }
+
+    it("claims each bounded attempt once even when two passes race", async () => {
+      const s = await seedScenario();
+      await seedApproverWake(s, "cancelled", REQUESTED_AT);
+      const queue = persistentQueue(2);
+      const [a, b] = await Promise.all([
+        reconcileStrandedVerificationApprovers(db, { enqueueWakeup: queue.enqueueWakeup, now: later(60) }),
+        reconcileStrandedVerificationApprovers(db, { enqueueWakeup: queue.enqueueWakeup, now: later(60) }),
+      ]);
+      expect(a.woken + b.woken).toBe(1);
+      const attempts = await db.select({ key: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, s.companyId),
+        like(agentWakeupRequests.idempotencyKey, "verification_change_approver:%"),
+      ));
+      expect(attempts.map((row) => row.key)).toEqual([`verification_change_approver:${s.approvalId}:2`]);
+    });
+
+    describe("deliberate waits of the requester stay untouched", () => {
+      async function expectRequesterUntouched(s: { companyId: string; requesterId: string; issueId: string }, before: Record<string, unknown>) {
+        const r = recorder();
+        await reconcileStrandedVerificationApprovers(db, { enqueueWakeup: r.enqueueWakeup, now: later(60) });
+        expect(r.calls.filter((call) => call.agentId === s.requesterId)).toHaveLength(0);
+        expect(r.calls.every((call) => call.opts.payload.issueId === s.issueId && call.opts.payload.approvalId)).toBe(true);
+        const requesterWakes = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.agentId, s.requesterId));
+        expect(requesterWakes).toHaveLength(0);
+        const [after] = await db.select({
+          status: issues.status, assigneeAgentId: issues.assigneeAgentId, monitorNextCheckAt: issues.monitorNextCheckAt,
+          monitorAttemptCount: issues.monitorAttemptCount,
+        }).from(issues).where(eq(issues.id, s.issueId));
+        expect(after).toEqual(before);
+      }
+
+      it("keeps a scheduled monitor", async () => {
+        const s = await seedScenario();
+        const nextCheck = later(240);
+        await db.update(issues).set({ monitorNextCheckAt: nextCheck, monitorNotes: "test esterni" }).where(eq(issues.id, s.issueId));
+        await expectRequesterUntouched(s, {
+          status: "in_progress", assigneeAgentId: s.requesterId, monitorNextCheckAt: nextCheck, monitorAttemptCount: 0,
+        });
+      });
+
+      it("keeps a blocker", async () => {
+        const s = await seedScenario({ issueStatus: "blocked" });
+        const blockerId = randomUUID();
+        await db.insert(issues).values({ id: blockerId, companyId: s.companyId, title: "Blocker", status: "todo", priority: "high" });
+        await db.insert(issueRelations).values({ companyId: s.companyId, issueId: blockerId, relatedIssueId: s.issueId, type: "blocks" });
+        await expectRequesterUntouched(s, {
+          status: "blocked", assigneeAgentId: s.requesterId, monitorNextCheckAt: null, monitorAttemptCount: 0,
+        });
+      });
+
+      it("keeps a pending interaction", async () => {
+        const s = await seedScenario();
+        await db.insert(issueThreadInteractions).values({
+          companyId: s.companyId, issueId: s.issueId, kind: "request_confirmation", status: "pending",
+          createdByAgentId: s.requesterId, payload: { version: 1, prompt: "Confermi il testo?" },
+        });
+        await expectRequesterUntouched(s, {
+          status: "in_progress", assigneeAgentId: s.requesterId, monitorNextCheckAt: null, monitorAttemptCount: 0,
+        });
+      });
     });
 
     it("ignores decided requests, closed tasks and board approvers", async () => {
