@@ -26,6 +26,7 @@ import {
   issueThreadInteractions,
   workspaceOperations,
   issues,
+  projects,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -162,6 +163,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(environments);
     await db.delete(issueInboxArchives);
     await db.delete(issues);
+    await db.delete(projects);
     await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(companies);
@@ -324,6 +326,58 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
     await db.update(issueComments).set({ updatedAt: new Date("2026-01-01T00:00:00.000Z") })
       .where(eq(issueComments.issueId, sourceIssueId));
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(await db.select().from(issues).where(eq(issues.originId, sourceIssueId))).toHaveLength(0);
+  });
+
+  it("keeps an older pending interaction visible after a newer interaction resolves", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null,
+      createdByAgentId: coderId, updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }).where(eq(issues.id, sourceIssueId));
+    const old = new Date("2026-01-02T00:00:00.000Z");
+    const payload: { version: 1; questions: { id: string; prompt: string }[] } = {
+      version: 1, questions: [{ id: "detail", prompt: "What should happen next?" }],
+    };
+    await db.insert(issueThreadInteractions).values([
+      { companyId, issueId: sourceIssueId, kind: "ask_user_questions", status: "pending",
+        payload, updatedAt: old },
+      { companyId, issueId: sourceIssueId, kind: "ask_user_questions", status: "answered",
+        payload, updatedAt: new Date("2026-01-03T00:00:00.000Z") },
+    ]);
+    await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileStrandedAssignedIssues();
+    expect(await db.select().from(issues).where(eq(issues.originId, sourceIssueId))).toHaveLength(0);
+  });
+
+  it("routes a board-created human wait to an invokable project lead", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    const projectId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Recovery project", leadAgentId: managerId });
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null,
+      assigneeUserId: "waiting-user", createdByAgentId: null, projectId,
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }).where(eq(issues.id, sourceIssueId));
+    await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileStrandedAssignedIssues();
+    const verification = await db.select().from(issues).where(eq(issues.originId, sourceIssueId));
+    expect(verification).toHaveLength(1);
+    expect(verification[0]?.assigneeAgentId).toBe(managerId);
+  });
+
+  it("skips a stale snapshot when the human changes the source before verification creation", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null,
+      assigneeUserId: "waiting-user", createdByAgentId: coderId,
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }).where(eq(issues.id, sourceIssueId));
+    const recovery = recoveryService(db, {
+      enqueueWakeup: vi.fn(async () => null),
+      beforeStaleReviewWaitCreate: async (id) => {
+        if (id !== sourceIssueId) return;
+        await db.update(issues).set({ assigneeUserId: null, statusVersion: 1,
+          updatedAt: new Date(),
+        }).where(eq(issues.id, id));
+      },
+    });
     await recovery.reconcileStrandedAssignedIssues();
     expect(await db.select().from(issues).where(eq(issues.originId, sourceIssueId))).toHaveLength(0);
   });

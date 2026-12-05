@@ -64,6 +64,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  projects,
   nativeRunFinalizations,
   nativeRunResults,
   statusDecisions,
@@ -964,6 +965,7 @@ export function recoveryService(
     ) => boolean;
     liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
+    beforeStaleReviewWaitCreate?: (issueId: string) => Promise<void>;
   },
 ) {
   const issuesSvc = issueService(db);
@@ -2329,19 +2331,28 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
-      const [comment, interaction, approval, activeWake, activeRecoveryIssue] = await Promise.all([
+      const [comment, interaction, pendingInteraction, approval, pendingApproval, activeWake, activeRecoveryIssue] = await Promise.all([
         db.select({ at: issueComments.updatedAt }).from(issueComments).where(and(
           eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
           isNull(issueComments.deletedAt),
         )).orderBy(desc(issueComments.updatedAt)).limit(1).then(rows => rows[0] ?? null),
-        db.select({ at: issueThreadInteractions.updatedAt, status: issueThreadInteractions.status })
+        db.select({ at: issueThreadInteractions.updatedAt })
           .from(issueThreadInteractions).where(and(
             eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
           )).orderBy(desc(issueThreadInteractions.updatedAt)).limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+          eq(issueThreadInteractions.status, "pending"),
+        )).limit(1).then(rows => rows[0] ?? null),
         db.select({ at: approvals.updatedAt, status: approvals.status })
           .from(issueApprovals).innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
           .where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id)))
           .orderBy(desc(approvals.updatedAt)).limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: approvals.id }).from(issueApprovals)
+          .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+          .where(and(eq(issueApprovals.companyId, issue.companyId),
+            eq(issueApprovals.issueId, issue.id), eq(approvals.status, "pending")))
+          .limit(1).then(rows => rows[0] ?? null),
         db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, issue.companyId),
           inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
@@ -2355,7 +2366,7 @@ export function recoveryService(
       ]);
       if (activeWake || activeRecoveryIssue ||
         (kind === "review_without_participant" && (
-          interaction?.status === "pending" || approval?.status === "pending" ||
+          pendingInteraction || pendingApproval ||
           (issue.monitorNextCheckAt && issue.monitorNextCheckAt > now)
         ))) {
         result.skipped += 1;
@@ -2378,14 +2389,20 @@ export function recoveryService(
       )).limit(1).then(rows => rows[0] ?? null);
       if (existing) { result.skipped += 1; continue; }
 
+      const project = issue.projectId ? await db.select({ leadAgentId: projects.leadAgentId })
+        .from(projects).where(and(eq(projects.id, issue.projectId), eq(projects.companyId, issue.companyId)))
+        .limit(1).then(rows => rows[0] ?? null) : null;
       const sourceAgentId = issue.assigneeAgentId ?? issue.createdByAgentId;
       const sourceAgent = sourceAgentId ? await getAgent(sourceAgentId) : null;
       const lead = sourceAgent?.reportsTo ? await getAgent(sourceAgent.reportsTo) : null;
+      const projectLead = project?.leadAgentId ? await getAgent(project.leadAgentId) : null;
       const owner = lead?.companyId === issue.companyId && await isAgentInvokable(lead)
         ? lead
         : sourceAgent?.companyId === issue.companyId && await isAgentInvokable(sourceAgent)
           ? sourceAgent
-          : null;
+          : projectLead?.companyId === issue.companyId && await isAgentInvokable(projectLead)
+            ? projectLead
+            : null;
       if (!owner) { result.unroutable += 1; continue; }
 
       // The stable UUID and create idempotency key guard concurrent sweeps and
@@ -2395,29 +2412,74 @@ export function recoveryService(
       const sourceLink = issueUiLink({ id: issue.id, identifier: issue.identifier }, await getCompanyIssuePrefix(issue.companyId));
       let verification;
       try {
-        verification = await issuesSvc.create(issue.companyId, {
-          id: verificationId,
-          title: `Verify stale ${kind === "human_wait" ? "human wait" : "review"} for ${issue.identifier ?? issue.id}`,
-          description: [
-            `Paperclip found ${sourceLink} unchanged for at least 48 hours. Inspect the source and its real human inputs before choosing a disposition.`,
-            "Preserve the source assignment. Ask the human only for a step that actually requires that person; otherwise restore an agent-owned path.",
-            "", "## Verifica",
-            `- The state and waiting evidence of ${sourceLink} have been checked, with the result recorded on this task.`,
-            `- ${sourceLink} has an explicit next action, or a specific human input is requested on the source task.`,
-          ].join("\n"),
-          status: "todo", priority: "high", parentId: issue.id,
-          projectId: issue.projectId, goalId: issue.goalId,
-          assigneeAgentId: owner.id,
-          originKind: STRANDED_ISSUE_RECOVERY_ORIGIN_KIND,
-          originId: issue.id, originFingerprint,
-          idempotencyKey: `stale-review-wait:${episodeKey}`,
-          billingCode: issue.billingCode,
+        await deps.beforeStaleReviewWaitCreate?.(issue.id);
+        verification = await db.transaction(async (tx) => {
+          // Match issueService.create's lock order before locking the source.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
+          // A source row lock also serializes inserts into its FK-backed input
+          // tables. Recheck the snapshot while holding it through creation.
+          const [current] = await tx.select().from(issues).where(and(
+            eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+          )).for("update");
+          if (!current || current.status !== issue.status ||
+            current.statusVersion !== issue.statusVersion ||
+            current.updatedAt.getTime() !== issue.updatedAt.getTime() ||
+            current.assigneeAgentId !== issue.assigneeAgentId ||
+            current.assigneeUserId !== issue.assigneeUserId ||
+            current.createdByAgentId !== issue.createdByAgentId ||
+            current.projectId !== issue.projectId ||
+            JSON.stringify(current.executionState) !== JSON.stringify(issue.executionState)) return null;
+          const [newComment, newInteraction, pendingNow, newApproval, pendingApprovalNow] = await Promise.all([
+            tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+              isNull(issueComments.deletedAt), gt(issueComments.updatedAt, new Date(lastActivityAt)),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+              gt(issueThreadInteractions.updatedAt, new Date(lastActivityAt)),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+              eq(issueThreadInteractions.status, "pending"),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: approvals.id }).from(issueApprovals)
+              .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+              .where(and(eq(issueApprovals.companyId, issue.companyId),
+                eq(issueApprovals.issueId, issue.id), gt(approvals.updatedAt, new Date(lastActivityAt))))
+              .limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: approvals.id }).from(issueApprovals)
+              .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+              .where(and(eq(issueApprovals.companyId, issue.companyId),
+                eq(issueApprovals.issueId, issue.id), eq(approvals.status, "pending")))
+              .limit(1).then(rows => rows[0] ?? null),
+          ]);
+          if (newComment || newInteraction || newApproval ||
+            (kind === "review_without_participant" && (pendingNow || pendingApprovalNow))) return null;
+          return issuesSvc.create(issue.companyId, {
+            id: verificationId,
+            title: `Verify stale ${kind === "human_wait" ? "human wait" : "review"} for ${issue.identifier ?? issue.id}`,
+            description: [
+              `Paperclip found ${sourceLink} unchanged for at least 48 hours. Inspect the source and its real human inputs before choosing a disposition.`,
+              "Preserve the source assignment. Ask the human only for a step that actually requires that person; otherwise restore an agent-owned path.",
+              "", "## Verifica",
+              `- The state and waiting evidence of ${sourceLink} have been checked, with the result recorded on this task.`,
+              `- ${sourceLink} has an explicit next action, or a specific human input is requested on the source task.`,
+            ].join("\n"),
+            status: "todo", priority: "high", parentId: issue.id,
+            projectId: issue.projectId, goalId: issue.goalId,
+            assigneeAgentId: owner.id,
+            originKind: STRANDED_ISSUE_RECOVERY_ORIGIN_KIND,
+            originId: issue.id, originFingerprint,
+            idempotencyKey: `stale-review-wait:${episodeKey}`,
+            billingCode: issue.billingCode,
+          }, tx);
         });
       } catch (error) {
         if (!isUniqueViolation(error)) throw error;
         result.skipped += 1;
         continue;
       }
+      if (!verification) { result.skipped += 1; continue; }
       await deps.enqueueWakeup(owner.id, {
         source: "automation", triggerDetail: "system", reason: "stale_review_wait_verification",
         idempotencyKey: `stale-review-wait-wake:${verificationId}`,
