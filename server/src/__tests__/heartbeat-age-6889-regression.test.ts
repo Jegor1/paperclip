@@ -4,16 +4,19 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   costEvents,
   agents,
   agentRuntimeState,
   agentWakeupRequests,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issues,
+  principalPermissionGrants,
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
@@ -58,11 +61,14 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
     runningProcesses.clear();
     await db.delete(heartbeatRunEvents);
     await db.delete(costEvents);
+    await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issueComments);
     await db.delete(issues);
     await db.delete(agentRuntimeState);
+    await db.delete(principalPermissionGrants);
+    await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
     vi.clearAllMocks();
@@ -81,6 +87,7 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
     const issueId = randomUUID();
     const mdRunId = randomUUID();
     const cioBusyRunId = randomUUID();
+    const cioSourceIssueId = randomUUID();
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
     await db.insert(companies).values({
@@ -108,18 +115,39 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
         permissions: {},
       })),
     );
+    // The CIO hands the issue back to MD through the PATCH route, so it holds
+    // the company-wide assignment permission a real CIO has.
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "agent",
+      principalId: cioAgentId,
+      status: "active",
+      membershipRole: "member",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId,
+      principalType: "agent",
+      principalId: cioAgentId,
+      permissionKey: "tasks:assign",
+    });
     await db.insert(heartbeatRuns).values(
       [
-        { agentId: mdAgentId, id: randomUUID() },
-        { agentId: cioAgentId, id: cioBusyRunId },
-      ].map(({ agentId, id }) => ({
+        { agentId: mdAgentId, id: randomUUID(), contextSnapshot: { wakeReason: "test_busy_slot" } },
+        // The CIO's busy run works on its own issue: the PATCH it issues on the
+        // release issue is the cross-issue write of AGE-6889.
+        {
+          agentId: cioAgentId,
+          id: cioBusyRunId,
+          contextSnapshot: { issueId: cioSourceIssueId, taskId: cioSourceIssueId, wakeReason: "test_busy_slot" },
+        },
+      ].map(({ agentId, id, contextSnapshot }) => ({
         id,
         companyId,
         agentId,
         invocationSource: "automation" as const,
         triggerDetail: "system" as const,
         status: "running" as const,
-        contextSnapshot: { wakeReason: "test_busy_slot" },
+        contextSnapshot,
         startedAt: new Date(),
       })),
     );
@@ -148,6 +176,17 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
       executionLockedAt: new Date(),
       issueNumber: 1,
       identifier: `${issuePrefix}-1`,
+    });
+    await db.insert(issues).values({
+      id: cioSourceIssueId,
+      companyId,
+      title: "CIO review",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: cioAgentId,
+      responsibleUserId: "responsible-user",
+      issueNumber: 2,
+      identifier: `${issuePrefix}-2`,
     });
 
     return { companyId, mdAgentId, cioAgentId, issueId, mdRunId, cioBusyRunId };
@@ -291,10 +330,10 @@ describeEmbeddedPostgres("AGE-6889 regression: reassignment wake fused into an o
     // Transition 4: the CIO's cross-issue PATCH hands the issue back to MD. The
     // route only stops running runs, so the CIO's queued run survives until
     // the assignment wake the route emits for MD is admitted.
-    await request(appAsAgent(companyId, cioAgentId, cioBusyRunId))
+    const patch = await request(appAsAgent(companyId, cioAgentId, cioBusyRunId))
       .patch(`/api/issues/${issueId}`)
-      .send({ assigneeAgentId: mdAgentId })
-      .expect(200);
+      .send({ assigneeAgentId: mdAgentId });
+    expect(patch.status, JSON.stringify(patch.body)).toBe(200);
 
     // MD gets its run straight from the route's assignment wake, without a
     // manual wake.
