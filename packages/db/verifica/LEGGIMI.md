@@ -37,6 +37,9 @@ e la scrive solo la sessione Postgres `paperclip_crea_task`.
   la guardia `verifica_guardia_trigger` annulla ogni DDL che toglie, disattiva o mette in replica i trigger.
 - Il confine regge solo se il ruolo dell'app non è superuser né ha CREATEROLE o BYPASSRLS.
   `SELECT * FROM verifica.stato_confine(session_user)` lo dice riga per riga.
+- `stato_confine` è `SECURITY DEFINER` e resta di proprietà del superuser anche se
+  `irrigidisci.sql` viene rieseguito. Può controllare in `pg_authid` solo se la password
+  di crea-task è SCRAM; all'app restituisce un booleano, senza hash o credenziali.
 
 ## Contratto per il subtask API/UI
 

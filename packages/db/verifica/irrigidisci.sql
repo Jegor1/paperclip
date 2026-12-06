@@ -154,6 +154,13 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
 	SELECT 'crea-task ha una password SCRAM (password-crea-task.sh)', coalesce(rolpassword LIKE 'SCRAM-SHA-256$%', false), ''
 	FROM pg_authid WHERE rolname = 'paperclip_crea_task'
 $$;
+-- CREATE OR REPLACE conserva il proprietario esistente. Il passaggio sopra trasferisce le
+-- funzioni della Verifica al ruolo senza login: su un secondo giro anche questa funzione
+-- perde l'accesso a pg_authid, pur essendo SECURITY DEFINER. Riportarla al superuser
+-- che esegue lo script; l'app riceve solo il risultato booleano, mai rolpassword.
+DO $$ BEGIN
+	EXECUTE format('ALTER FUNCTION verifica.stato_confine(name) OWNER TO %I', current_user);
+END $$;
 REVOKE ALL ON FUNCTION verifica.stato_confine(name) FROM PUBLIC;
 SELECT format('GRANT EXECUTE ON FUNCTION verifica.stato_confine(name) TO %I', :'app_role') \gexec
 
