@@ -1,4 +1,5 @@
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
+import { configureVerificaWriterFromEnv } from "./services/verifica-store.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { isIdleTaskDrainActive, beginIdleTrackedWork, trackIdleWork } from "./services/task-admission.js";
@@ -644,6 +645,8 @@ async function startServerWithDatabaseTeardown(
     resolvedEmbeddedPostgresPort = port;
     startupDbInfo = { mode: "embedded-postgres", dataDir, port };
   }
+  // Verifica separata (AGE-5951): connessione esclusiva di crea-task, da file, distinta da quella dell'app.
+  configureVerificaWriterFromEnv();
 
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and
