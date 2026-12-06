@@ -30,6 +30,8 @@ vi.mock("../telemetry.js", () => ({
 }));
 
 import { heartbeatService } from "../services/heartbeat.ts";
+import { buildPaperclipWakePayload } from "../services/heartbeat.js";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -218,6 +220,24 @@ describeEmbeddedPostgres("AGE-7846: wake of a cancelled blocker's dependent reac
     expect(context.issueId).toBe(seeded.dependentIssueId);
     expect(context.wakeReason).toBe("issue_blocker_cancelled");
     expect(context.dependencyBlockedInteraction).toBe(true);
+
+    // The run's prompt must name the cancelled blocker and the relation
+    // decision: this wake has no human comment to "respond or triage".
+    const wakeCommentIds = [context.wakeCommentId, ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : [])]
+      .filter((value) => typeof value === "string" && value.length > 0);
+    expect(wakeCommentIds).toEqual([]);
+    const payload = await buildPaperclipWakePayload({
+      db,
+      companyId: seeded.companyId,
+      contextSnapshot: context,
+    });
+    expect(payload).not.toBeNull();
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("- reason: issue_blocker_cancelled");
+    expect(prompt).toContain(seeded.blockerIssueId);
+    expect(prompt).toContain("This wake has no human comment to answer");
+    expect(prompt).toContain("decide whether to remove the relation or replace the blocker");
+    expect(prompt).toContain("remove the cancelled blocker from blockedByIssueIds");
   });
 
   it("the queued run is not cancelled as issue_dependencies_blocked when the slot frees up", async () => {
