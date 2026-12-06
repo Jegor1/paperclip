@@ -4,7 +4,6 @@ import {
   assertVerificaBeforeWork,
   assertVerificaOnCreate,
   assertVerificaOnUpdate,
-  evaluateVerificaPatch,
   parseVerifica,
   replaceVerificaSection,
   validateVerificaText,
@@ -93,25 +92,17 @@ describe("modifica", () => {
     });
     expect(() => assertVerificaOnUpdate(existing, { description: changed })).toThrow(/immutabile/);
   });
-  it("done senza verifica passa solo per task anteriori al 25/11", () => {
+  it("done senza verifica è rifiutato, con verifica passa", () => {
     const old = { id: "i2", description: "senza", status: "in_progress", createdAt: new Date("2026-01-01"), originKind: "manual" };
-    expect(() => assertVerificaOnUpdate(old, { status: "done" })).not.toThrow();
-    expect(() => assertVerificaOnUpdate({ ...old, createdAt: new Date("2026-11-24T23:00:00.000Z") }, { status: "done" })).toThrow(/Chiusura rifiutata/);
+    expect(() => assertVerificaOnUpdate(old, { status: "done" })).toThrow(/Chiusura rifiutata/);
     expect(() => assertVerificaOnUpdate(existing, { status: "done" })).not.toThrow();
     expect(() => assertVerificaOnUpdate({ ...old, originKind: "task_watchdog" }, { status: "done" })).not.toThrow();
   });
-  it("la prima verifica di un task vecchio è ammessa senza approvazione, poi serve il cambio approvato", async () => {
+  it("la prima verifica di un task vecchio è ammessa, poi è immutabile; done e verifica insieme no", () => {
     const old = { id: "i3", description: "senza", status: "todo", createdAt: new Date("2026-01-01"), originKind: "manual" };
-    expect(evaluateVerificaPatch(old, old.description, { description: `senza\n\n${OK}` }).kind).toBe("first");
     expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}` })).not.toThrow();
     expect(() => assertVerificaOnUpdate(old, { description: "senza\n\n## Verifica\n- TODO\n" })).toThrow(/non valida/);
-    const written = { ...old, description: `senza\n\n${OK}` };
-    const changed = replaceVerificaSection(written.description, "- nuova condizione controllabile nel file tests/x.py");
-    expect(() => assertVerificaOnUpdate(written, { description: changed })).toThrow(/immutabile/);
-    await withApprovedVerificaChange(old.id, "- nuova condizione controllabile nel file tests/x.py", async () => {
-      expect(() => assertVerificaOnUpdate(written, { description: changed })).not.toThrow();
-    });
-    expect(() => assertVerificaOnUpdate(written, { description: changed })).toThrow(/immutabile/);
+    expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}`, status: "done" })).toThrow(/Chiusura rifiutata/);
   });
 });
 
@@ -157,25 +148,6 @@ describe("prove di chiusura (caso AGE-5161)", () => {
   });
   it("con una prova per condizione passa", () => {
     expect(() => assertClosingProofs(issue, proofs)).not.toThrow();
-  });
-});
-
-describe("chiusura storica senza sezione Verifica (AGE-6400)", () => {
-  const old = { description: "Richiesta: sistemare il controllo e documentare l'esito.", status: "in_progress", originKind: "manual", createdAt: new Date("2026-11-24T22:59:59.999Z") };
-  const good = "PROVA 1: `pnpm test issue-verification` passa con 12 test verdi in server/src/services/issue-verification.test.ts";
-  it("accetta prove numerate, non vuote e verificabili ricavate dalla richiesta", () => {
-    expect(() => assertClosingProofs(old, good)).not.toThrow();
-    expect(() => assertClosingProofs(old, `${good}\nPROVA 2: docs/verifica-task.md riporta la regola e 2 esempi di chiusura`)).not.toThrow();
-  });
-  it("rifiuta prove assenti, vuote, negative, duplicate o con numeri mancanti", () => {
-    expect(() => assertClosingProofs(old, null)).toThrow(/Mancano o sono vuote/);
-    expect(() => assertClosingProofs(old, "PROVA 1: ")).toThrow(/Mancano o sono vuote/);
-    expect(() => assertClosingProofs(old, "PROVA 1: `pnpm test` fallito con errore 500 in tests/x.py")).toThrow(/fallito/);
-    expect(() => assertClosingProofs(old, `${good}\n${good}`)).toThrow(/stesso numero/);
-    expect(() => assertClosingProofs(old, "PROVA 2: `pnpm test` passa con 12 test verdi in tests/x.py")).toThrow(/1/);
-  });
-  it("rifiuta comunque il task nato dal 25/11 senza Verifica", () => {
-    expect(() => assertClosingProofs({ ...old, createdAt: new Date("2026-11-24T23:00:00.000Z") }, good)).toThrow(/task nuovo/);
   });
 });
 
@@ -342,33 +314,5 @@ describe("chiusura vera: revisione (AGE-5208)", () => {
     const src = readFileSync(new URL("./issues.ts", import.meta.url), "utf8");
     expect(src).not.toMatch(/assertVerificaBeforeWork\(/);
     expect(src).not.toMatch(/import \{[^}]*assertVerificaBeforeWork/);
-  });
-});
-
-
-describe("PATCH con Verifica separata (AGE-5951)", () => {
-  const existing = { description: DESC };
-  it("una descrizione senza sezione non tocca la Verifica: il server la rimette uguale", () => {
-    const out = evaluateVerificaPatch(existing, DESC, { description: "Fai un'altra cosa." });
-    expect(out.kind).toBe("ok");
-    expect(out.kind === "ok" && parseVerifica(out.description).text).toBe(parseVerifica(DESC).text);
-  });
-  it("la sezione uguale passa, quella cambiata o doppia è un tentativo", () => {
-    expect(evaluateVerificaPatch(existing, DESC, { description: DESC.replace("Fai la cosa.", "Altro.") }).kind).toBe("ok");
-    expect(evaluateVerificaPatch(existing, DESC, { description: DESC.replace("0.4.8", "0.4.9") })).toMatchObject({ kind: "tamper", campo: "descrizione" });
-    expect(evaluateVerificaPatch(existing, DESC, { description: `${DESC}\n## Verifica\n- un'altra condizione lunga abbastanza` }).kind).toBe("tamper");
-  });
-  it("il campo verifica nel corpo è un tentativo se cambia il testo", () => {
-    expect(evaluateVerificaPatch(existing, DESC, { verifica: "- versione 0.4.9 per tutti i sistemi operativi" })).toMatchObject({ kind: "tamper", campo: "verifica" });
-    expect(evaluateVerificaPatch({ description: "senza" }, "senza", { verifica: "- qualsiasi cosa scritta qui lunga" }).kind).toBe("tamper");
-  });
-  it("la tabella vince: chi rimanda la sezione salvata (vecchia) non è punito, e la sezione torna quella autorevole", () => {
-    const authoritative = { description: replaceVerificaSection(DESC, "- nuova condizione approvata e precisa qui") };
-    const out = evaluateVerificaPatch(authoritative, DESC, { description: DESC });
-    expect(out.kind).toBe("ok");
-    expect(out.kind === "ok" && parseVerifica(out.description).text).toBe("- nuova condizione approvata e precisa qui");
-  });
-  it("prima Verifica su un task che non ce l'ha", () => {
-    expect(evaluateVerificaPatch({ description: "senza" }, "senza", { description: `senza\n\n${OK}` }).kind).toBe("first");
   });
 });

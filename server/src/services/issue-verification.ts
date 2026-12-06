@@ -10,14 +10,12 @@ import { createHash } from "node:crypto";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { agents, approvals, issueApprovals, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { getVerificaWriter, readStoredVerifica } from "./verifica-store.js";
-import { logger } from "../middleware/logger.js";
 
 export const VERIFICATION_APPROVAL_TYPE = "verification_change";
 export const VERIFICA_HEADING = "## Verifica";
 
-/** 25/11/2026 alle 00:00 Europe/Rome: i precedenti si chiudono con prove, i successivi richiedono la Verifica. */
-export const VERIFICA_OBBLIGATORIA_DAL = new Date(process.env.PAPERCLIP_VERIFICA_DAL ?? "2026-11-24T23:00:00.000Z");
+/** I task creati da questo momento in poi non possono essere lavorati senza verifica. I precedenti sì (fino alla chiusura). */
+export const VERIFICA_OBBLIGATORIA_DAL = new Date(process.env.PAPERCLIP_VERIFICA_DAL ?? "2026-11-26T00:00:00.000Z");
 
 /** Origini dei task a cui si applica la regola. Recuperi, watchdog e simili, creati dal sistema, ne sono fuori. */
 const REGULATED_ORIGINS = new Set(["manual", "routine_execution"]);
@@ -286,7 +284,7 @@ export function assertVerificaOnCreate(data: { createdByAgentId?: string | null;
  * Aggiornamento di un task esistente:
  *  - la verifica (se c'è) non cambia: né testo, né cancellazione, né duplicati;
  *  - se non c'è (task vecchi, o richieste di Jegor arrivate senza), la si può scrivere UNA volta, valida;
- *  - `done` senza verifica solo per i task anteriori al 25/11, con prove di chiusura controllate a parte.
+ *  - `done` solo con la verifica già salvata nel task.
  */
 export function assertVerificaOnUpdate(existing: IssueLike, patch: { description?: string | null; status?: string }) {
   const before = parseVerifica(existing.description);
@@ -298,7 +296,7 @@ export function assertVerificaOnUpdate(existing: IssueLike, patch: { description
       const same = after.count === before.count && after.text === before.text;
       const isApproved = approved !== undefined && after.count === 1 && after.text === approved;
       if (!same && !isApproved) {
-        throw forbidden(
+        throw unprocessable(
           "Modifica rifiutata: la verifica del task è immutabile (regola di Jegor, AGE-5163). Non si cambia né via descrizione, né via documenti, né via API. "
             + "Se va davvero cambiata: richiesta motivata, approvata da un agente di un vendor diverso dal tuo "
             + "(pc.chiedi_modifica_verifica(task, proposta, motivo, approvatore) oppure POST /api/issues/<id>/verifica/richieste).",
@@ -312,7 +310,7 @@ export function assertVerificaOnUpdate(existing: IssueLike, patch: { description
       if (problem) throw unprocessable(`Verifica non valida, ${problem}.\n${VERIFICA_HOWTO}`, { code: "verifica_non_valida" });
     }
   }
-  if (patch.status === "done" && existing.status !== "done" && regulated && before.count === 0 && isNewTask(existing.createdAt)) {
+  if (patch.status === "done" && existing.status !== "done" && regulated && before.count === 0) {
     throw unprocessable(
       "Chiusura rifiutata: il task non ha la verifica, quindi non si può dire quando è fatto (regola di Jegor, AGE-5163). "
         + "Scrivi prima la sezione «## Verifica» nella descrizione (ammessa una volta sola, poi è immutabile), "
@@ -320,47 +318,6 @@ export function assertVerificaOnUpdate(existing: IssueLike, patch: { description
       { code: "verifica_mancante_per_done" },
     );
   }
-}
-
-export type VerificaPatchOutcome =
-  | { kind: "none" }
-  | { kind: "ok"; description: string | null }
-  | { kind: "first"; description: string; testo: string }
-  | { kind: "tamper"; proposta: string; campo: "descrizione" | "verifica" };
-
-/**
- * PATCH di un task (AGE-5951). `existing.description` è già allineata alla Verifica autorevole, `rawDescription`
- * è quella salvata. Una descrizione senza sezione non tocca la Verifica: il server la rimette uguale. Una sezione
- * uguale alla Verifica (o a quella salvata, se l'app la mostrava vecchia) passa. Ogni altro testo, o il campo
- * `verifica` nel corpo, è un tentativo di modificarla.
- */
-export function evaluateVerificaPatch(
-  existing: { description: string | null },
-  rawDescription: string | null,
-  patch: { description?: string | null; verifica?: unknown },
-): VerificaPatchOutcome {
-  const current = parseVerifica(existing.description);
-  if (patch.verifica !== undefined) {
-    const proposta = typeof patch.verifica === "string" ? normalizeVerificaText(patch.verifica) : JSON.stringify(patch.verifica);
-    if (current.count === 0 || proposta !== current.text) return { kind: "tamper", proposta, campo: "verifica" };
-  }
-  if (patch.description === undefined) return { kind: "none" };
-  const next = parseVerifica(patch.description);
-  if (current.count === 0) {
-    return next.count > 0 && patch.description
-      ? { kind: "first", description: patch.description, testo: next.text ?? "" }
-      : { kind: "ok", description: patch.description };
-  }
-  const raw = parseVerifica(rawDescription);
-  const echoesCurrent = next.count === 1 && next.text === current.text;
-  const echoesSaved = next.count === 1 && raw.count === 1 && next.text === raw.text;
-  if (next.count === 0 || echoesCurrent || echoesSaved) {
-    return {
-      kind: "ok",
-      description: echoesCurrent ? patch.description : replaceVerificaSection(patch.description, current.text ?? ""),
-    };
-  }
-  return { kind: "tamper", proposta: next.count === 1 ? (next.text ?? "") : (patch.description ?? ""), campo: "descrizione" };
 }
 
 /** Un task nuovo (creato dopo l'entrata in vigore) arrivato senza verifica non si lavora finché qualcuno non la scrive. */
@@ -608,39 +565,16 @@ export function issueVerificationService(db: Db, deps: {
       if (!closed) throw conflict("La richiesta è stata decisa nel frattempo.", { code: "richiesta_chiusa" });
 
       if (approve) {
-        const reopen = () => db
-          .update(approvals)
-          .set({ status: "pending", payload: payload as unknown as Record<string, unknown>, decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date() })
-          .where(eq(approvals.id, request.id));
-        const next = replaceVerificaSection(issue.description, payload.proposta);
-        const applyCopy = () => withApprovedVerificaChange(issue.id, payload.proposta, () => deps.applyDescription(issue.id, next, actor));
-        // Verifica separata (AGE-5951): se il task ha la riga in tabella, la cambia solo la connessione esclusiva, e
-        // quella scrittura è il punto in cui la modifica è applicata. Prima, un errore rimette la richiesta in attesa;
-        // dopo, la richiesta resta approvata come la tabella, e la copia nella descrizione che non riesce si riallinea
-        // alla lettura (withAuthoritativeVerifica): tabella e stato della richiesta non divergono mai.
-        if (await readStoredVerifica(db, issue.id)) {
-          try {
-            const writer = getVerificaWriter();
-            if (!writer) {
-              throw unprocessable("La Verifica di questo task si cambia solo con la connessione di crea-task, che su questo server non è configurata.",
-                { code: "verifica_scrittura_non_configurata" });
-            }
-            await writer.updateApproved({ issueId: issue.id, testo: payload.proposta, approvalId: request.id });
-          } catch (error) {
-            await reopen();
-            throw error;
-          }
-          await applyCopy().catch((error) =>
-            logger.error({ err: error, issueId: issue.id, approvalId: request.id },
-              "Verifica cambiata in tabella, copia nella descrizione non riuscita: si riallinea alla lettura"));
-        } else {
-          // regola della descrizione (AGE-5163): la modifica è la descrizione stessa, se non riesce la richiesta torna in attesa
-          try {
-            await applyCopy();
-          } catch (error) {
-            await reopen();
-            throw error;
-          }
+        try {
+          const next = replaceVerificaSection(issue.description, payload.proposta);
+          await withApprovedVerificaChange(issue.id, payload.proposta, () => deps.applyDescription(issue.id, next, actor));
+        } catch (error) {
+          // non applicata: la richiesta torna in attesa
+          await db
+            .update(approvals)
+            .set({ status: "pending", payload: payload as unknown as Record<string, unknown>, decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date() })
+            .where(eq(approvals.id, request.id));
+          throw error;
         }
       }
       return { approval: closed, payload: { ...payload, decisione }, requesterAgentId: request.requestedByAgentId };
@@ -722,7 +656,7 @@ function haNumeroVerificabile(testo: string): boolean {
 function closingProofLines(commentBody: string | null | undefined): Map<number, string> {
   const proofs = new Map<number, string>();
   for (const line of (commentBody ?? "").replace(/\r\n?/g, "\n").split("\n")) {
-    const m = /^\s*(?:[-*>]\s*)?\**PROVA\s+(\d+)\**\s*[:.\-–]\s*(.*?)\s*$/i.exec(line);
+    const m = /^\s*(?:[-*>]\s*)?\**PROVA\s+(\d+)\**\s*[:.\-–]\s*(.*\S)\s*$/i.exec(line);
     if (m && !proofs.has(Number(m[1]))) proofs.set(Number(m[1]), m[2]!.trim());
   }
   return proofs;
@@ -733,7 +667,7 @@ export function duplicateClosingProofs(commentBody: string | null | undefined): 
   const seen = new Set<number>();
   const dup = new Set<number>();
   for (const line of (commentBody ?? "").replace(/\r\n?/g, "\n").split("\n")) {
-    const m = /^\s*(?:[-*>]\s*)?\**PROVA\s+(\d+)\**\s*[:.\-–]\s*(.*?)\s*$/i.exec(line);
+    const m = /^\s*(?:[-*>]\s*)?\**PROVA\s+(\d+)\**\s*[:.\-–]\s*(.*\S)\s*$/i.exec(line);
     if (!m) continue;
     const n = Number(m[1]);
     if (seen.has(n)) dup.add(n); else seen.add(n);
@@ -790,12 +724,10 @@ export function assertCancelReason(issue: { originKind?: string | null; status: 
   }
 }
 
-export function assertClosingProofs(issue: { description: string | null; originKind?: string | null; status: string; createdAt?: Date | string }, commentBody: string | null | undefined) {
+export function assertClosingProofs(issue: { description: string | null; originKind?: string | null; status: string }, commentBody: string | null | undefined) {
   if (!isRegulated(issue.originKind) || issue.status === "done") return;
   const parsed = parseVerifica(issue.description);
-  if (parsed.count === 0 && (!issue.createdAt || isNewTask(issue.createdAt))) {
-    throw unprocessable("Chiusura rifiutata: il task nuovo non ha la sezione «## Verifica».", { code: "verifica_mancante_per_done" });
-  }
+  if (parsed.count === 0) return; // lo segnala assertVerificaOnUpdate
   const dup = duplicateClosingProofs(commentBody);
   if (dup.length > 0) {
     throw unprocessable(
@@ -803,26 +735,13 @@ export function assertClosingProofs(issue: { description: string | null; originK
       { code: "prove_duplicate", duplicate: dup },
     );
   }
-  // Nei task storici senza Verifica non esiste un numero di condizioni strutturato. Le PROVA devono
-  // coprire le condizioni della richiesta; il server impone almeno una riga e una sequenza 1..N senza buchi.
-  const proofs = closingProofLines(commentBody);
-  const missing = parsed.count > 0 ? missingClosingProofs(parsed.text, commentBody) : [];
-  if (parsed.count === 0) {
-    if (proofs.size === 0) missing.push(1);
-    let next = 1;
-    for (const n of [...proofs.keys()].sort((a, b) => a - b)) {
-      if (n !== next) { missing.push(next); break; }
-      const proof = proofs.get(n)!;
-      if (proof.length < 20 || PLACEHOLDER_RE.test(proof)) missing.push(n);
-      next += 1;
-    }
-  }
+  const missing = missingClosingProofs(parsed.text, commentBody);
   if (missing.length > 0) {
     throw unprocessable(
-      "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione della richiesta o della verifica, una riga per condizione "
+      "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione della verifica, una riga per condizione "
         + "nel formato «PROVA <n>: <comando, file, URL o numero che la dimostra>». Mancano o sono vuote le prove: "
         + missing.join(", ") + ". Condizioni:\n"
-        + (parsed.count > 0 ? verificaItems(parsed.text).map((item, i) => `${i + 1}. ${item}`).join("\n") : "le condizioni della richiesta originale (task storico senza sezione Verifica)")
+        + verificaItems(parsed.text).map((item, i) => `${i + 1}. ${item}`).join("\n")
         + "\nSe una condizione non è soddisfatta il task non si chiude: resta aperto o va in blocked con «Fermo perché:».",
       { code: "prove_di_chiusura_mancanti", missing },
     );

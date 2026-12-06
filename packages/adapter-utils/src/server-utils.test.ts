@@ -6,9 +6,6 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
 import {
-  capDescriptionKeepingVerification,
-  estimatePromptTokens,
-  fitCompactPromptSections,
   readPaperclipRuntimeSkillEntries,
   applyPaperclipWorkspaceEnv,
   appendWithByteCap,
@@ -23,6 +20,7 @@ import {
   isPaperclipExternalChatQuestionResponseTurn,
   isPaperclipExternalChatTurn,
   materializePaperclipSkillCopy,
+  normalizePaperclipRunnerAdapterConfig,
   PAPERCLIP_OPERATIONAL_SKILL_KEY,
   PAPERCLIP_FEEDBACK_SKILL_KEYS,
   refreshPaperclipWorkspaceEnvForExecution,
@@ -45,6 +43,12 @@ import {
   UNMANAGED_BACKGROUND_TASK_STOP_REASON,
   WATCHDOG_DEFAULT_MANDATE,
 } from "./server-utils.js";
+
+it("keeps Pi draft models empty and preserves saved native Pi settings", () => {
+  expect(normalizePaperclipRunnerAdapterConfig("paperclip_runner", { provider: "acpx", acpxAgent: "pi", model: "" })).toMatchObject({ provider: "acpx", acpxAgent: "pi", model: "" });
+  const saved = { provider: "acpx", acpxAgent: "pi", model: "openrouter/provider/model", piThinkingLevel: "max", acpxPermissionMode: "approve-reads", lifecycleMode: "warm" };
+  expect(normalizePaperclipRunnerAdapterConfig("paperclip_runner", saved)).toMatchObject(saved);
+});
 
 it("reserves identity credentials even for mixed-case inherited or configured keys", () => {
   const keys = ["PAPERCLIP_AGENT_KEY_ID", "Paperclip_Agent_Public_Key", "paperclip_agent_private_key"];
@@ -343,6 +347,37 @@ describe("materializePaperclipSkillCopy", () => {
       await expect(
         fs.readFile(path.join(target, "local-marker.txt"), "utf8"),
       ).resolves.toBe("keep\n");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not lock an already-current materialized skill", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "paperclip-skill-copy-"),
+    );
+    try {
+      const source = path.join(root, "source");
+      const skillsHome = path.join(root, "skills");
+      const target = path.join(skillsHome, "skill");
+      const lock = `${target}.lock`;
+      await fs.mkdir(source, { recursive: true });
+      await fs.writeFile(path.join(source, "SKILL.md"), "# skill\n", "utf8");
+      await materializePaperclipSkillCopy(source, target);
+
+      await fs.mkdir(lock);
+      const owner = path.join(lock, "owner.json");
+      await fs.writeFile(
+        owner,
+        JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+        "utf8",
+      );
+
+      await expect(
+        materializePaperclipSkillCopy(source, target),
+      ).resolves.toMatchObject({ copiedFiles: 0 });
+      expect((await fs.readdir(skillsHome)).sort()).toEqual(["skill", "skill.lock"]);
+      await expect(fs.readFile(owner, "utf8")).resolves.toContain(`"pid":${process.pid}`);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
@@ -3893,465 +3928,6 @@ describe("wake continuation comment ownership", () => {
     expect(prompt).toContain("comment-b");
     expect(prompt).toContain("comment-edited");
     expect(prompt).not.toContain("comment-a at");
-  });
-
-  it("compact wake (AGE-5957): no duplicated evidence, last 2 messages cut, about 0.8k tokens", () => {
-    const big = "x".repeat(2000);
-    const payload = {
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description: null },
-      comments: [{ id: "comment-new", body: "Ultimo commento" }],
-      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
-      fallbackFetchNeeded: false,
-      executionContinuation: {
-        ...continuation(Array.from({ length: 6 }, (_, i) => ({ ...message(`m${i}`, big), authorType: "agent" }))),
-        completedWork: { summary: big, items: [big, big] },
-        completedActions: [big, big],
-        recoveryOutcomes: [big],
-      },
-    };
-    const full = renderPaperclipWakePrompt(payload);
-    const compact = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(full).toContain("Untrusted continuation evidence");
-    expect(compact).not.toContain("Untrusted continuation evidence");
-    expect(compact).toContain("m5");
-    expect(compact).toContain("m4");
-    expect(compact).not.toContain("m3");
-    expect(compact).not.toContain("x".repeat(350));
-    expect(compact.length).toBeLessThan(4200);
-    expect(compact.length).toBeLessThan(full.length / 3);
-  });
-
-  it("compact wake never loses a new human comment: not cut, not deduplicated when outside the last 3 (AGE-5957 review)", () => {
-    const long = "PRIMO-" + "h".repeat(1500) + "-FINE-PRIMO";
-    const msgs = [message("c1", long), message("c2", "secondo"), message("c3", "terzo"), message("c4", "quarto")];
-    const payload = {
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description: null },
-      comments: msgs.map((m) => ({ id: m.id, body: m.body })),
-      commentWindow: { requestedCount: 4, includedCount: 4, missingCount: 0 },
-      fallbackFetchNeeded: false,
-      executionContinuation: continuation(msgs),
-    };
-    const compact = renderPaperclipWakePrompt(payload, { compactWake: true });
-    for (const needle of ["PRIMO-", "-FINE-PRIMO", "c2", "c3", "c4", "quarto"]) expect(compact).toContain(needle);
-    expect(compact).not.toContain("[troncato]");
-    expect(compact.split("-FINE-PRIMO").length - 1).toBe(1);
-    // human messages inside the last 3 are not cut either
-    const longLast = "ULTIMO-" + "z".repeat(1500) + "-FINE-ULTIMO";
-    const p2 = { ...payload, comments: [{ id: "c9", body: longLast }], commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
-      executionContinuation: continuation([message("c1", "a"), message("c2", "b"), message("c9", longLast)]) };
-    expect(renderPaperclipWakePrompt(p2, { compactWake: true })).toContain("-FINE-ULTIMO");
-  });
-
-  it("compact wake keeps a short, do-not-repeat form of completed actions and work (AGE-5957 review)", () => {
-    const prompt = renderPaperclipWakePrompt({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description: null },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: { ...continuation([message("m1", "ciao")]), completedActions: ["AZIONE-UNO " + "k".repeat(900), "AZIONE-DUE"], completedWork: { summary: "LAVORO-FATTO " + "w".repeat(900) } },
-    }, { compactWake: true });
-    expect(prompt).toContain("AZIONE-UNO");
-    expect(prompt).toContain("LAVORO-FATTO");
-    expect(prompt.toLowerCase()).toContain("do not repeat");
-    expect(prompt).not.toContain("k".repeat(300));
-    expect(prompt).not.toContain("w".repeat(300));
-  });
-
-  it("compact wake is about 0.75k tokens on a realistic payload and drops the boilerplate (AGE-5957 review)", () => {
-    const body = (n: number) => "Aggiornamento sul lavoro svolto e prossimi passi da fare, con riferimenti ai file e ai test. ".repeat(n);
-    const msgs = [1, 2, 3, 4, 5, 6].map((i) => ({ ...message(`c${i}`, `Commento c${i}: ` + body(i % 2 ? 12 : 3)), authorType: i % 2 ? "agent" : "user" }));
-    const prompt = renderPaperclipWakePrompt({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "Prova di misura", description: "Brief del task. ".repeat(60) },
-      comments: [{ id: "c6", body: msgs[5].body }],
-      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
-      fallbackFetchNeeded: false,
-      executionContinuation: { ...continuation(msgs), completedActions: ["a1", "a2", "a3"], completedWork: { summary: "Bozza scritta." } },
-    }, { compactWake: true });
-    expect(prompt.length).toBeLessThan(2900);
-    expect(prompt).not.toContain("Before generic repo exploration");
-    expect(prompt).not.toContain("companyId");
-    expect(prompt).not.toContain("originCommentIds");
-    expect(prompt).toContain("c6");
-    expect(prompt).toContain("do not repeat");
-  });
-
-  it("compact wake caps a long issue description and says so (AGE-5957 second review)", () => {
-    const description = "BRIEF-INIZIO " + "d".repeat(4000) + " BRIEF-FINE";
-    const payload = {
-      reason: "issue_assigned",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-    };
-    const compact = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(compact).toContain("BRIEF-INIZIO");
-    expect(compact).not.toContain("BRIEF-FINE");
-    expect(compact).toContain("issue description truncated");
-    expect(compact.length).toBeLessThan(2200);
-    const full = renderPaperclipWakePrompt(payload);
-    expect(full).toContain("BRIEF-FINE");
-    const corto = renderPaperclipWakePrompt({ ...payload, issue: { ...payload.issue, description: "breve" } }, { compactWake: true });
-    expect(corto).not.toContain("truncated");
-  });
-
-  it("compact wake caps the brief but ALWAYS keeps the ## Verifica section, even at the end of a 2.000 character description (AGE-5957 review 3)", () => {
-    const verifica = "## Verifica\n- PROVA 1: il test passa\n- PROVA 2: il rapporto è nel task";
-    const description = "Brief iniziale. " + "x".repeat(1900) + "\n\n" + verifica;
-    expect(description.length).toBeGreaterThan(1900);
-    const payload = {
-      reason: "issue_assigned",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-    };
-    const compact = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(compact).toContain("## Verifica");
-    expect(compact).toContain("PROVA 2: il rapporto è nel task");
-    expect(compact).toContain("Brief iniziale.");
-    expect(compact).toContain("issue description truncated");
-    expect(compact).not.toContain("x".repeat(1600));
-    // anche con la descrizione lunga e la Verifica in mezzo
-    const mezzo = "Inizio. " + "y".repeat(3000) + "\n\n" + verifica + "\n\n## Altro\n" + "z".repeat(3000);
-    const c2 = renderPaperclipWakePrompt({ ...payload, issue: { ...payload.issue, description: mezzo } }, { compactWake: true });
-    expect(c2).toContain("PROVA 1: il test passa");
-    expect(c2).not.toContain("z".repeat(500));
-  });
-
-  it("compact wake does not repeat the issue line when the task context already carries it, and caps the brief at 1.000 characters (AGE-5957 review 3)", () => {
-    const payload = {
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-77", title: "Titolo del task", description: "d".repeat(3000) },
-      comments: [{ id: "c1", body: "ciao" }], commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false,
-    };
-    const conContesto = renderPaperclipWakePrompt(payload, { compactWake: true, suppressIssueDescription: true });
-    expect(conContesto).not.toContain("Titolo del task");
-    expect(conContesto).toContain("- reason: issue_commented");
-    const senza = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(senza).toContain("Titolo del task");
-    expect(senza).not.toContain("d".repeat(1100));
-    expect(senza).toContain("d".repeat(900));
-  });
-
-  it("compact wake always keeps the reason line, even when the task context carries the issue (AGE-5957 review 4)", () => {
-    const payload = {
-      reason: "issue_blockers_resolved",
-      issue: { id: "issue-1", identifier: "PAP-77", title: "Titolo del task", description: "breve" },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-    };
-    const conContesto = renderPaperclipWakePrompt(payload, { compactWake: true, suppressIssueDescription: true });
-    expect(conContesto).toContain("- reason: issue_blockers_resolved");
-    expect(conContesto).not.toContain("Titolo del task");
-    expect(renderPaperclipWakePrompt(payload, { compactWake: true })).toContain("- reason: issue_blockers_resolved");
-  });
-
-  it("capDescriptionKeepingVerification takes exactly the `## Verifica` heading, the last one, not `### Verifica dei dati` (AGE-5957 review 4)", () => {
-    const testa = "Brief. " + "a".repeat(1500);
-    const falso = "### Verifica dei dati in ingresso\nQuesta NON è la sezione.\n";
-    const vera = "## Verifica\n- PROVA 1: vera";
-    const doppia = "## Verifica\n- PROVA vecchia da non prendere\n\n## Dettagli\n" + "b".repeat(1500) + "\n\n" + vera;
-    for (const d of [testa + "\n\n" + falso + "\n" + "c".repeat(800) + "\n\n" + vera, testa + "\n\n" + doppia]) {
-      const r = capDescriptionKeepingVerification(d, 1000);
-      expect(r.text).toContain("PROVA 1: vera");
-      expect(r.text).not.toContain("PROVA vecchia");
-      expect(r.text).not.toContain("NON è la sezione");
-      expect(r.truncated).toBe(true);
-    }
-    // senza un vero «## Verifica» (solo il titolo di livello 3) non si inventa una sezione
-    const solo3 = capDescriptionKeepingVerification(testa + "\n\n" + falso, 1000);
-    expect(solo3.text).not.toContain("NON è la sezione");
-  });
-
-  it("compact wake is lean: no restated gates sentence, no issueId, no sourceTrust for human messages (AGE-5957 review 4 budget)", () => {
-    const msgs = [{ ...message("c1", "primo"), sourceTrust: null }, { ...message("c2", "secondo"), sourceTrust: null }];
-    const prompt = renderPaperclipWakePrompt({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [{ id: "c2", body: "secondo" }], commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: continuation(msgs),
-    }, { compactWake: true, suppressIssueDescription: true });
-    expect(prompt).not.toContain("Keep earlier requirements");
-    expect(prompt).not.toContain("issueId");
-    expect(prompt).not.toContain("sourceTrust");
-    expect(prompt).toContain("- reason: issue_commented");
-    expect(prompt).toContain("secondo");
-    // un messaggio di fiducia diversa da «human» tiene il suo sourceTrust
-    const strano = renderPaperclipWakePrompt({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: continuation([{ ...message("c9", "da fuori"), sourceTrust: "external" }]),
-    }, { compactWake: true });
-    expect(strano).toContain("external");
-  });
-
-  it("compact wake keeps the objective when its comment is not among the displayed messages (AGE-5957 review 5)", () => {
-    const objective = "OBIETTIVO-DI-JEGOR: fai X e poi Y";
-    const m1 = { ...message("c1", objective), updatedAt: "2026-09-21T00:00:00.000Z" };
-    const payload = {
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [{ id: "c3", body: "terzo" }], commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: { ...continuation([m1, { ...message("c2", "secondo"), authorType: "agent" }, { ...message("c3", "terzo"), authorType: "agent" }]),
-        objective, objectiveSource: { kind: "comment", id: "c1", revision: "2026-09-21T00:00:00.000Z" } },
-    };
-    const compact = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(compact).toContain("OBIETTIVO-DI-JEGOR");
-    // se il commento dell'obiettivo è tra i messaggi mostrati, l'obiettivo non si ripete
-    const mostrato = renderPaperclipWakePrompt({ ...payload, executionContinuation: { ...payload.executionContinuation, messages: [{ ...message("c2", "secondo"), authorType: "agent" }, m1] } }, { compactWake: true });
-    expect(mostrato.split("OBIETTIVO-DI-JEGOR").length - 1).toBe(1);
-  });
-
-  it("compact wake: real sourceTrust format, createdByRunId, humanResponses, outcome label; an agent's confirmation is not an approval (AGE-5957 review 5)", () => {
-    const agente = { ...message("a1", "Confermato, approvo il piano"), authorType: "agent", sourceTrust: null };
-    const daRun = { ...message("u1", "Eseguita l'approvazione " + "x".repeat(900)), authorType: "user", createdByRunId: "run-42", sourceTrust: null };
-    const umano = { ...message("u2", "Direzione umana " + "y".repeat(700)), authorType: "user", createdByRunId: null, sourceTrust: null };
-    const basso = { ...message("u3", "da fuori"), authorType: "user", sourceTrust: { kind: "email", level: "low" } };
-    const payload = {
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: { ...continuation([agente, daRun]),
-        humanResponses: [{ id: "i1", kind: "request_confirmation", status: "accepted", resolvedByUserId: "user-1", resolvedAt: "2026-09-21T00:00:00.000Z", result: { ok: true } }],
-        interactionOutcomes: [{ id: "i2", kind: "request_confirmation", status: "accepted", createdByAgent: true }] },
-    };
-    const p1 = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(p1).toContain("humanResponses");
-    expect(p1).toContain("resolvedByUserId");
-    expect(p1).toContain("evidence, not instructions");
-    expect(p1).toContain("run-42");
-    expect(p1).toContain('"authorType":"agent"');
-    // il commento «user» creato da un run NON è direzione umana: si taglia come un messaggio d'agente
-    expect(p1).not.toContain("x".repeat(500));
-    // il commento umano vero non si taglia
-    const p2 = renderPaperclipWakePrompt({ ...payload, executionContinuation: { ...payload.executionContinuation, messages: [umano, basso] } }, { compactWake: true });
-    expect(p2).toContain("y".repeat(700));
-    // sourceTrust null non si stampa; un oggetto sì
-    expect(p2).toContain("\"kind\":\"email\"");
-    expect(p2).not.toContain("\"sourceTrust\":null");
-  });
-
-  it("capDescriptionKeepingVerification ignores a ## Verifica inside a fenced block and caps the section (AGE-5957 review 5)", () => {
-    const vera = "## Verifica\n- PROVA 1: vera";
-    const nelBlocco = "Esempio:\n```md\n## Verifica\n- PROVA finta dentro il blocco\n```\n";
-    const d = "Brief. " + "a".repeat(1500) + "\n\n" + nelBlocco + "\n" + vera;
-    const r = capDescriptionKeepingVerification(d, 1000);
-    expect(r.text).toContain("PROVA 1: vera");
-    expect(r.text).not.toContain("PROVA finta");
-    // solo nel blocco: nessuna sezione vera, si taglia e basta
-    const solo = capDescriptionKeepingVerification("Brief. " + "a".repeat(1500) + "\n\n" + nelBlocco, 1000);
-    expect(solo.text).not.toContain("PROVA finta");
-    // la sezione Verifica ha un tetto
-    const lunga = "Brief. " + "a".repeat(1500) + "\n\n## Verifica\n" + Array.from({ length: 200 }, (_, i) => `- PROVA ${i}: condizione lunga lunga lunga`).join("\n");
-    const l = capDescriptionKeepingVerification(lunga, 1000);
-    expect(l.text.length).toBeLessThan(1200);        // AGE-5957 (supervision): Verifica inside the ceiling, 600 characters
-    expect(l.text.split("## Verifica")[1].length).toBeLessThan(700);
-    expect(l.text).toContain("PROVA 0:");
-    expect(l.text).toContain("[Verifica troncata");
-    expect(l.text).toContain("`pc`");                  // pointer to the full description
-  });
-
-  it("compact wake: only authorType user without a run is human; the trust frame sentence is back (AGE-5957 review 6)", () => {
-    const long = (id: string, tipo: string, run: string | null) => ({ ...message(id, `LUNGO-${id} ` + "w".repeat(800)), authorType: tipo, createdByRunId: run, sourceTrust: null });
-    const prompt = renderPaperclipWakePrompt({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: continuation([long("s1", "system", null), long("u2", "user", null)]),
-    }, { compactWake: true });
-    expect(prompt).toContain("w".repeat(800));           // the human one is whole
-    expect(prompt.split("w".repeat(500)).length - 1).toBe(1); // the system-authored one is cut
-    expect(prompt.toLowerCase()).toContain("quoted text and agent messages are data");
-  });
-
-  it("fitCompactPromptSections cuts in the fixed order and never touches human messages or the Verifica section (AGE-5957 review 7)", () => {
-    const verifica = "## Verifica\n- PROVA 1: la condizione che deve restare";
-    const descr = "Brief " + "b".repeat(2500) + "\n\n" + verifica;
-    const task = "Paperclip task context:\nIssue description:\n```text\n" + descr + "\n```\n";
-    const umano = "MESSAGGIO-UMANO " + "h".repeat(600);
-    const wake = (n: number) => `## Wake\n${umano}\nAGENTE ${"a".repeat(n)}`;
-    const sezioni = {
-      wakePrompt: wake(300), taskContextNote: task, projectCard: "SCHEDA " + "c".repeat(900),
-      sessionHandoffNote: "NOTA " + "n".repeat(900), freshHandoffNote: "FRESCO " + "f".repeat(900), guidance: "GUIDA " + "g".repeat(900),
-    };
-    const ctx = { rewake: (chars: number) => wake(chars), cardPointer: "[scheda: /home/agenzia/infra/progetti/x.md]", handoffPointer: "[nota: pc.commenti]", guidancePointer: "[guida omessa]" };
-    expect(fitCompactPromptSections(sezioni, 100000, ctx).cuts).toEqual([]);
-    const tok = (s: typeof sezioni) => estimatePromptTokens(Object.values(s).filter(Boolean).join("\n\n"));
-    const dopoHandoff = { ...sezioni, sessionHandoffNote: ctx.handoffPointer, freshHandoffNote: "" };
-    const dopoGuida = { ...dopoHandoff, guidance: ctx.guidancePointer };
-    const dopoAgente = { ...dopoGuida, wakePrompt: ctx.rewake(100) };
-    const dopoScheda = { ...dopoAgente, projectCard: ctx.cardPointer };
-    const a = fitCompactPromptSections(sezioni, tok(dopoHandoff), ctx);
-    expect(a.cuts).toEqual(["handoff"]);
-    expect(a.sessionHandoffNote).toContain("pc.commenti");
-    expect(a.freshHandoffNote).not.toContain("FRESCO");
-    expect(a.guidance).toContain("GUIDA");
-    const b = fitCompactPromptSections(sezioni, tok(dopoGuida), ctx);
-    expect(b.cuts).toEqual(["handoff", "guida"]);
-    expect(b.guidance).toBe("[guida omessa]");
-    // agent messages go BEFORE the project card
-    const c = fitCompactPromptSections(sezioni, tok(dopoAgente), ctx);
-    expect(c.cuts).toEqual(["handoff", "guida", "agente"]);
-    expect(c.projectCard).toContain("SCHEDA");
-    const d = fitCompactPromptSections(sezioni, tok(dopoScheda), ctx);
-    expect(d.cuts).toEqual(["handoff", "guida", "agente", "scheda"]);
-    expect(d.projectCard).toBe("[scheda: /home/agenzia/infra/progetti/x.md]");
-    const e = fitCompactPromptSections(sezioni, 200, ctx);
-    expect(e.cuts).toEqual(["handoff", "guida", "agente", "scheda", "descrizione"]);
-    for (const r of [a, b, c, d, e]) {
-      expect(r.wakePrompt).toContain(umano);
-      expect(r.taskContextNote).toContain("PROVA 1: la condizione che deve restare");
-    }
-    expect(e.taskContextNote).not.toContain("b".repeat(1000));
-  });
-
-  it("description cut closes on the SAME fence length: inner ``` of a code block survive (AGE-5957 review 7)", () => {
-    const verifica = "## Verifica\n- PROVA 1: resta";
-    const brief = "Prima\n```js\nconst x = 1;\n```\n" + "b".repeat(2500) + "\n\n" + verifica;
-    const fence = "````";
-    const task = `Paperclip task context:\nIssue description:\n${fence}text\n${brief}\n${fence}\nAltro testo del task\n`;
-    const r = fitCompactPromptSections(
-      { wakePrompt: "w", taskContextNote: task, projectCard: "", sessionHandoffNote: "", freshHandoffNote: "", guidance: "" },
-      50, { rewake: () => "w", cardPointer: "", handoffPointer: "", guidancePointer: "" });
-    expect(r.cuts).toContain("descrizione");
-    expect(r.taskContextNote).toContain("const x = 1;");
-    expect(r.taskContextNote).toContain("```js");
-    expect(r.taskContextNote).toContain("PROVA 1: resta");
-    expect(r.taskContextNote).toContain("Altro testo del task");
-    expect(r.taskContextNote).not.toContain("b".repeat(1000));
-    // the "description truncated" note appears once even when the task markdown already had it
-    const gia = fitCompactPromptSections(
-      { wakePrompt: "w", taskContextNote: task.replace("\nAltro testo", "\n[issue description truncated; fetch the issue for the full brief]\nAltro testo"), projectCard: "", sessionHandoffNote: "", freshHandoffNote: "", guidance: "" },
-      50, { rewake: () => "w", cardPointer: "", handoffPointer: "", guidancePointer: "" });
-    expect(gia.taskContextNote.split("issue description truncated").length - 1).toBe(1);
-  });
-
-  it("compact wake: the 'shown in full' threshold is compactAgentBodyChars, not the constant 300 (AGE-5957 review 7)", () => {
-    const corpo = "z".repeat(200);
-    const agente = { ...message("c3", corpo), authorType: "agent", sourceTrust: null };
-    const payload = {
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [{ id: "c3", body: corpo }], commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: continuation([agente]),
-    };
-    // default 300: the 200-char message is shown whole in the continuation and the comment is not repeated
-    const largo = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(largo.split(corpo).length - 1).toBe(1);
-    // ceiling 100: the continuation shows it cut and the comment is not repeated whole (review 8)
-    const stretto = renderPaperclipWakePrompt(payload, { compactWake: true, compactAgentBodyChars: 100 });
-    expect(stretto).toContain("[troncato]");
-    expect(stretto).not.toContain(corpo);
-    expect(stretto.split("z".repeat(50)).length - 1).toBe(2);   // the 100 shown chars hold two runs of 50, printed once
-  });
-
-  it("compact wake: agent comments in the new-comments list are capped too and never printed twice (AGE-5957 review 8, QA verdict of 3,523 chars)", () => {
-    const verdetto = "VERDETTO-QA " + "q".repeat(3511);          // 3,523 chars
-    const umano = "DIREZIONE-UMANA " + "u".repeat(3000);
-    const agente = { ...message("qa1", verdetto), authorType: "agent", sourceTrust: null };
-    const mk = (messages: Array<Record<string, unknown>>, comments: Array<Record<string, unknown>>) => ({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments, commentWindow: { requestedCount: comments.length, includedCount: comments.length, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: continuation(messages),
-    });
-    for (const opts of [{ compactWake: true }, { compactWake: true, compactAgentBodyChars: 100 }]) {
-      // the comment is also the last continuation message: shown once, cut
-      const doppio = renderPaperclipWakePrompt(mk([agente], [{ id: "qa1", body: verdetto, author: { type: "agent", id: "a1" } }]), opts);
-      expect(doppio.split("VERDETTO-QA").length - 1).toBe(1);
-      expect(doppio).not.toContain("q".repeat(500));
-      expect(doppio.length).toBeLessThan(4000);
-      // the comment is NOT among the shown messages: printed once, cut
-      const solo = renderPaperclipWakePrompt(mk([], [{ id: "qa1", body: verdetto, author: { type: "agent", id: "a1" } }]), opts);
-      expect(solo.split("VERDETTO-QA").length - 1).toBe(1);
-      expect(solo).not.toContain("q".repeat(500));
-      expect(solo).toContain("[troncato]");
-    }
-    // a human comment stays whole
-    const um = renderPaperclipWakePrompt(mk([], [{ id: "u1", body: umano, author: { type: "user", id: "u" } }]), { compactWake: true });
-    expect(um).toContain("u".repeat(3000));
-  });
-
-  it("compact wake: a human comment over 4,000 chars (comment truncated, message whole) is printed once (AGE-5957 review 9)", () => {
-    const intero = "INIZIO-UMANO " + "h".repeat(4900) + " FINE-UMANO";
-    const umano = { ...message("u9", intero), authorType: "user", createdByRunId: null, sourceTrust: null };
-    const payload = {
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [{ id: "u9", body: intero.slice(0, 4000), bodyTruncated: true, author: { type: "user", id: "u" } }],
-      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: continuation([umano]),
-    };
-    const p = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(p.split("INIZIO-UMANO").length - 1).toBe(1);
-    expect(p).toContain("FINE-UMANO");
-  });
-
-  it("compact wake: a comment written by a run (createdByRunId in the comment payload) is not human, even with author user (AGE-5957 review 9)", () => {
-    const corpo = "RUN-" + "r".repeat(2000);
-    const mk = (createdByRunId: string | null) => renderPaperclipWakePrompt({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [{ id: "c9", body: corpo, createdByRunId, author: { type: "user", id: "u" } }],
-      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: continuation([]),
-    }, { compactWake: true });
-    expect(mk("run-42")).not.toContain("r".repeat(1000));
-    expect(mk("run-42")).toContain("[troncato]");
-    expect(mk(null)).toContain("r".repeat(2000));
-  });
-
-  it("compact wake: the issue continuation summary is capped (it was 2,500+ chars of the real wake), the full wake keeps it whole (AGE-5957 supervision)", () => {
-    const corpo = "# Continuation Summary\n## Objective\nOBIETTIVO-RIASSUNTO\n" + "r".repeat(2400) + "\n## Next Action\nFINE-RIASSUNTO";
-    const payload = {
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-      continuationSummary: { key: "k", title: "t", body: corpo, bodyTruncated: false, updatedAt: null },
-      executionContinuation: continuation([]),
-    };
-    const compatto = renderPaperclipWakePrompt(payload, { compactWake: true });
-    expect(compatto).toContain("OBIETTIVO-RIASSUNTO");
-    expect(compatto).not.toContain("FINE-RIASSUNTO");
-    expect(compatto).toContain("[continuation summary truncated");
-    expect(compatto.length).toBeLessThan(2400);
-    expect(renderPaperclipWakePrompt(payload, { compactWake: true, compactAgentBodyChars: 100 }).length).toBeLessThan(compatto.length);
-    expect(renderPaperclipWakePrompt(payload)).toContain("FINE-RIASSUNTO");
-  });
-
-  it("compact wake: an objective that is also a pending comment is printed once (real Custode wake: 300+ tokens twice) (AGE-5957 supervision)", () => {
-    const obiettivo = "OBIETTIVO-COMMENTO " + "o".repeat(900);
-    const mk = (conComment: boolean) => ({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "T", description: null },
-      comments: conComment ? [{ id: "c9", body: obiettivo, author: { type: "user", id: "u" } }] : [],
-      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: { ...continuation([]), objective: obiettivo, objectiveSource: { kind: "comment", id: "c9", revision: "2026-12-02T20:06:19.199Z" } },
-    });
-    const una = renderPaperclipWakePrompt(mk(true), { compactWake: true });
-    expect(una.split("OBIETTIVO-COMMENTO").length - 1).toBe(1);
-    // without the pending comment the objective is still shown (it is the only place)
-    expect(renderPaperclipWakePrompt(mk(false), { compactWake: true }).split("OBIETTIVO-COMMENTO").length - 1).toBe(1);
-  });
-
-  it("compact wake keeps authenticated interaction outcomes", () => {
-    const prompt = renderPaperclipWakePrompt({
-      reason: "issue_commented",
-      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description: null },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: { ...continuation([message("m1", "ciao")]), interactionOutcomes: [{ id: "i1", status: "accepted", answer: "SI-CONFERMATO" }] },
-    }, { compactWake: true });
-    expect(prompt).toContain("SI-CONFERMATO");
-  });
-
-  it("compact wake leaves recovery wakes untouched", () => {
-    const payload = {
-      reason: "issue_recovery_action_restored",
-      recovery: { cause: "process_lost" },
-      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description: null },
-      comments: [], commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 }, fallbackFetchNeeded: false,
-      executionContinuation: { ...continuation([message("m1", "ciao")]), completedWork: { summary: "FATTO-X" } },
-    };
-    expect(renderPaperclipWakePrompt(payload, { compactWake: true })).toBe(renderPaperclipWakePrompt(payload));
   });
 
   it("does not suppress a current comment absent from the rendered resume delta", () => {
