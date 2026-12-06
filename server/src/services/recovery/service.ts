@@ -3012,6 +3012,37 @@ export function recoveryService(
     return openChildren;
   }
 
+  async function childrenNotBlockedBySource(
+    issue: Pick<RecoveryIssue, "id" | "companyId">,
+    children: Array<{ id: string; identifier: string | null }>,
+  ) {
+    if (children.length === 0) return children;
+    // A child waiting on the source can look healthy because that wait is
+    // durable. It cannot be used as the source's blocker: that reverses the
+    // existing dependency and closes a cycle (possibly through other issues).
+    const edges = await db
+      .select({ blockerId: issueRelations.issueId, blockedId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.type, "blocks")));
+    const adjacency = new Map<string, string[]>();
+    for (const edge of edges) {
+      const blocked = adjacency.get(edge.blockerId) ?? [];
+      blocked.push(edge.blockedId);
+      adjacency.set(edge.blockerId, blocked);
+    }
+    const blockedBySource = new Set([issue.id]);
+    const pending = [issue.id];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      for (const blockedId of adjacency.get(current) ?? []) {
+        if (blockedBySource.has(blockedId)) continue;
+        blockedBySource.add(blockedId);
+        pending.push(blockedId);
+      }
+    }
+    return children.filter((child) => !blockedBySource.has(child.id));
+  }
+
   async function resolveContinuationWaitingOnReview(
     issue: RecoveryIssue,
   ) {
@@ -3576,27 +3607,39 @@ export function recoveryService(
           healthyOpenChildIssues(issue),
           sourceHasNewPathOutsideRecoveryAction(action),
         ]);
+      const eligibleChildren = await childrenNotBlockedBySource(issue, healthyChildren);
       const durablePathRestored =
         action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
       if (
         durablePathRestored ||
-        healthyChildren.length > 0 ||
+        eligibleChildren.length > 0 ||
         hasNewSourcePath
       ) {
-        if (healthyChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
+        if (eligibleChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
           const blockerIds = await existingUnresolvedBlockerIssueIds(
             issue.companyId,
             issue.id,
           );
-          await issuesSvc.update(issue.id, {
-            status: "blocked",
-            blockedByIssueIds: [
-              ...new Set([
-                ...blockerIds,
-                ...healthyChildren.map((child) => child.id),
-              ]),
-            ],
-          });
+          try {
+            await issuesSvc.update(issue.id, {
+              status: "blocked",
+              blockedByIssueIds: [
+                ...new Set([
+                  ...blockerIds,
+                  ...eligibleChildren.map((child) => child.id),
+                ]),
+              ],
+            });
+          } catch (err) {
+            // A concurrent dependency can still make a child cyclic after filtering.
+            // Keep the installed recovery guard as the last line of defense.
+            logger.warn(
+              { err, issueId: issue.id, actionId: action.id },
+              "recovery: cannot block source on its children, skipping",
+            );
+            result.skipped += 1;
+            continue;
+          }
         }
         const resolved = await recoveryActionsSvc.resolveActiveForIssue({
           companyId: action.companyId,
@@ -3606,7 +3649,7 @@ export function recoveryService(
           outcome: "restored",
           resolutionNote: durablePathRestored
             ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
-            : healthyChildren.length > 0
+            : eligibleChildren.length > 0
               ? "durable_path_restored:healthy_child"
               : "new_source_execution_path",
         });
