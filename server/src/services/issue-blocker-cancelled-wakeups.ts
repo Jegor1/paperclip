@@ -59,6 +59,52 @@ export function buildIssueBlockerCancelledWakePayload(input: {
   };
 }
 
+/**
+ * Prompt block for a «blocco annullato» wake admitted in dependency-blocked
+ * interaction mode. The generic mode only says "respond or triage the human
+ * comment", but this wake has no comment: it names the cancelled blocker and
+ * the decision the agent owes on the relation (AGE-7846). Rendered through the
+ * wake payload's `livenessContinuation` block, which installed adapters print.
+ */
+export function describeIssueBlockerCancelledWake(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+): {
+  attempt: null;
+  maxAttempts: null;
+  sourceRunId: null;
+  state: string;
+  reason: string;
+  instruction: string;
+} | null {
+  const context = contextSnapshot ?? {};
+  if (context.wakeReason !== ISSUE_BLOCKER_CANCELLED_WAKE_REASON) return null;
+  if (context.dependencyBlockedInteraction !== true) return null;
+  const blockerId = context.cancelledBlockerIssueId;
+  if (typeof blockerId !== "string" || blockerId.length === 0) return null;
+  const summaries = Array.isArray(context.unresolvedBlockerSummaries)
+    ? (context.unresolvedBlockerSummaries as Array<Record<string, unknown>>)
+    : [];
+  const summary = summaries.find((row) => row && row.id === blockerId);
+  const identifier =
+    summary && typeof summary.identifier === "string" && summary.identifier.length > 0
+      ? summary.identifier
+      : null;
+  const blockerLabel = identifier ? `${identifier} (${blockerId})` : blockerId;
+  return {
+    attempt: null,
+    maxAttempts: null,
+    sourceRunId: null,
+    state: ISSUE_BLOCKER_CANCELLED_WAKE_MUTATION,
+    reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+    instruction:
+      `blocker ${blockerLabel} was cancelled while this issue is still blocked by it. ` +
+      "This wake has no human comment to answer: the execution scope is the blocked-by relation. " +
+      ISSUE_BLOCKER_CANCELLED_WAKE_INSTRUCTION +
+      " Then either remove the cancelled blocker from blockedByIssueIds (and resume the work if no other blocker remains) " +
+      "or set a live replacement blocker, and leave a comment saying which and why.",
+  };
+}
+
 export async function findExistingIssueBlockerCancelledWake(
   db: Db,
   input: { companyId: string; idempotencyKey: string },

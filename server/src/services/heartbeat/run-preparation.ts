@@ -121,6 +121,7 @@ import {
 } from "@paperclipai/shared";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
+import { describeIssueBlockerCancelledWake } from "../issue-blocker-cancelled-wakeups.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
 
@@ -2752,7 +2753,10 @@ export async function buildPaperclipWakePayload(input: {
         sourceRunId: input.contextSnapshot.retryOfRunId,
         instruction: input.contextSnapshot.dispositionRepairInstruction,
       } : null),
-    livenessContinuation:
+    // A «blocco annullato» wake carries no human comment: the run must get the
+    // blocker and the relation decision, not only the generic
+    // "respond or triage the human comment" scope (AGE-7846).
+    livenessContinuation: describeIssueBlockerCancelledWake(input.contextSnapshot) ?? (
       readNonEmptyString(input.contextSnapshot.livenessContinuationState) ||
       readNonEmptyString(
         input.contextSnapshot.livenessContinuationInstruction,
@@ -2777,7 +2781,7 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        : null),
     interactionKind,
     interactionStatus,
     interactionId,
