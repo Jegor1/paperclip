@@ -25,7 +25,8 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectA
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
+import { assertVerificaOnCreate, assertVerificaOnUpdate, parseVerifica } from "./issue-verification.js";
+import { withAuthoritativeVerifica, writeFirstVerifica } from "./verifica-store.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -10677,10 +10678,23 @@ export function issueService(db: Db) {
           [enriched],
           tx,
         );
+        // Verifica separata (AGE-5951): la scrive crea-task con la sua connessione esclusiva, per ultima prima del
+        // commit. Se non riesce l'errore annulla la transazione: nessun task senza la sua Verifica autorevole. Una
+        // riga rimasta da un tentativo non arrivato al commit vale solo con lo stesso testo (altrimenti 409).
+        const verifica = parseVerifica(issue.description);
+        if (verifica.count === 1 && verifica.text) {
+          await writeFirstVerifica({
+            issueId: issue.id,
+            companyId,
+            testo: verifica.text,
+            agentId: issueData.createdByAgentId ?? null,
+            userId: issueData.createdByUserId ?? null,
+          });
+        }
         return withRelations;
       };
-      if (dbOrTx === db) return db.transaction(persist);
-      return persist(dbOrTx as DbTransaction);
+      const created = dbOrTx === db ? await db.transaction(persist) : await persist(dbOrTx as DbTransaction);
+      return created;
     },
 
     /**
@@ -11053,7 +11067,10 @@ export function issueService(db: Db) {
         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
       if (!existing) return null;
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
-      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      // Verifica separata (AGE-5951): il confronto si fa con la riga in tabella, se c'è.
+      if (data.description !== undefined || data.status === "done") {
+        assertVerificaOnUpdate(await withAuthoritativeVerifica(dbOrTx as Db, existing), { description: data.description, status: data.status });
+      }
       // AGE-5208: il vincolo «verifica prima del lavoro» è solo su done: qui non si blocca (faceva fallire i giri).
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);

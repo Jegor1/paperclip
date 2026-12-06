@@ -42,6 +42,7 @@ import {
 } from "./services/native-runtime/native-workspace-sync-retention.js";
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
+import { configureVerificaWriterFromEnv } from "./services/verifica-store.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
@@ -149,6 +150,7 @@ import {
 import { questionResponseDeliveryService } from "./services/question-response-delivery.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
 import { queueIssueAssignmentWakeup } from "./services/issue-assignment-wakeup.js";
+import { verificationApproverWork } from "./services/verification-approver-work.js";
 import { createSecretProposalsService } from "./services/secret-proposals.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { historicalCleanupVerificationService } from "./services/historical-cleanup-verification.js";
@@ -700,6 +702,8 @@ async function startServerWithDatabaseTeardown(
     resolvedEmbeddedPostgresPort = port;
     startupDbInfo = { mode: "embedded-postgres", dataDir, port };
   }
+  // Verifica separata (AGE-5951): connessione esclusiva di crea-task, da file, distinta da quella dell'app.
+  configureVerificaWriterFromEnv();
 
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and
@@ -1541,6 +1545,9 @@ async function startServerWithDatabaseTeardown(
     };
     const statusCards = statusCardService(db as any);
     const issues = issueService(db as any);
+    const verificationApprovers = verificationApproverWork(db as any, { issues: issues as any, wakeup: heartbeat.wakeup as any });
+    const VERIFICATION_APPROVER_SWEEP_MS = 10 * 60_000;
+    let lastVerificationApproverSweepAt = 0;
     const mergedPullRequestConfirmations = issueThreadInteractionService(db as any, {
       wakeup: heartbeat.wakeup,
     });
@@ -1978,6 +1985,18 @@ async function startServerWithDatabaseTeardown(
         scheduleMergedPullRequestConfirmationSweep();
         scheduleGitHubConnectionEventPoll();
         scheduleGitHubConnectionContinuitySweep();
+        // Recupera anche le richieste di Verifica già pendenti, a gruppi di 10 ogni 10 minuti.
+        if (!isIdleTaskDrainActive() && !heartbeatSchedulerStopped
+          && Date.now() - lastVerificationApproverSweepAt >= VERIFICATION_APPROVER_SWEEP_MS) {
+          lastVerificationApproverSweepAt = Date.now();
+          trackHeartbeatSchedulerWork(verificationApprovers
+            .retryPending({ now: new Date(), limit: 10 })
+            .then((result) => {
+              if (result.esaminate > 0) logger.info({ ...result }, "giro di risveglio degli approvatori della verifica");
+            })
+            .catch((err) => logger.error({ err }, "giro di risveglio degli approvatori della verifica non riuscito")));
+        }
+
 
         if (isIdleTaskDrainActive() || heartbeatSchedulerStopped) return;
         trackHeartbeatSchedulerWork((async () => {

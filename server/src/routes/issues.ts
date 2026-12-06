@@ -5,8 +5,10 @@ import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-noti
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
 import { parseObject } from "../adapters/utils.js";
-import { registerIssueVerificationRoutes } from "./issue-verification.js";
-import { assertCancelReason, assertClosingProofs } from "../services/issue-verification.js";
+import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
+import { verificationApproverWork } from "../services/verification-approver-work.js";
+import { assertCancelReason, assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
+import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
@@ -53,7 +55,7 @@ import {
   rejectSteeredIdentity,
 } from "../services/run-identity.js";
 import { createHash, randomUUID } from "node:crypto";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -3434,6 +3436,14 @@ function logIssueListRequest(input: {
   });
 }
 
+/** Il campo `verifica` non è nello schema della PATCH: lo si legge prima che la validazione lo tolga (AGE-5951). */
+function captureVerificaField(req: Request, res: Response, next: NextFunction) {
+  const body = req.body as Record<string, unknown> | undefined;
+  const key = body && (["verifica", "verification"] as const).find((name) => Object.prototype.hasOwnProperty.call(body, name));
+  if (key) res.locals.verificaInBody = body![key];
+  next();
+}
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -3451,6 +3461,11 @@ export function issueRoutes(
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
     stalledReviewDecisionEnqueueWakeup?: (
+      agentId: string,
+      options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
+    ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
+    /** risveglio dell'approvatore di una richiesta di verifica (AGE-6371); nei test si sostituisce */
+    verificationApproverWakeup?: (
       agentId: string,
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
@@ -9567,8 +9582,12 @@ export function issueRoutes(
     // Recovery revalidation may change the blocker; read it afterwards.
     const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
     res.setHeader("Server-Timing", timing.header());
+    // Verifica separata (AGE-5951): campo a sé, letto dalla tabella con la connessione ordinaria.
+    const withVerifica = await withAuthoritativeVerifica(db, issue);
     res.json({
       ...issue,
+      description: withVerifica.description,
+      verifica: verificaView(withVerifica.verificaSalvata, withVerifica.description),
       ...inboxArchiveFields,
       goalId: goal?.id ?? issue.goalId,
       ancestors,
@@ -11178,6 +11197,14 @@ export function issueRoutes(
       svc.update(issueId, { description, actorAgentId: actor.agentId ?? null, actorUserId: actor.userId ?? null }),
     addComment: (issueId, body, actor) => svc.addComment(issueId, body, actor),
     wakeup: (agentId, options) => heartbeat.wakeup(agentId, options as any),
+    approverWork: verificationApproverWork(db, {
+      issues: svc as any,
+      wakeup: (agentId, options) => (opts.verificationApproverWakeup ?? heartbeat.wakeup)(agentId, options as any),
+    }),
+    closeIssue: async (issueId, comment) => {
+      await svc.addComment(issueId, comment, {}, { authorType: "system" });
+      await svc.update(issueId, { status: "done" });
+    },
   });
 
   router.post("/issues/:id/documents/:key/lock", async (req, res) => {
@@ -13925,6 +13952,7 @@ export function issueRoutes(
       }
       next();
     },
+    captureVerificaField,
     validateIssueMutationBody(updateIssueRouteSchema),
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
@@ -13994,6 +14022,27 @@ export function issueRoutes(
         { allowVisibleIssueWrite: true },
       );
       if (!issueMutationAccess) return;
+      // Verifica separata (AGE-5951): prima di ogni scrittura. Un testo diverso dalla Verifica è un tentativo: 403,
+      // dati invariati, tentativo registrato e KO per l'agente.
+      const verificaOutcome = evaluateVerificaPatch(
+        await withAuthoritativeVerifica(db, existing),
+        existing.description,
+        { description: req.body.description, verifica: res.locals.verificaInBody },
+      );
+      if (verificaOutcome.kind === "tamper") {
+        await rejectVerificaTamper({
+          db,
+          req,
+          issue: existing,
+          proposta: verificaOutcome.proposta,
+          campo: verificaOutcome.campo,
+          via: "PATCH /api/issues/:id",
+          addSystemComment: (issueId, body) => svc.addComment(issueId, body, {}, { authorType: "system" }),
+        });
+      }
+      if (verificaOutcome.kind === "ok" && verificaOutcome.description !== req.body.description) {
+        req.body.description = verificaOutcome.description;
+      }
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
       const issueMutationAuthorizationReason =
         req.actor.type === "agent"
@@ -14020,7 +14069,7 @@ export function issueRoutes(
             .limit(1);
           closingBody = recent[0]?.body ?? null;
         }
-        if (req.body.status === "done") assertClosingProofs(existing, closingBody);
+        if (req.body.status === "done") assertClosingProofs(await withAuthoritativeVerifica(db, existing), closingBody);
         else assertCancelReason(existing, closingBody);
       }
       const isClosed = isClosedIssueStatus(existing.status);
@@ -14953,7 +15002,8 @@ export function issueRoutes(
         Boolean(decision) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
-        reviewPolicySensitiveMutationRequested;
+        reviewPolicySensitiveMutationRequested ||
+        verificaOutcome.kind === "first";
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -15015,6 +15065,13 @@ export function issueRoutes(
             }
 
             await persistReviewTransitionActivity(tx, updated);
+
+            if (verificaOutcome.kind === "first") {
+              // prima Verifica di un task che non l'aveva: la scrive crea-task con la sua connessione esclusiva,
+              // per ultima prima del commit; se non riesce l'errore annulla anche la nuova descrizione
+              await writeFirstVerifica({ issueId: updated.id, companyId: updated.companyId, testo: verificaOutcome.testo,
+                agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null });
+            }
 
             return updated;
           });
