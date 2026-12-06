@@ -75,6 +75,14 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     expect(await getExecutionBlocker(db, randomUUID(), f.issueId)).toBeNull();
   });
 
+  it("keeps an uncertain legacy outcome held and names the evidence-based release path", async () => {
+    const f = await fixture({}, { automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } });
+    const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
+    expect(blocker).toMatchObject({ cause: "legacy_execution_requires_reconciliation", recoveryActionId: expect.any(String) });
+    expect(blocker?.nextAction).toContain("record the provider stop and each action outcome through recovery-action resolution");
+    expect(blocker?.nextAction).toContain("never replayed automatically");
+  });
+
   it("retains the claimed adapter and startup receipts for a cancelled pre-provider run", async () => {
     const f = await fixture({ status: "cancelled", startedAt: null, errorCode: "operator_interrupted",
       resultJson: { startupCancellation: { beforeNativeSelection: true }, startupPreparationSettledAt: "2020-01-01T00:01:00Z" } });

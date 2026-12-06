@@ -772,6 +772,27 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     return { ...fixture, action: action! };
   }
 
+  it.each(["active", "resolved"] as const)("does not enqueue a resolved dependency wake while a %s legacy action has an unknown outcome", async (status) => {
+    const { companyId, agentId, blockedIssueId, action } = await seedExecutionWait(status);
+    const heartbeat = heartbeatService(db);
+
+    const held = await heartbeat.reconcileResolvedDependencyWakes();
+    expect(held.healed).toBe(0);
+    expect(held.executionHoldSkipped).toBe(1);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
+
+    // Recording a settled outcome clears the no-replay hold. The same ready
+    // dependency state is then eligible for exactly one ordinary wake.
+    await db.update(issueRecoveryActions).set({ status: "resolved", evidence: {} }).where(eq(issueRecoveryActions.id, action.id));
+    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(1);
+    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(0);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.reason).toBe("issue_blockers_resolved");
+    expect(wakes[0]?.agentId).toBe(agentId);
+  });
+
   it.each(["active", "resolved"] as const)("keeps repeated wakes behind a %s execution hold run-free, then resumes once", async (status) => {
     const { companyId, agentId, blockedIssueId, action } = await seedExecutionWait(status);
     const heartbeat = heartbeatService(db);
@@ -789,7 +810,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     const waits = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     expect(waits).toHaveLength(1);
     expect(waits[0]).toMatchObject({
-      status: "skipped", runId: null, reason: "execution_reconciliation_required", coalescedCount: 8,
+      status: "skipped", runId: null, reason: "execution_reconciliation_required", coalescedCount: 5,
       payload: { issueId: blockedIssueId, executionWait: { recoveryActionId: action.id } },
     });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);

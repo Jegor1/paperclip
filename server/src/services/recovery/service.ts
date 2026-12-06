@@ -119,6 +119,7 @@ import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService } from "../budgets.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { executionBlockerPredicate } from "../execution-blocker.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../native-runtime/native-workspace-finalization-recovery-state.js";
 import {
   LEGACY_RECOVERY_CAUSE,
@@ -6078,6 +6079,7 @@ export function recoveryService(
       livePathSkipped: 0,
       interactionSkipped: 0,
       pauseHoldSkipped: 0,
+      executionHoldSkipped: 0,
       notReadySkipped: 0,
       candidateLimitSkipped: 0,
       deferredOrFailed: 0,
@@ -6217,6 +6219,25 @@ export function recoveryService(
           !resolvedBlockerIssueId
         ) {
           result.notReadySkipped += 1;
+          continue;
+        }
+
+        // A resolved dependency does not settle the outcome of an earlier
+        // execution. Do not enqueue a dependency wake while that source still
+        // has a no-replay hold, including a resolved recovery action whose
+        // automaticRecovery.replay remains blocked. Once the recovery owner
+        // records the outcome, the next sweep can enqueue the same ready state.
+        const [executionHold] = await db
+          .select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions)
+          .where(and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, candidate.id),
+            executionBlockerPredicate(),
+          ))
+          .limit(1);
+        if (executionHold) {
+          result.executionHoldSkipped += 1;
           continue;
         }
 
