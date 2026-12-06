@@ -196,12 +196,17 @@ async function handleMcpGatewayProtocol(
       const contentText = typeof resultRecord?.content === "string"
         ? resultRecord.content
         : JSON.stringify(resultRecord?.data ?? result.result ?? null);
+      // Plugin dispatch returns an envelope ({ pluginId, toolName, result }) rather
+      // than a top-level data field. MCP structuredContent must always be a record.
+      const structuredContent = resultRecord?.data && typeof resultRecord.data === "object" && !Array.isArray(resultRecord.data)
+        ? resultRecord.data
+        : resultRecord ?? { result: result.result ?? null };
       res.json({
         jsonrpc: "2.0",
         id,
         result: {
           content: [{ type: "text", text: contentText }],
-          structuredContent: resultRecord?.data ?? null,
+          structuredContent,
           isError: false,
         },
       });
