@@ -903,6 +903,114 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     })]);
   });
 
+  describe("AGE-7221 orphaned legacy run with a settled hold", () => {
+    async function seedOrphanedRun(companyId: string, coderId: string, sourceIssueId: string) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId: coderId,
+        invocationSource: "on_demand",
+        status: "interrupted",
+        error: "Process lost -- server may have restarted",
+        errorCode: "orphaned_running_run",
+        startedAt: new Date("2026-12-05T10:00:00.000Z"),
+        finishedAt: new Date("2026-12-05T10:05:00.000Z"),
+        contextSnapshot: { issueId: sourceIssueId },
+      });
+      return runId;
+    }
+
+    async function seedResolvedHold(companyId: string, sourceIssueId: string, runId: string, evidence: Record<string, unknown>) {
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        outcome: "blocked",
+        ownerType: "board",
+        cause: "legacy_execution_requires_reconciliation",
+        fingerprint: `legacy-execution:${runId}`,
+        evidence,
+        nextAction: "Hold recorded.",
+        attemptCount: 1,
+        resolvedAt: new Date(),
+      });
+    }
+
+    it("creates one durable board action on the first pass and does not rewrite or recount on the second", async () => {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+
+      const first = await recovery.reconcileStrandedAssignedIssues();
+      expect(first.escalated).toBe(1);
+      const actions = await db.select().from(issueRecoveryActions);
+      expect(actions).toEqual([expect.objectContaining({ ownerType: "board", fingerprint: `legacy-execution:${runId}` })]);
+      const [runAfterFirst] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+
+      const second = await recovery.reconcileStrandedAssignedIssues();
+      expect(second.escalated).toBe(0);
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+      const [runAfterSecond] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(runAfterSecond?.executionStatusDeliveryId).toBe(runAfterFirst?.executionStatusDeliveryId);
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    });
+
+    it("does not count escalation nor rewrite the run when the hold is already resolved with a reconciliation decision", async () => {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
+      await seedResolvedHold(companyId, sourceIssueId, runId, {
+        runId,
+        executionReconciliation: { runId, decision: "continue" },
+        continuationDelivery: "delivered",
+      });
+      const [before] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+
+      const result = await recovery.reconcileStrandedAssignedIssues();
+
+      expect(result.escalated).toBe(0);
+      expect(result.issueIds).toEqual([]);
+      const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(after?.executionStatusDeliveryId).toBe(before?.executionStatusDeliveryId);
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    });
+
+    it("never replays a provider run with an unknown outcome held without replay", async () => {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
+      await seedResolvedHold(companyId, sourceIssueId, runId, {
+        runId,
+        automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown" },
+      });
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+
+      const result = await recovery.reconcileStrandedAssignedIssues();
+
+      expect(result.escalated).toBe(0);
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+    });
+
+    it("leaves an issue with an open blocker untouched", async () => {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      await seedOrphanedRun(companyId, coderId, sourceIssueId);
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, sourceIssueId));
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+
+      const result = await recovery.reconcileStrandedAssignedIssues();
+
+      expect(result.escalated).toBe(0);
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    });
+  });
+
   it("schedules a provider-quota monitor for the original assignee without creating recovery work", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     const runId = randomUUID();

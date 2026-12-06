@@ -46,10 +46,16 @@ export function registerIssueVerificationRoutes(
   const { db } = deps;
   const service = issueVerificationService(db, { applyDescription: deps.applyDescription });
 
-  async function loadIssue(req: Request, res: Response) {
+  async function loadStoredIssue(req: Request, res: Response) {
     const issue = await deps.getAccessibleResource(req, res, deps.getIssue(req.params.id as string), "Issue not found");
     if (!issue) return null;
     if (!(await deps.assertReadAllowed(req, res, issue))) return null;
+    return issue;
+  }
+
+  async function loadIssue(req: Request, res: Response) {
+    const issue = await loadStoredIssue(req, res);
+    if (!issue) return null;
     return withAuthoritativeVerifica(db, issue);
   }
 
@@ -74,7 +80,8 @@ export function registerIssueVerificationRoutes(
   // Prima scrittura su un task che non ha Verifica (richiesta di Jegor, routine, task vecchio). La scrive solo la
   // connessione esclusiva di crea-task; dopo è immutabile e si cambia con /verifica/richieste.
   router.post("/issues/:id/verifica", async (req, res) => {
-    const issue = await loadIssue(req, res);
+    // Per decidere se la copia manca serve la descrizione salvata, non quella ricostruita dalla riga autorevole.
+    const issue = await loadStoredIssue(req, res);
     if (!issue) return;
     const parsed = firstWriteSchema.safeParse(req.body);
     if (!parsed.success) throw badRequest("Serve testo: l'elenco delle condizioni", parsed.error.issues);

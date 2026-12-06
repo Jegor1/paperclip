@@ -26,7 +26,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
-import { deriveProjectUrlKey } from "@paperclipai/shared";
+import { deriveProjectUrlKey, VERIFICATION_CHANGE_APPROVAL_TYPE } from "@paperclipai/shared";
 import type {
   AttentionDecisionVerb,
   AttentionFeed,
@@ -59,6 +59,7 @@ import { executionIssueCondition } from "./issue-visibility.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import { boardApprovalQueueCondition } from "../lib/board-approval-queue.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { decisionQueueService } from "./decision-queues.js";
@@ -260,6 +261,18 @@ function genericDetail(summary: unknown, images: AttentionDetailImage[]): Attent
 }
 
 function approvalDetail(type: string, payload: Record<string, unknown>): AttentionItemDetail {
+  if (type === VERIFICATION_CHANGE_APPROVAL_TYPE) {
+    // Riga Inbox leggibile senza aprire il dettaglio: motivo e Verifica proposta (AGE-6372).
+    const motivo = readString(payload.motivo);
+    const proposta = readString(payload.proposta);
+    const parts = [motivo ? `Motivo: ${motivo}` : null, proposta ? `Proposta: ${proposta}` : null].filter(Boolean);
+    return {
+      kind: "approval",
+      approvalType: type,
+      summaryExcerpt: excerpt(parts.join(" — "), DETAIL_EXCERPT_LENGTH * 2),
+      images: [],
+    };
+  }
   return {
     kind: "approval",
     approvalType: type,
@@ -652,7 +665,11 @@ function betterDuplicate(left: AttentionItem, right: AttentionItem) {
   return compareAttentionItems(left, right) <= 0 ? left : right;
 }
 
-function approvalTitle(type: string, payload: Record<string, unknown>) {
+function approvalTitle(type: string, payload: Record<string, unknown>, issue?: IssueSubjectRow | null) {
+  if (type === VERIFICATION_CHANGE_APPROVAL_TYPE) {
+    const ref = issue?.identifier ?? readString(payload.issueIdentifier);
+    return ref ? `Modifica della Verifica di ${ref}` : "Modifica della Verifica";
+  }
   const title = typeof payload.title === "string" ? payload.title.trim() : "";
   if (title) return title;
   const summary = typeof payload.summary === "string" ? payload.summary.trim() : "";
@@ -1140,7 +1157,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           updatedAt: approvals.updatedAt,
         })
         .from(approvals)
-        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending")))
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), boardApprovalQueueCondition()))
         .orderBy(desc(approvals.updatedAt), desc(approvals.id));
 
       const pendingApprovalIds = pendingApprovals.map((approval) => approval.id);
@@ -1168,8 +1185,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       for (const approval of pendingApprovals) {
         const linkedIssueId = approvalIssueMap.get(approval.id) ?? null;
         if (linkedIssueId && !readableApprovalIssues.has(linkedIssueId)) continue;
+        const linkedIssue = linkedIssueId ? readableApprovalIssues.get(linkedIssueId) ?? null : null;
+        const isVerificationChange = approval.type === VERIFICATION_CHANGE_APPROVAL_TYPE;
         const dedupKey = `approval:${approval.id}`;
-        const title = approvalTitle(approval.type, approval.payload);
+        const title = approvalTitle(approval.type, approval.payload, linkedIssue);
         add(createItem({
           companyId,
           sourceKind: "approval",
@@ -1188,13 +1207,18 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               issueId: approvalIssueMap.get(approval.id) ?? null,
             },
           },
-          whyNow: "Approval is pending a board decision.",
-          decisionVerbs: decisionVerbs(
-            { id: "approve", label: "Approve", description: "Approve the request." },
-            { id: "reject", label: "Reject", description: "Reject the request." },
-            { id: "request_revision", label: "Request revision", description: "Send the request back for changes." },
-          ),
-          inlineResolvable: approval.type !== "request_board_approval",
+          whyNow: isVerificationChange
+            ? "Modifica della Verifica in attesa della decisione del board: si decide dal dettaglio, con motivazione."
+            : "Approval is pending a board decision.",
+          // Le modifiche della Verifica si decidono solo dal dettaglio, con motivazione (AGE-6372).
+          decisionVerbs: isVerificationChange
+            ? []
+            : decisionVerbs(
+              { id: "approve", label: "Approve", description: "Approve the request." },
+              { id: "reject", label: "Reject", description: "Reject the request." },
+              { id: "request_revision", label: "Request revision", description: "Send the request back for changes." },
+            ),
+          inlineResolvable: approval.type !== "request_board_approval" && approval.type !== VERIFICATION_CHANGE_APPROVAL_TYPE,
           entryRule: "approvals.status = 'pending'",
           exitRule: "Approval leaves pending status.",
           dedupKey,
@@ -1202,7 +1226,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           activityAt: toIso(approval.updatedAt),
           createdAt: toIso(approval.createdAt),
           updatedAt: toIso(approval.updatedAt),
-          relatedIssue: null,
+          relatedIssue: linkedIssue ? issueSubject(prefix, linkedIssue) : null,
+          ...issueContext(linkedIssue),
           detail: approvalDetail(approval.type, approval.payload),
         }));
       }
@@ -1655,6 +1680,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             eq(approvals.companyId, companyId),
             inArray(issueApprovals.issueId, reviewIssueIds),
             eq(approvals.status, "pending"),
+            boardApprovalQueueCondition(),
           ));
       const pendingApprovalByIssueId = new Map(pendingReviewApprovalRows.map((row) => [row.issueId, row.approvalId]));
       const [reviewAttentionByIssueId, reviewIssueMap, reviewImageMap] = await Promise.all([

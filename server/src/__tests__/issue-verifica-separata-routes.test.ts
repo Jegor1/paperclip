@@ -256,6 +256,37 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     await request(app).patch(url).send({ status: "done", comment: proof }).expect(422);
   });
 
+  it("POST /verifica riprende la copia dopo un errore senza cambiare la riga autorevole", async () => {
+    const { companyId, runId, app } = await seed();
+    const issueId = randomUUID();
+    const originalDescription = "Solo il lavoro, senza condizioni.";
+    await db.insert(issues).values({ id: issueId, companyId, title: "Vecchio", status: "todo", priority: "medium",
+      description: originalDescription });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
+
+    await db.execute(sql.raw(`create function prova_blocca_prima_copia() returns trigger language plpgsql as $$
+      begin if new.description like '%## Verifica%' then raise exception 'errore simulato'; end if; return new; end $$`));
+    await db.execute(sql.raw(`create trigger prova_blocca_prima_copia before update of description on issues
+      for each row execute function prova_blocca_prima_copia()`));
+    try {
+      await request(app).post(`/api/issues/${issueId}/verifica`).send({ testo: VERIFICA }).expect(201);
+    } finally {
+      await db.execute(sql.raw("drop trigger prova_blocca_prima_copia on issues"));
+      await db.execute(sql.raw("drop function prova_blocca_prima_copia()"));
+    }
+    expect(await storedDescription(issueId)).toBe(originalDescription);
+    expect((await storedRows(issueId))[0]).toMatchObject({ testo: VERIFICA, scritta_da_db: "paperclip_crea_task" });
+    const read = await request(app).get(`/api/issues/${issueId}`).expect(200);
+    expect(parseVerifica(read.body.description).text).toBe(VERIFICA);
+
+    await request(app).post(`/api/issues/${issueId}/verifica`)
+      .send({ testo: "- una condizione diversa lunga abbastanza" }).expect(409);
+    expect(await storedDescription(issueId)).toBe(originalDescription);
+    await request(app).post(`/api/issues/${issueId}/verifica`).send({ testo: VERIFICA }).expect(201);
+    expect(parseVerifica(await storedDescription(issueId)).text).toBe(VERIFICA);
+    expect(await storedRows(issueId)).toHaveLength(1);
+  });
+
   it("la modifica approvata passa dalla connessione esclusiva e lascia la revisione", async () => {
     const { issue, board } = await seed();
     const nuova = "- versione.php risponde 0.4.9 per macOS e Windows\n- il test X passa e fallisce sul codice di prima";
