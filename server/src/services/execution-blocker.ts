@@ -235,7 +235,7 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
 
   if (action.cause === "legacy_execution_requires_reconciliation" &&
       (action.evidence.automaticRecovery as { replay?: string } | undefined)?.replay === "blocked") {
-    nextAction = "Inspect the stopped source run and recorded actions. A recovery owner must record the provider stop and each action outcome through recovery-action resolution on this issue. The hold stays active until that evidence is accepted; the original action is never replayed automatically.";
+    nextAction = "Inspect the stopped source run and recorded actions. A board operator must submit verified provider-stop and action-outcome evidence through the recovery-action resolution API for this issue; an already-resolved hold has no Resolve button. The hold stays active until that evidence is accepted; the original action is never replayed automatically.";
   }
 
   if (withoutWorkspace && (restoreHold || run?.status === "cancelled") && !run?.resultJson?.externalWorkspaceInspection) {

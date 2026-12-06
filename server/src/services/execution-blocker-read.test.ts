@@ -79,7 +79,8 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     const f = await fixture({}, { automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } });
     const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
     expect(blocker).toMatchObject({ cause: "legacy_execution_requires_reconciliation", recoveryActionId: expect.any(String) });
-    expect(blocker?.nextAction).toContain("record the provider stop and each action outcome through recovery-action resolution");
+    expect(blocker?.nextAction).toContain("board operator must submit verified provider-stop and action-outcome evidence through the recovery-action resolution API");
+    expect(blocker?.nextAction).toContain("already-resolved hold has no Resolve button");
     expect(blocker?.nextAction).toContain("never replayed automatically");
   });
 
