@@ -44,6 +44,7 @@ import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { issueService } from "../services/issues.js";
+import { logger } from "../middleware/logger.js";
 import { caseHandoffService } from "../services/case-handoffs.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
@@ -241,6 +242,42 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const [sourceIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
     return { companyId, managerId, coderId, sourceIssueId, prefix, sourceIssue: sourceIssue! };
   }
+
+  it("keeps a board recovery action without repeatedly reversing a child's existing dependency", async () => {
+    const { companyId, coderId, sourceIssueId, prefix } = await seedCompany();
+    const childId = randomUUID();
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, sourceIssueId));
+    await db.insert(issues).values({
+      id: childId, companyId, parentId: sourceIssueId,
+      title: "Child waiting for source", status: "blocked", priority: "medium",
+      assigneeAgentId: coderId, issueNumber: 2, identifier: `${prefix}-2`,
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: sourceIssueId, relatedIssueId: childId, type: "blocks",
+    });
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId, kind: "deliberate_wait_without_target",
+      ownerType: "board", ownerAgentId: null,
+      cause: "deliberate_wait_without_target", fingerprint: "cycle:source-child",
+      evidence: {}, nextAction: "Choose a source disposition.",
+      wakePolicy: { type: "board_escalation" },
+    });
+    const warnings = vi.spyOn(logger, "warn");
+    try {
+      const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+      await recovery.reconcileStrandedAssignedIssues();
+      await recovery.reconcileStrandedAssignedIssues();
+      expect(warnings.mock.calls.filter((call) => call[1] === "recovery: cannot block source on its children, skipping")).toHaveLength(0);
+    } finally {
+      warnings.mockRestore();
+    }
+    const [persisted] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(persisted?.status).toBe("active");
+    const [source] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(source?.status).toBe("blocked");
+    expect(await db.select().from(issueRelations).where(eq(issueRelations.issueId, sourceIssueId)))
+      .toEqual([expect.objectContaining({ relatedIssueId: childId, type: "blocks" })]);
+  });
 
   async function seedHeartbeatRun(input: {
     companyId: string;
