@@ -1,6 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests } from "@paperclipai/db";
+import { agentWakeupRequests, issues } from "@paperclipai/db";
 
 // Blocco annullato (AGE-7104): a cancelled blocker never resolves its dependents
 // (only `done` fires issue_blockers_resolved), so the dependent's assignee is
@@ -214,4 +214,39 @@ export async function wakeCancelledBlockerDependents(
     }
   }
   return { planned, delivered, failed: pending };
+}
+
+/**
+ * A «blocco annullato» wake is sent precisely while the cancelled blocker still
+ * holds the relation, so the dependency gates (wake admission and queued-run
+ * claim) would always skip or cancel it as `issue_dependencies_blocked`
+ * (AGE-7846). It is let through, in the bounded dependency-blocked interaction
+ * mode, only when its own blocker is one of the unresolved blockers and is
+ * really `cancelled` in the database: a forged reason on a live blocker does
+ * not pass.
+ */
+export async function allowsIssueBlockerCancelledWake(
+  dbOrTx: Pick<Db, "select">,
+  input: {
+    companyId: string;
+    contextSnapshot: Record<string, unknown> | null | undefined;
+    unresolvedBlockerIssueIds: readonly string[];
+  },
+): Promise<boolean> {
+  const context = input.contextSnapshot ?? {};
+  if (context.wakeReason !== ISSUE_BLOCKER_CANCELLED_WAKE_REASON) return false;
+  const blockerId = context.cancelledBlockerIssueId;
+  if (typeof blockerId !== "string" || blockerId.length === 0) return false;
+  if (!input.unresolvedBlockerIssueIds.includes(blockerId)) return false;
+  const rows = await dbOrTx
+    .select({ id: issues.id })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.id, blockerId),
+        eq(issues.companyId, input.companyId),
+        eq(issues.status, "cancelled"),
+      ),
+    );
+  return rows.length > 0;
 }
