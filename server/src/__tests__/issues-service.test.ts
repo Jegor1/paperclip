@@ -4480,6 +4480,77 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     ).rejects.toMatchObject({ status: 422 });
   });
 
+  it("rejects a new blocker in backlog on update and explains the alternative", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    const blockedId = randomUUID();
+    const backlogId = randomUUID();
+    await db.insert(issues).values([
+      { id: blockedId, companyId, title: "Blocked work", status: "todo", priority: "medium" },
+      { id: backlogId, companyId, title: "Promemoria parcheggiato", status: "backlog", priority: "medium" },
+    ]);
+
+    const attempt = svc.update(blockedId, { blockedByIssueIds: [backlogId] });
+    await expect(attempt).rejects.toMatchObject({ status: 422 });
+    await expect(attempt).rejects.toThrow(/backlog/i);
+    await expect(attempt).rejects.toThrow(/monitor/i);
+    await expect(attempt).rejects.toThrow(/todo/i);
+    const relations = await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, blockedId));
+    expect(relations).toHaveLength(0);
+  });
+
+  it("rejects a new blocker in backlog on create", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    const backlogId = randomUUID();
+    await db.insert(issues).values({
+      id: backlogId, companyId, title: "Per Jegor parcheggiato", status: "backlog", priority: "medium",
+    });
+
+    const attempt = svc.create(companyId, {
+      title: "New dependent",
+      status: "todo",
+      priority: "medium",
+      blockedByIssueIds: [backlogId],
+    } as any);
+    await expect(attempt).rejects.toMatchObject({ status: 422 });
+    await expect(attempt).rejects.toThrow(/backlog/i);
+    const created = await db.select().from(issues).where(eq(issues.title, "New dependent"));
+    expect(created).toHaveLength(0);
+  });
+
+  it("keeps an existing backlog blocker until migration while other blockers change", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    const blockedId = randomUUID();
+    const backlogId = randomUUID();
+    const todoId = randomUUID();
+    await db.insert(issues).values([
+      { id: blockedId, companyId, title: "Blocked work", status: "blocked", priority: "medium" },
+      { id: backlogId, companyId, title: "Legacy reminder", status: "backlog", priority: "medium" },
+      { id: todoId, companyId, title: "Real prerequisite", status: "todo", priority: "medium" },
+    ]);
+    await db.insert(issueRelations).values({
+      companyId, issueId: backlogId, relatedIssueId: blockedId, type: "blocks",
+    });
+
+    const updated = await svc.update(blockedId, { blockedByIssueIds: [backlogId, todoId] });
+    expect([...(updated?.blockedByIssueIds ?? [])].sort()).toEqual([backlogId, todoId].sort());
+  });
+
+  it("allows a blocker in todo", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    const blockedId = randomUUID();
+    const todoId = randomUUID();
+    await db.insert(issues).values([
+      { id: blockedId, companyId, title: "Blocked work", status: "todo", priority: "medium" },
+      { id: todoId, companyId, title: "Real prerequisite", status: "todo", priority: "medium" },
+    ]);
+    const updated = await svc.update(blockedId, { blockedByIssueIds: [todoId] });
+    expect(updated?.blockedByIssueIds).toEqual([todoId]);
+  });
+
   it("only returns dependents once every blocker is done", async () => {
     const companyId = randomUUID();
     const assigneeAgentId = randomUUID();
