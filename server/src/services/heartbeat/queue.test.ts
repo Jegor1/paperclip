@@ -171,6 +171,22 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(current.executionRunId).toBe(newOwner.id);
   });
 
+  it("settles a former assignee's queued run even when that agent has no free slot", async () => {
+    const { company, agent, issue, run } = await fixture("queued");
+    const [recipient] = await db.insert(agents).values({ companyId: company.id, name: "New assignee", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+    await db.update(issues).set({ assigneeAgentId: recipient.id }).where(eq(issues.id, issue.id));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agent.id));
+    await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running", invocationSource: "assignment", startedAt: new Date(), contextSnapshot: {} });
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue({ ...agent, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+
+    expect(await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id)).toEqual([]);
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(settled).toMatchObject({ status: "cancelled", errorCode: "issue_assignee_changed", startedAt: null });
+    expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: run.id }), expect.objectContaining({ suppressImmediateRecovery: true }));
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
   it("cancels at the daily run cap before claiming or dispatching", async () => {
     const { run, agent } = await fixture("queued");
     const cappedAgent = { ...agent, runtimeConfig: { heartbeat: { maxDailyRuns: 0 } } };
