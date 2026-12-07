@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { agents, companies, createDb, issues, projects } from "@paperclipai/db";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, issues, projects } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { issueService } from "./issues.js";
@@ -12,7 +12,7 @@ describe("open issue owner fallback", () => {
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("issue-owner-fallback-");
     db = createDb(temporary.connectionString);
-  });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await temporary?.cleanup(); });
 
   async function fixture() {
