@@ -42,7 +42,7 @@ describe("open issue owner fallback", () => {
     expect(task.assigneeAgentId).toBe(f.lead.id);
   });
 
-  it("restores an owner when an active task is explicitly unassigned", async () => {
+  it("routes explicit unassignment to the current owner's manager", async () => {
     const f = await fixture();
     const task = await issueService(db).create(f.companyId, {
       title: "Assigned product task", status: "todo", projectId: f.project.id,
@@ -52,6 +52,6 @@ describe("open issue owner fallback", () => {
     await issueService(db).update(task.id, { assigneeAgentId: null });
     const [saved] = await db.select({ assigneeAgentId: issues.assigneeAgentId })
       .from(issues).where(eq(issues.id, task.id));
-    expect(saved?.assigneeAgentId).toBe(f.lead.id);
+    expect(saved?.assigneeAgentId).toBe(f.director.id);
   });
 });
