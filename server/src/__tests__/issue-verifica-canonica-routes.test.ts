@@ -335,9 +335,11 @@ describePostgres("Verifica canonica via API (AGE-6934)", () => {
       versione: 2,
     });
     expect(Date.parse(verifica.registrataIl)).not.toBeNaN();
+    // Strada B: anche la nascita della descrizione è di crea-task; la modifica approvata è l'unico UPDATE.
     const descrizione = storico.body.revisioni.filter((r: { campo: string; dbSessionUser: string }) => r.campo === "descrizione" && r.dbSessionUser === "paperclip_crea_task");
-    expect(descrizione).toHaveLength(1);
-    expect(descrizione[0].txid).toBe(verifica.txid);
+    expect(descrizione.map((r: { operazione: string }) => r.operazione).sort()).toEqual(["INSERT", "UPDATE"]);
+    const modificaDescrizione = descrizione.find((r: { operazione: string }) => r.operazione === "UPDATE");
+    expect(modificaDescrizione.txid).toBe(verifica.txid);
 
     // la stessa richiesta non si decide due volte
     const again = await request(await agent(codex)).post(`/api/issues/${issue.id}/verifica/richieste/${richiesta.body.id}/decisione`)
