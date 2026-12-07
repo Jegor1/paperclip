@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   companyMemberships,
@@ -20,11 +21,24 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { isStructuredUnblockDescriptor } from "../services/blocked-path.ts";
 import {
   BLOCKED_ORPHAN_REPAIR_ACTION,
+  BLOCKED_ORPHAN_WAKE_QUEUED_ACTION,
   blockedOrphanRepairService,
+  repairExitCode,
 } from "../services/blocked-orphan-repair.ts";
 import { issueService } from "../services/issues.ts";
 
 const CONCRETE_ACTION = "Approvare la spesa del piano Pro nel portale fornitori e poi commentare qui";
+
+describe("repairExitCode", () => {
+  const base = { blockedTotal: 0, withPath: 0, withPathByKind: {}, orphans: [], wakesQueued: 0, wakesFailed: 0 };
+  it("is 2 after --apply with owed wakes, whatever the output format", () => {
+    expect(repairExitCode({ ...base, applied: true, pendingWakes: 3 })).toBe(2);
+  });
+  it("is 0 for a clean apply or a preview", () => {
+    expect(repairExitCode({ ...base, applied: true, pendingWakes: 0 })).toBe(0);
+    expect(repairExitCode({ ...base, applied: false, pendingWakes: 3 })).toBe(0);
+  });
+});
 
 describe("isStructuredUnblockDescriptor", () => {
   it("accepts an owner with a concrete action", () => {
@@ -58,6 +72,7 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(agentWakeupRequests);
     await db.delete(issueComments);
     await db.delete(issueRecoveryActions);
     await db.delete(issueRelations);
@@ -318,6 +333,87 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
         },
       };
     }
+
+    /**
+     * Heartbeat that writes the wake request row like the real queue does
+     * (one row per call, keyed by the idempotency key, no unique index).
+     * `crashAfterQueue` simulates the process dying right after the wake
+     * was queued and before the repair could write its marker.
+     */
+    function queueHeartbeat(companyId: string, opts: { crashAfterQueue?: boolean; delayMs?: number } = {}) {
+      const state = { crashAfterQueue: opts.crashAfterQueue ?? false };
+      return {
+        state,
+        wakeup: async (agentId: string, wake: Record<string, any>) => {
+          if (opts.delayMs) await new Promise((resolve) => setTimeout(resolve, opts.delayMs));
+          const [row] = await db.insert(agentWakeupRequests).values({
+            companyId, agentId, source: wake.source ?? "assignment", reason: wake.reason ?? null,
+            payload: wake.payload ?? null, status: "queued", idempotencyKey: wake.idempotencyKey ?? null,
+          }).returning({ id: agentWakeupRequests.id });
+          if (state.crashAfterQueue) throw new Error("process interrupted after queueing the wake");
+          return row;
+        },
+      };
+    }
+
+    async function wakeRowsByIssue(companyId: string) {
+      const rows = await db.select({ key: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.companyId, companyId));
+      const counts = new Map<string, number>();
+      for (const r of rows) {
+        const issueId = (r.key ?? "").replace("blocked_orphan_repair:", "");
+        counts.set(issueId, (counts.get(issueId) ?? 0) + 1);
+      }
+      return counts;
+    }
+
+    it("does not wake twice after an interruption between the queued wake and its marker", async () => {
+      const { companyId, ids } = await seedOrphans();
+      const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanVague, ids.orphanClosedBlocker];
+      const heartbeat = queueHeartbeat(companyId, { crashAfterQueue: true });
+      const repair = blockedOrphanRepairService(db, { heartbeat });
+
+      const first = await repair.apply({ companyId });
+      expect(first.orphans).toHaveLength(6);
+      expect(first.pendingWakes).toBe(5);
+      // The runs of those wakes finish before anyone retries.
+      await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.companyId, companyId));
+
+      heartbeat.state.crashAfterQueue = false;
+      const second = await repair.apply({ companyId });
+      expect(second.pendingWakes).toBe(0);
+      expect(second.wakesQueued).toBe(5);
+      const third = await repair.apply({ companyId });
+      expect(third.wakesQueued).toBe(0);
+
+      const counts = await wakeRowsByIssue(companyId);
+      expect([...counts.keys()].sort()).toEqual([...agentOrphans].sort());
+      expect([...counts.values()].every((n) => n === 1)).toBe(true);
+      const markers = await db.select().from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.action, BLOCKED_ORPHAN_WAKE_QUEUED_ACTION),
+      ));
+      expect(markers).toHaveLength(5);
+    });
+
+    it("queues one wake per task when two --apply run concurrently", async () => {
+      const { companyId, ids } = await seedOrphans();
+      const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanVague, ids.orphanClosedBlocker];
+      const repairA = blockedOrphanRepairService(db, { heartbeat: queueHeartbeat(companyId, { delayMs: 30 }) });
+      const repairB = blockedOrphanRepairService(db, { heartbeat: queueHeartbeat(companyId, { delayMs: 30 }) });
+
+      const [a, b] = await Promise.all([repairA.apply({ companyId }), repairB.apply({ companyId })]);
+      expect(a.orphans.length + b.orphans.length).toBe(6);
+      expect(a.wakesQueued + b.wakesQueued).toBe(5);
+      expect(a.pendingWakes + b.pendingWakes).toBe(0);
+
+      const counts = await wakeRowsByIssue(companyId);
+      expect([...counts.keys()].sort()).toEqual([...agentOrphans].sort());
+      expect([...counts.values()].every((n) => n === 1)).toBe(true);
+      const markers = await db.select().from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.action, BLOCKED_ORPHAN_WAKE_QUEUED_ACTION),
+      ));
+      expect(markers).toHaveLength(5);
+    });
 
     it("previews orphans without writing", async () => {
       const { companyId, ids } = await seedOrphans();

@@ -1,6 +1,6 @@
 import { createDb } from "../packages/db/src/index.js";
 import { loadConfig } from "../server/src/config.js";
-import { blockedOrphanRepairService } from "../server/src/services/blocked-orphan-repair.js";
+import { blockedOrphanRepairService, repairExitCode } from "../server/src/services/blocked-orphan-repair.js";
 import { heartbeatService } from "../server/src/services/heartbeat.js";
 
 /**
@@ -44,8 +44,9 @@ async function main() {
     }
     if (apply) console.log(`- wakes queued: ${report.wakesQueued}; not queued (retried next run): ${report.wakesFailed}`);
     console.log(`- repaired tasks still owed a wake: ${report.pendingWakes}${report.pendingWakes ? " (run --apply again)" : ""}`);
-    if (apply && report.pendingWakes > 0) process.exitCode = 2;
   }
+  // Same exit code for text and --json: 2 when --apply leaves wakes owed.
+  process.exitCode = repairExitCode(report);
   await db.$client.end({ timeout: 5 });
 }
 
