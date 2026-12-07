@@ -580,7 +580,9 @@ export async function settleUnrecoverableExecutions(
           !isSupersededConversationRun(task, run) &&
           action.returnOwnerAgentId !== null &&
           task.assigneeAgentId === action.returnOwnerAgentId &&
-          !["done", "cancelled"].includes(task.status) &&
+          // A newer todo/backlog transition releases this run's authority.
+          // A stale disposition must not reverse the operator's decision.
+          !["todo", "backlog", "done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
         const note = current
@@ -633,7 +635,7 @@ export async function settleUnrecoverableExecutions(
               automaticRecovery: {
                 policy: "preserve_without_replay_v1",
                 runId: run.id,
-                replay: "blocked",
+                replay: current ? "blocked" : "superseded",
                 actionOutcome: "unknown",
                 recordedAt: now.toISOString(),
               },
@@ -671,7 +673,7 @@ export async function settleUnrecoverableExecutions(
             recoveryActionId: action.id,
             cause: action.cause,
             automaticRecovery: "preserve_without_replay_v1",
-            replay: "blocked",
+            replay: current ? "blocked" : "superseded",
           },
         });
         options.failpoint?.("persisted");

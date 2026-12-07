@@ -362,7 +362,31 @@ const support = externalDatabaseUrl
       const [task] = await db.select().from(issues).where(eq(issues.id, source.issueId));
       expect(task).toMatchObject(patch);
       const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
-      expect(action).toMatchObject({ status: "resolved", outcome: "cancelled", evidence: { automaticRecovery: { replay: "blocked" } } });
+      expect(action).toMatchObject({ status: "resolved", outcome: "cancelled", evidence: { automaticRecovery: { replay: "superseded" } } });
+    });
+    it("keeps a newer todo after an issue_dependencies_blocked run is cancelled", async () => {
+      const source = await seed();
+      await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.runId));
+      await db.update(heartbeatRuns).set({
+        runtimeMode: "legacy", status: "cancelled", errorCode: "issue_dependencies_blocked",
+        finishedAt: new Date(), resultJson: { stopReason: "issue_dependencies_blocked" },
+      }).where(eq(heartbeatRuns.id, source.runId));
+      await issueService(db).update(source.issueId, { status: "blocked" });
+      await db.insert(issueRecoveryActions).values({
+        companyId: source.companyId, sourceIssueId: source.issueId,
+        kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: source.agentId,
+        cause: "legacy_execution_requires_reconciliation", fingerprint: source.runId,
+        evidence: { runId: source.runId }, nextAction: "Inspect the stopped run.",
+      });
+      const before = await issueService(db).update(source.issueId, { status: "todo", actorUserId: "operator" });
+      await settleUnrecoverableExecutions(db);
+      const [task] = await db.select().from(issues).where(eq(issues.id, source.issueId));
+      expect(task).toMatchObject({ status: "todo", statusVersion: before!.statusVersion });
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
+      expect(action).toMatchObject({ status: "resolved", outcome: "cancelled", evidence: { automaticRecovery: { replay: "superseded" } } });
+      expect(await getExecutionBlocker(db, source.companyId, source.issueId)).toBeNull();
+      await settleUnrecoverableExecutions(db);
+      expect((await db.select().from(issues).where(eq(issues.id, source.issueId)))[0]!.status).toBe("todo");
     });
     it("cancels a durable native retry even when its previous provider is already failed", async () => {
       const source = await seed();
