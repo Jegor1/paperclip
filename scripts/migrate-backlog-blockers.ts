@@ -43,6 +43,10 @@ async function main() {
         `${item.fromStatus}→${item.toStatus}; monitor ${item.monitorNextCheckAt ?? "none"} — ${item.reason}`,
       );
     }
+    console.log(`- skipped, no wake path after removal (assign an agent first): ${report.skipped.length}`);
+    for (const item of report.skipped) {
+      console.log(`  ${item.blockedIdentifier ?? item.blockedIssueId} ← ${item.removedBlockerIdentifiers.join(", ")} — ${item.reason}`);
+    }
     console.log(`- human requests left to the human-request migration (AGE-8326): ${report.humanRequests.length}`);
     for (const entry of report.humanRequests) {
       console.log(`  ${entry.blockedIdentifier ?? entry.blockedIssueId} ← ${entry.blockerIdentifier ?? entry.blockerIssueId} «${entry.blockerTitle}»`);

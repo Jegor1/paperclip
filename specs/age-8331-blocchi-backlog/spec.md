@@ -16,6 +16,11 @@ Requisiti:
    aperto bloccato da backlog: rimuove la relazione; se il task è di un agente ed è (o diventa, se
    `blocked` senza altri blocker aperti) `in_progress`/`in_review`, programma un monitor all'ora del
    promemoria (monitor del blocker, data/ora nel titolo in Europe/Rome, altrimenti ora+2 minuti).
+   Con più promemoria: se almeno uno è già scaduto o senza data, il monitor scatta a ora+2 minuti;
+   altrimenti vale il primo futuro (QA AGE-8331, caso 1).
+   Un task `blocked` senza agente assegnato i cui unici blocker aperti sono promemoria backlog NON si
+   tocca: resterebbe bloccato senza sveglia. Compare in `skipped` nell'anteprima e nell'esecuzione
+   (QA AGE-8331, caso 2).
    Commento di sistema + riga activity `issue.backlog_blocker_migrated` con motivazione.
 5. R5 — Richieste a Jegor (blocker assegnato a utente, titolo «Per Jegor»/«Da approvare») solo elencate:
    le gestisce AGE-8326. I task blocker non si toccano.
