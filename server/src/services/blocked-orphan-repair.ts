@@ -1,5 +1,5 @@
-import { and, asc, eq } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { and, asc, eq, inArray } from "drizzle-orm";
+import { activityLog, issues, type Db } from "@paperclipai/db";
 import { logActivity } from "./activity-log.js";
 import { findBlockedPath, type BlockedPathKind } from "./blocked-path.js";
 import { issueService } from "./issues.js";
@@ -12,14 +12,22 @@ import { issueService } from "./issues.js";
  * - Default is a preview: nothing is written.
  * - Each orphan goes to `todo` through the issues service, with an audit
  *   comment and an activity row (`issue.blocked_orphan_repaired`).
- * - After the commit, the agent assignee gets exactly one wake for that task
- *   (idempotency key per task). Tasks without an agent assignee get no wake.
+ * - The repair activity row, written in the same transaction as `todo`, is
+ *   the durable "wake owed" record. After the commit the agent assignee is
+ *   woken; only a wake that was actually queued (non-null result) is recorded
+ *   as `issue.blocked_orphan_wake_queued`. A wake that throws or is not
+ *   queued stays owed and is retried on the next run, so each repaired task
+ *   ends with exactly one queued wake. Tasks without an agent assignee, or no
+ *   longer in `todo`, settle with `issue.blocked_orphan_wake_skipped`.
  * - Tasks that gained a valid path in the meantime are left untouched; the
  *   path is re-checked under the row lock before writing.
  * - Idempotent: a second run finds no orphan and writes nothing.
  */
 
 export const BLOCKED_ORPHAN_REPAIR_ACTION = "issue.blocked_orphan_repaired";
+export const BLOCKED_ORPHAN_WAKE_QUEUED_ACTION = "issue.blocked_orphan_wake_queued";
+export const BLOCKED_ORPHAN_WAKE_SKIPPED_ACTION = "issue.blocked_orphan_wake_skipped";
+const ACTOR_ID = "blocked_orphan_repair";
 
 export interface BlockedOrphanWakeup {
   wakeup: (
@@ -53,7 +61,12 @@ export interface BlockedOrphanRepairReport {
   withPath: number;
   withPathByKind: Partial<Record<BlockedPathKind, number>>;
   orphans: BlockedOrphan[];
+  /** Wakes actually queued in this run (including retries of owed wakes). */
   wakesQueued: number;
+  /** Wakes attempted in this run that threw or were not queued. */
+  wakesFailed: number;
+  /** Repaired tasks still owed a wake after this run (retried next run). */
+  pendingWakes: number;
 }
 
 const AUDIT_BODY =
@@ -106,15 +119,108 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
     return { blockedTotal: rows.length, withPathByKind, orphans };
   }
 
+  /** Repaired tasks whose wake is not yet settled (queued or skipped). */
+  async function owedWakes(companyId?: string | null) {
+    const repairs = await db
+      .select({ issueId: activityLog.entityId, companyId: activityLog.companyId })
+      .from(activityLog)
+      .where(companyId
+        ? and(eq(activityLog.action, BLOCKED_ORPHAN_REPAIR_ACTION), eq(activityLog.companyId, companyId))
+        : eq(activityLog.action, BLOCKED_ORPHAN_REPAIR_ACTION))
+      .orderBy(asc(activityLog.createdAt));
+    if (repairs.length === 0) return [];
+    const settled = await db
+      .select({ issueId: activityLog.entityId })
+      .from(activityLog)
+      .where(
+        and(
+          inArray(activityLog.action, [BLOCKED_ORPHAN_WAKE_QUEUED_ACTION, BLOCKED_ORPHAN_WAKE_SKIPPED_ACTION]),
+          inArray(activityLog.entityId, repairs.map((r) => r.issueId)),
+        ),
+      );
+    const settledIds = new Set(settled.map((r) => r.issueId));
+    const seen = new Set<string>();
+    return repairs.filter((r) => {
+      if (settledIds.has(r.issueId) || seen.has(r.issueId)) return false;
+      seen.add(r.issueId);
+      return true;
+    });
+  }
+
+  async function settleWake(companyId: string, issueId: string, action: string, details: Record<string, unknown>) {
+    await logActivity(db, {
+      companyId,
+      actorType: "system",
+      actorId: ACTOR_ID,
+      action,
+      entityType: "issue",
+      entityId: issueId,
+      issueId,
+      details: { source: "AGE-8414", ...details },
+    });
+  }
+
+  /** Delivers every owed wake once; failures stay owed for the next run. */
+  async function deliverOwedWakes(companyId?: string | null) {
+    let queued = 0;
+    let failed = 0;
+    for (const owed of await owedWakes(companyId)) {
+      const current = await db
+        .select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId })
+        .from(issues)
+        .where(and(eq(issues.id, owed.issueId), eq(issues.companyId, owed.companyId)))
+        .then((rows) => rows[0]);
+      if (!current || current.status !== "todo" || !current.assigneeAgentId) {
+        await settleWake(owed.companyId, owed.issueId, BLOCKED_ORPHAN_WAKE_SKIPPED_ACTION, {
+          reason: !current ? "issue_missing" : current.status !== "todo" ? "issue_moved_on" : "no_agent_assignee",
+          status: current?.status ?? null,
+        });
+        continue;
+      }
+      let result: unknown = null;
+      let error: string | null = null;
+      try {
+        result = await deps.heartbeat.wakeup(current.assigneeAgentId, {
+          source: "assignment",
+          triggerDetail: "system",
+          reason: "blocked_orphan_repaired",
+          payload: { issueId: owed.issueId, mutation: "blocked_orphan_repair" },
+          idempotencyKey: `blocked_orphan_repair:${owed.issueId}`,
+          requestedByActorType: "system",
+          requestedByActorId: ACTOR_ID,
+          contextSnapshot: { issueId: owed.issueId, source: ACTOR_ID },
+        });
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+      }
+      if (result === null || result === undefined) {
+        failed += 1;
+        console.warn(
+          `[blocked-orphan-repair] wake not queued for issue ${owed.issueId}; it stays owed for the next run` +
+            (error ? `: ${error}` : ""),
+        );
+        continue;
+      }
+      await settleWake(owed.companyId, owed.issueId, BLOCKED_ORPHAN_WAKE_QUEUED_ACTION, {
+        agentId: current.assigneeAgentId,
+      });
+      queued += 1;
+    }
+    return { queued, failed };
+  }
+
   async function run(options: { companyId?: string | null; apply: boolean }): Promise<BlockedOrphanRepairReport> {
     const scanned = await scan(options.companyId);
     const withPath = Object.values(scanned.withPathByKind).reduce((sum, n) => sum + (n ?? 0), 0);
     if (!options.apply) {
-      return { applied: false, blockedTotal: scanned.blockedTotal, withPath, withPathByKind: scanned.withPathByKind, orphans: scanned.orphans, wakesQueued: 0 };
+      return {
+        applied: false, blockedTotal: scanned.blockedTotal, withPath, withPathByKind: scanned.withPathByKind,
+        orphans: scanned.orphans, wakesQueued: 0, wakesFailed: 0,
+        pendingWakes: (await owedWakes(options.companyId)).length,
+      };
     }
     const svc = issueService(db);
     const repaired: BlockedOrphan[] = [];
-    let wakesQueued = 0;
     for (const orphan of scanned.orphans) {
       const done = await db.transaction(async (tx) => {
         const current = await tx
@@ -137,7 +243,7 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
         await logActivity(tx as unknown as Db, {
           companyId: current.companyId,
           actorType: "system",
-          actorId: "blocked_orphan_repair",
+          actorId: ACTOR_ID,
           action: BLOCKED_ORPHAN_REPAIR_ACTION,
           entityType: "issue",
           entityId: current.id,
@@ -154,29 +260,20 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
         });
         return { ...orphan, assigneeAgentId: current.assigneeAgentId, assigneeUserId: current.assigneeUserId };
       });
-      if (!done) continue;
-      repaired.push(done);
-      if (done.assigneeAgentId) {
-        await deps.heartbeat.wakeup(done.assigneeAgentId, {
-          source: "assignment",
-          triggerDetail: "system",
-          reason: "blocked_orphan_repaired",
-          payload: { issueId: done.issueId, mutation: "blocked_orphan_repair" },
-          idempotencyKey: `blocked_orphan_repair:${done.issueId}`,
-          requestedByActorType: "system",
-          requestedByActorId: "blocked_orphan_repair",
-          contextSnapshot: { issueId: done.issueId, source: "blocked_orphan_repair" },
-        });
-        wakesQueued += 1;
-      }
+      if (done) repaired.push(done);
     }
+    // Wakes are delivered after every commit, including owed wakes of
+    // earlier runs whose delivery threw or was not queued.
+    const wakes = await deliverOwedWakes(options.companyId);
     return {
       applied: true,
       blockedTotal: scanned.blockedTotal,
       withPath,
       withPathByKind: scanned.withPathByKind,
       orphans: repaired,
-      wakesQueued,
+      wakesQueued: wakes.queued,
+      wakesFailed: wakes.failed,
+      pendingWakes: (await owedWakes(options.companyId)).length,
     };
   }
 

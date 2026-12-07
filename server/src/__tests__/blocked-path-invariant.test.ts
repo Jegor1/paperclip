@@ -5,6 +5,7 @@ import {
   activityLog,
   agents,
   companies,
+  companyMemberships,
   createDb,
   issueComments,
   issueRecoveryActions,
@@ -62,6 +63,7 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
     await db.delete(issueRelations);
     await db.delete(activityLog);
     await db.delete(issues);
+    await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -121,6 +123,55 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
       });
       expect(withReason.status).toBe("blocked");
     });
+
+    it("rejects a structured reason whose owner does not exist in the company", async () => {
+      const { companyId, agentId } = await seedCompany();
+      const svc = issueService(db);
+      await expect(svc.create(companyId, {
+        title: "Responsabile fantasma", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        unblockDescriptor: { owner: { agentId: randomUUID() }, action: CONCRETE_ACTION },
+      })).rejects.toMatchObject({ status: 422, details: { code: "blocked_without_path" } });
+      await expect(svc.create(companyId, {
+        title: "Utente non membro", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        unblockDescriptor: { owner: { userId: "utente-estraneo" }, action: CONCRETE_ACTION },
+      })).rejects.toMatchObject({ status: 422, details: { code: "blocked_without_path" } });
+      expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    });
+
+    it("rejects an owner agent of another company and an inactive member", async () => {
+      const { companyId, agentId } = await seedCompany();
+      const other = await seedCompany();
+      await db.insert(companyMemberships).values({
+        companyId, principalType: "user", principalId: "ex-membro", status: "suspended",
+      });
+      const svc = issueService(db);
+      await expect(svc.create(companyId, {
+        title: "Agente di altra azienda", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        unblockDescriptor: { owner: { agentId: other.agentId }, action: CONCRETE_ACTION },
+      })).rejects.toMatchObject({ status: 422, details: { code: "blocked_without_path" } });
+      await expect(svc.create(companyId, {
+        title: "Membro sospeso", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        unblockDescriptor: { owner: { userId: "ex-membro" }, action: CONCRETE_ACTION },
+      })).rejects.toMatchObject({ status: 422, details: { code: "blocked_without_path" } });
+    });
+
+    it("accepts an existing owner agent or an active member", async () => {
+      const { companyId, agentId } = await seedCompany();
+      await db.insert(companyMemberships).values({
+        companyId, principalType: "user", principalId: "membro-attivo", status: "active",
+      });
+      const svc = issueService(db);
+      const byAgent = await svc.create(companyId, {
+        title: "Attende l'agente", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        unblockDescriptor: { owner: { agentId }, action: CONCRETE_ACTION },
+      });
+      expect(byAgent.status).toBe("blocked");
+      const byUser = await svc.create(companyId, {
+        title: "Attende l'utente", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        unblockDescriptor: { owner: { userId: "membro-attivo" }, action: CONCRETE_ACTION },
+      });
+      expect(byUser.status).toBe("blocked");
+    });
   });
 
   describe("update", () => {
@@ -170,6 +221,18 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
       });
       const updated = await svc.update(dependent.id, { blockedByIssueIds: [], status: "todo", actorAgentId: agentId });
       expect(updated?.status).toBe("todo");
+    });
+
+    it("rejects replacing the reason with one whose owner does not exist", async () => {
+      const { companyId, agentId } = await seedCompany();
+      const svc = issueService(db);
+      const issue = await svc.create(companyId, {
+        title: "Attende il board", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        unblockDescriptor: { owner: "board", action: CONCRETE_ACTION },
+      });
+      await expect(svc.update(issue.id, {
+        unblockDescriptor: { owner: { agentId: randomUUID() }, action: CONCRETE_ACTION }, actorUserId: "local-board",
+      })).rejects.toMatchObject({ status: 422, details: { code: "blocked_without_path" } });
     });
 
     it("does not reject unrelated edits of an already blocked task", async () => {
@@ -235,6 +298,22 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
         calls,
         wakeup: async (agentId: string, opts: Record<string, any>) => {
           calls.push({ agentId, opts });
+          return { id: randomUUID() };
+        },
+      };
+    }
+
+    /** Heartbeat whose wakeup throws or does not queue (null) until `heal()`. */
+    function flakyHeartbeat(mode: "throw" | "null") {
+      const calls: Array<{ agentId: string; opts: Record<string, any>; queued: boolean }> = [];
+      let healthy = false;
+      return {
+        calls,
+        heal: () => { healthy = true; },
+        wakeup: async (agentId: string, opts: Record<string, any>) => {
+          calls.push({ agentId, opts, queued: healthy });
+          if (healthy) return { id: randomUUID() };
+          if (mode === "throw") throw new Error("wake queue down");
           return null;
         },
       };
@@ -263,6 +342,8 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
       const first = await repair.apply({ companyId });
       expect(first.applied).toBe(true);
       expect(first.orphans).toHaveLength(6);
+      expect(first.wakesQueued).toBe(5);
+      expect(first.pendingWakes).toBe(0);
 
       const statusOf = async (id: string) =>
         (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, id)))[0]?.status;
@@ -293,5 +374,42 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
       expect(heartbeat.calls).toHaveLength(5);
       expect(await db.select().from(activityLog).where(eq(activityLog.action, BLOCKED_ORPHAN_REPAIR_ACTION))).toHaveLength(6);
     });
+
+    for (const mode of ["throw", "null"] as const) {
+      it(`retries a wake that ${mode === "throw" ? "threw" : "was not queued"} on the next run: exactly one queued wake per task`, async () => {
+        const { companyId, ids } = await seedOrphans();
+        const heartbeat = flakyHeartbeat(mode);
+        const repair = blockedOrphanRepairService(db, { heartbeat });
+        const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanVague, ids.orphanClosedBlocker];
+
+        const first = await repair.apply({ companyId });
+        expect(first.orphans).toHaveLength(6);
+        expect(first.wakesQueued).toBe(0);
+        expect(first.wakesFailed).toBe(5);
+        expect(first.pendingWakes).toBe(5);
+        const statusOf = async (id: string) =>
+          (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, id)))[0]?.status;
+        for (const id of agentOrphans) expect(await statusOf(id)).toBe("todo");
+
+        const preview = await repair.preview({ companyId });
+        expect(preview.orphans).toHaveLength(0);
+        expect(preview.pendingWakes).toBe(5);
+
+        heartbeat.heal();
+        const second = await repair.apply({ companyId });
+        expect(second.orphans).toHaveLength(0);
+        expect(second.wakesQueued).toBe(5);
+        expect(second.pendingWakes).toBe(0);
+
+        const third = await repair.apply({ companyId });
+        expect(third.wakesQueued).toBe(0);
+        expect(third.pendingWakes).toBe(0);
+
+        const queued = heartbeat.calls.filter((c) => c.queued);
+        expect(queued).toHaveLength(5);
+        expect(queued.map((c) => c.opts.payload.issueId).sort()).toEqual([...agentOrphans].sort());
+        expect(heartbeat.calls).toHaveLength(10);
+      });
+    }
   });
 });
