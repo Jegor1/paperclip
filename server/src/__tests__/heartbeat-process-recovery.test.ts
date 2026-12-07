@@ -8276,6 +8276,41 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(repairWakeups).toHaveLength(0);
   });
 
+  it("escalates an open todo after a successful legacy run when on-demand wakes are disabled", async () => {
+    const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
+      status: "todo",
+      runStatus: "succeeded",
+    });
+    await db
+      .update(agents)
+      .set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } })
+      .where(eq(agents.id, agentId));
+
+    const heartbeat = heartbeatService(db);
+    const first = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(first.escalated).toBe(1);
+    expect(first.continuationRequeued).toBe(0);
+    expect(await selectRecoveryIssueById(issueId)).toMatchObject({
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    expect(await selectRecoveryActionForIssue(companyId, issueId)).toMatchObject({
+      kind: "deliberate_wait_without_target",
+      status: "active",
+      ownerType: "board",
+      ownerAgentId: null,
+      attemptCount: 0,
+      resolutionNote: "owner_not_invokable",
+    });
+    expect(await selectRecoveryRunsByAgent(agentId)).toEqual([
+      expect.objectContaining({ id: runId, status: "succeeded" }),
+    ]);
+    expect((await selectRecoveryWakesByAgent(agentId)).filter(
+      (wake) => wake.idempotencyKey?.startsWith("issue_disposition_repair:"),
+    )).toHaveLength(0);
+    expect((await heartbeat.reconcileStrandedAssignedIssues()).escalated).toBe(0);
+  });
+
   it.each([
     { providerOutcome: "succeeded", cleanupAt: "inner", warningFails: false },
     { providerOutcome: "failed", cleanupAt: "inner", warningFails: false },

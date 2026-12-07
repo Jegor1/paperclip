@@ -3893,7 +3893,7 @@ export function recoveryService(
     await issuesSvc.addComment(
       input.issue.id,
       [
-        "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
+        "Paperclip could not complete the bounded original-owner disposition repair without a durable source-state change.",
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
@@ -4015,7 +4015,8 @@ export function recoveryService(
           isPluginManagedIssueLifecycle(issue) || routine.length > 0 || workspaceChildren.length > 0 ||
           Boolean(goal[0]?.status && goal[0].status !== "complete") || Boolean(active && !ownsRepair),
         conversation: Boolean(issue.conversationAgentId) || isWaitingConversation(issue),
-        agentInvokable: Boolean(agent && await isAgentInvokable(agent) && isHeartbeatWakeOnDemandEnabled(agent)),
+        agentInvokable: Boolean(agent && await isAgentInvokable(agent)),
+        wakeOnDemandEnabled: Boolean(agent && isHeartbeatWakeOnDemandEnabled(agent)),
       },
     });
   }
@@ -4100,12 +4101,14 @@ export function recoveryService(
             `durable_path_restored:${state.durablePathReason ?? "unknown"}`,
           );
         }
-        return "skipped";
+        if (decision.reason !== "wake_disabled") return "skipped";
+        // The successful provider work is already complete. With no on-demand
+        // wake, this open task needs a durable board path, not another run.
       }
       state.fingerprint = legacyDispositionFingerprint(current.companyId, current.id, latestRun.agentId, episode.id);
       // Admission rejected this same episode moments ago: do not create and
       // cancel another repair row every recovery pass while nothing changed.
-      if (isLegacyRepairAdmissionCoolingDown(current.id, state.fingerprint)) return "skipped";
+      if (decision.kind !== "skip" && isLegacyRepairAdmissionCoolingDown(current.id, state.fingerprint)) return "skipped";
     }
     if (state.hasActiveExecutionPath) return "skipped";
     if (state.hasDurableWaitingPath) {
