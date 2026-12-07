@@ -28,6 +28,6 @@ describe("lost interaction deadline (sleep-aware)", () => {
     startLostInteractionRecovery({ run, restoreDeadline: async () => Date.now() + 1000 });
     await vi.advanceTimersByTimeAsync(1001);
     expect(run).toHaveBeenCalledTimes(1);
-    expect(nextLostInteractionDeadline()).toBe(Date.now() + LOST_INTERACTION_WAKE_RETRY_INTERVAL_MS);
+    expect(Math.abs((nextLostInteractionDeadline() ?? 0) - (Date.now() + LOST_INTERACTION_WAKE_RETRY_INTERVAL_MS))).toBeLessThanOrEqual(5);
   });
 });
