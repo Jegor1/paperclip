@@ -173,6 +173,11 @@ import {
   isStrandedIssueRecoveryOriginKind,
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
+import {
+  escalateDeliberateWaitAction,
+  sweepDeliberateWaitDeadlines,
+  type DeliberateWaitDeadlineOptions,
+} from "./deliberate-wait-deadline.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
   collectDispositionRepairSourceState,
@@ -3653,6 +3658,52 @@ export function recoveryService(
     return Boolean(run || wake);
   }
 
+  // AGE-7180: owner, internal deadline and reportsTo escalation for
+  // deliberate_wait_without_target actions (see specs/age-7180-*).
+  function deliberateWaitDeadlineOptions(companyId?: string): DeliberateWaitDeadlineOptions {
+    return {
+      companyId,
+      fallbackAgentId: readNonEmptyString(process.env.PAPERCLIP_RECOVERY_FALLBACK_AGENT_ID),
+      isAgentInvokable: async (agentId) => {
+        const agent = await getAgent(agentId);
+        return Boolean(agent && (await isAgentInvokable(agent)));
+      },
+      hasLiveTarget: async (issue) => {
+        const state = await collectDispositionRepairSourceState(db, { issue });
+        if (state.hasDurableWaitingPath) return true;
+        const running = await db
+          .select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.status, "running"),
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+            ),
+          )
+          .limit(1);
+        return running.length > 0;
+      },
+      wakeOwner: async (agentId, { issue, action, level }) => {
+        await deps.enqueueWakeup(agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_deliberate_wait_escalated",
+          idempotencyKey: `deliberate_wait_escalation:${action.id}:${level}`,
+          payload: { issueId: issue.id, recoveryActionId: action.id },
+          requestedByActorType: "system",
+          requestedByActorId: null,
+          contextSnapshot: {
+            issueId: issue.id,
+            taskId: issue.id,
+            wakeReason: "issue_deliberate_wait_escalated",
+            recoveryActionId: action.id,
+          },
+        });
+      },
+    };
+  }
+
   async function reconcileActiveRecoveryActions() {
     const rows = await db
       .select({
@@ -3827,6 +3878,10 @@ export function recoveryService(
       // longer schedules another agent-owned wake for them.
       result.skipped += 1;
     }
+    const deadlines = await sweepDeliberateWaitDeadlines(db, deliberateWaitDeadlineOptions());
+    result.escalated += deadlines.escalated;
+    result.resolved += deadlines.covered + deadlines.resolved;
+    result.issueIds.push(...deadlines.issueIds);
     return result;
   }
 
@@ -3882,6 +3937,21 @@ export function recoveryService(
         ),
       );
 
+    // AGE-7180: never leave the action on the board without an owner or a
+    // deadline. Move it to the owner's reportsTo (or the configured fallback).
+    const parked = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, action.id))
+      .then((rows) => rows[0] ?? null);
+    const routed = parked
+      ? await escalateDeliberateWaitAction(
+          db,
+          { action: parked, issue: input.issue, reason: input.terminalReason },
+          deliberateWaitDeadlineOptions(input.issue.companyId),
+        )
+      : false;
+
     const updated = await issuesSvc.update(input.issue.id, {
       status: "blocked",
     });
@@ -3897,7 +3967,9 @@ export function recoveryService(
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
-        "- Recovery owner: board",
+        routed
+          ? "- Recovery owner: the previous owner's manager (internal deadline set)"
+          : "- Recovery owner: board",
         "- Source ownership: unchanged; reassignment requires an explicit decision or a policy-defined serious failure.",
         "",
         "Next action: repair the liveness disposition or request an explicit source-owner decision.",
