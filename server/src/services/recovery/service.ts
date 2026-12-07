@@ -4071,6 +4071,21 @@ export function recoveryService(
     if (!current || current.status === "done" || current.status === "cancelled")
       return "skipped";
 
+    // A board escalation belongs to the run that exhausted its repair episode.
+    // A later admitted run can reopen the same issue (for example after a
+    // blocker is resolved). If that run succeeds without a disposition, the
+    // old board action must not suppress the new episode forever.
+    if (current.status === "in_progress" && latestRun?.status === "succeeded" &&
+      latestRun.agentId === current.assigneeAgentId) {
+      const active = await recoveryActionsSvc.getActiveForIssue(current.companyId, current.id);
+      const escalatedRunId = readNonEmptyString(parseObject(active?.evidence).latestRunId);
+      if (active?.kind === "deliberate_wait_without_target" && active.ownerType === "board" &&
+        escalatedRunId && escalatedRunId !== latestRun.id &&
+        latestRun.createdAt > active.updatedAt) {
+        await resolveDispositionRepairActionAsCovered(current, `new_successful_run:${latestRun.id}`);
+      }
+    }
+
     const episode = options.legacyEpisode ?? (
       parseObject(parseObject(latestRun?.contextSnapshot).legacyDispositionEpisode).id && latestRun
         ? legacyDispositionEpisode(latestRun) : undefined
