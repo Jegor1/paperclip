@@ -4089,6 +4089,7 @@ export function recoveryService(
     const state = await collectDispositionRepairSourceState(db, {
       issue: current,
     });
+    let legacyWakeDisabled = false;
     if (episode) {
       if (!latestRun) return "skipped";
       const decision = await decidePersistedLegacyContinuation(current, latestRun.id, state, episode);
@@ -4102,6 +4103,7 @@ export function recoveryService(
           );
         }
         if (decision.reason !== "wake_disabled") return "skipped";
+        legacyWakeDisabled = true;
         // The successful provider work is already complete. With no on-demand
         // wake, this open task needs a durable board path, not another run.
       }
@@ -4165,7 +4167,7 @@ export function recoveryService(
       persistedAttempt,
       historicalAttempt,
     );
-    if (episode && (!ownerInvokable || budgetBlocked)) return "skipped";
+    if (episode && (budgetBlocked || (!ownerInvokable && !legacyWakeDisabled))) return "skipped";
     if (!ownerInvokable || budgetBlocked) {
       const escalated = await escalateDispositionRepair({
         issue: current,
