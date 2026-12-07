@@ -33,7 +33,11 @@ const CLOSED_STATUSES = ["done", "cancelled"] as const;
 const MONITOR_STATUSES = new Set(["in_progress", "in_review"]);
 const MIN_DELAY_MS = 2 * 60 * 1000;
 const HUMAN_REQUEST_TITLE = /\b(per\s+jegor|da\s+approvare)\b/i;
-const REMINDER_TITLE = /\b(promemoria|reminder)\b/i;
+// Explicit reminder convention only: "[Promemoria] ..." / "[Reminder] ..." or a
+// title that starts with "Promemoria"/"Reminder" immediately followed by a date
+// (YYYY-MM-DD). A title that merely mentions the word (e.g. "Implementare
+// promemoria automatici") is real work and stays unclassified.
+const REMINDER_TITLE = /^\s*(?:\[(?:promemoria|reminder)\]|(?:promemoria|reminder)\s*[:·\-–—]?\s*\d{4}-\d{2}-\d{2}\b)/i;
 
 /**
  * - convert: an identifiable timed reminder ("Promemoria ...").
