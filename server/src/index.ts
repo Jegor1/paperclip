@@ -70,6 +70,8 @@ import { verifyStoppedNativeSessionForReplacement } from "./services/native-runt
 import { embeddedPostgresOwnerPort } from "./embedded-postgres-owner.js";
 import { deliverExecutionStatuses } from "./services/execution-status-delivery.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
+import type { Db } from "@paperclipai/db";
+import { reconcileLostInteractionWakes } from "./services/recovery/lost-interaction-wakes.js";
 import { reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "./services/execution-control-reconciliation.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
@@ -246,6 +248,30 @@ type StartupDatabaseTeardown = { close: (() => Promise<void>) | null };
 
 // Ends the pool behind a drizzle client. Tolerates a client without `$client`
 // (test doubles) and never throws, so it is safe on every exit path.
+async function runLostInteractionWakeReconciliation(db: Db, heartbeat: ReturnType<typeof heartbeatService>, where: string) {
+  const lost = await reconcileLostInteractionWakes(db, (input) =>
+    heartbeat.wakeup(input.agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "interaction_pending",
+      payload: { issueId: input.issueId, interactionId: input.interactionId, interactionKind: input.interactionKind, mutation: "interaction" },
+      idempotencyKey: input.idempotencyKey,
+      requestedByActorType: "system",
+      requestedByActorId: "lost_interaction_wake_recovery",
+      contextSnapshot: {
+        issueId: input.issueId,
+        taskId: input.issueId,
+        interactionId: input.interactionId,
+        interactionKind: input.interactionKind,
+        wakeReason: "interaction_pending",
+        source: `recovery.lost_interaction_wake.${input.reason}`,
+      },
+    }));
+  if (lost.retried > 0 || lost.reassigned > 0 || lost.failed > 0) {
+    logger.warn(lost, `${where} lost interaction wake recovery acted on pending review interactions`);
+  }
+}
+
 async function endDatabaseClient(client: unknown, timeoutSeconds: number): Promise<void> {
   const sql = (client as { $client?: { end?: (options?: { timeout?: number }) => Promise<void> } } | null)
     ?.$client;
@@ -1770,6 +1796,7 @@ async function startServerWithDatabaseTeardown(
           );
         }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
+        await runLostInteractionWakeReconciliation(db, heartbeat, "startup").catch((err) => logger.warn({ err }, "startup lost interaction wake recovery failed"));
         if (
           promotion.promoted > 0 ||
           reconciled.assignmentDispatched > 0 ||
@@ -2074,6 +2101,7 @@ async function startServerWithDatabaseTeardown(
             .then(async (promotion) => {
               await heartbeat.resumeQueuedRuns();
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+              await runLostInteractionWakeReconciliation(db, heartbeat, "periodic").catch((err) => logger.warn({ err }, "periodic lost interaction wake recovery failed"));
               if (
                 promotion.promoted > 0 ||
                 reconciled.assignmentDispatched > 0 ||
