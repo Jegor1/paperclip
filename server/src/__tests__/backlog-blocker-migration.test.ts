@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -29,6 +29,12 @@ describe("backlog blocker migration helpers", () => {
     expect(classifyBacklogBlocker({ title: "Da approvare: spesa", assigneeUserId: null })).toBe("human_request");
     expect(classifyBacklogBlocker({ title: "Qualsiasi", assigneeUserId: "user-1" })).toBe("human_request");
     expect(classifyBacklogBlocker({ title: "Promemoria 2026-12-05 · build", assigneeUserId: null })).toBe("convert");
+    expect(classifyBacklogBlocker({ title: "[Promemoria] ricontrollare deploy", assigneeUserId: null })).toBe("convert");
+  });
+
+  it("does not treat a generic backlog blocker as a reminder", () => {
+    expect(classifyBacklogBlocker({ title: "Prerequisito vero", assigneeUserId: null })).toBe("unclassified");
+    expect(classifyBacklogBlocker({ title: "Migrazione schema 2026-12-05", assigneeUserId: null })).toBe("unclassified");
   });
 
   it("reads reminder date and time as Europe/Rome", () => {
@@ -103,6 +109,8 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
       blockedByBoth: randomUUID(),
       untouched: randomUUID(),
       unowned: randomUUID(),
+      generic: randomUUID(),
+      blockedByGeneric: randomUUID(),
     };
     await db.insert(issues).values([
       { id: ids.reminder, companyId, identifier: `${prefix}-1`, issueNumber: 1, title: "Promemoria 2026-12-05 · avviare build QA alle 12:45", status: "backlog", priority: "medium" },
@@ -113,6 +121,8 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
       { id: ids.blockedByBoth, companyId, identifier: `${prefix}-6`, issueNumber: 6, title: "Doppio blocco", status: "blocked", priority: "medium", assigneeAgentId: agentId },
       { id: ids.untouched, companyId, identifier: `${prefix}-7`, issueNumber: 7, title: "Bloccato da lavoro vero", status: "blocked", priority: "medium", assigneeAgentId: agentId },
       { id: ids.unowned, companyId, identifier: `${prefix}-8`, issueNumber: 8, title: "Senza agente", status: "blocked", priority: "medium" },
+      { id: ids.generic, companyId, identifier: `${prefix}-9`, issueNumber: 9, title: "Prerequisito vero", status: "backlog", priority: "medium" },
+      { id: ids.blockedByGeneric, companyId, identifier: `${prefix}-10`, issueNumber: 10, title: "Dipende da prerequisito", status: "blocked", priority: "medium", assigneeAgentId: agentId },
     ]);
     await db.insert(issueRelations).values([
       { companyId, issueId: ids.reminder, relatedIssueId: ids.blockedByReminder, type: "blocks" },
@@ -121,6 +131,7 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
       { companyId, issueId: ids.realWork, relatedIssueId: ids.blockedByBoth, type: "blocks" },
       { companyId, issueId: ids.realWork, relatedIssueId: ids.untouched, type: "blocks" },
       { companyId, issueId: ids.reminder, relatedIssueId: ids.unowned, type: "blocks" },
+      { companyId, issueId: ids.generic, relatedIssueId: ids.blockedByGeneric, type: "blocks" },
     ]);
     return { companyId, agentId, ids };
   }
@@ -157,7 +168,40 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
     expect(stays).toMatchObject({ fromStatus: "blocked", toStatus: "blocked", monitorNextCheckAt: null });
     expect(report.skipped.map((item) => item.blockedIssueId)).toEqual([ids.unowned]);
     expect(report.skipped[0]!.reason).toContain("no agent assignee");
+    expect(report.unclassified.map((entry) => entry.blockedIssueId)).toEqual([ids.blockedByGeneric]);
+    expect(report.plan.some((item) => item.blockedIssueId === ids.blockedByGeneric)).toBe(false);
     expect(await snapshot()).toEqual(before);
+  });
+
+  it("leaves a generic backlog blocker untouched across two applies", async () => {
+    const { ids } = await seed();
+    const svc = backlogBlockerMigrationService(db);
+    const readGeneric = async () => {
+      const row = await db.select().from(issues).where(eq(issues.id, ids.blockedByGeneric)).then((rows) => rows[0]!);
+      const relation = await db.select().from(issueRelations)
+        .where(and(eq(issueRelations.issueId, ids.generic), eq(issueRelations.relatedIssueId, ids.blockedByGeneric)));
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, ids.blockedByGeneric));
+      const audit = await db.select().from(activityLog)
+        .where(and(eq(activityLog.action, BACKLOG_BLOCKER_MIGRATION_ACTION), eq(activityLog.entityId, ids.blockedByGeneric)));
+      return {
+        status: row.status,
+        monitorNextCheckAt: row.monitorNextCheckAt,
+        executionPolicy: row.executionPolicy,
+        relations: relation.length,
+        comments: comments.length,
+        audit: audit.length,
+      };
+    };
+    const before = await readGeneric();
+    expect(before).toMatchObject({ status: "blocked", monitorNextCheckAt: null, relations: 1, comments: 0, audit: 0 });
+
+    const first = await svc.apply({ now: new Date() });
+    expect(first.unclassified.map((entry) => entry.blockedIssueId)).toEqual([ids.blockedByGeneric]);
+    expect(await readGeneric()).toEqual(before);
+
+    const second = await svc.apply({ now: new Date(Date.now() + 60_000) });
+    expect(second.unclassified.map((entry) => entry.blockedIssueId)).toEqual([ids.blockedByGeneric]);
+    expect(await readGeneric()).toEqual(before);
   });
 
   it("converts reminders into monitors with audit, leaves human requests, and is idempotent", async () => {
