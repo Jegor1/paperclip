@@ -3699,6 +3699,24 @@ export function humanBlockerRejectionMessage(
   );
 }
 
+/**
+ * Paperclip never wakes backlog work, so a backlog blocker parks the whole
+ * dependent chain forever. The message names the supported alternatives.
+ */
+export function backlogBlockerRejectionMessage(
+  blockers: ReadonlyArray<{ id: string; identifier: string | null }>,
+) {
+  const labels = blockers.map((row) => row.identifier ?? row.id).join(", ");
+  return (
+    `Cannot add blocker ${labels}: it is in backlog and Paperclip never wakes backlog work, ` +
+    "so the dependent chain would stop forever. Use one of: " +
+    "(1) a timed wait: schedule a monitor (monitorNextCheckAt) on the active in_progress/in_review task, " +
+    "which wakes its agent assignee with issue_monitor_due; " +
+    "(2) a human decision: open a formal interaction/approval instead of a parked task; " +
+    "(3) a real prerequisite: move the blocker to todo with an assignee, then add the blocker again."
+  );
+}
+
 function blockerSampleIdentifier(
   node: IssueBlockerAttentionNode | null | undefined,
 ) {
@@ -7800,13 +7818,14 @@ export function issueService(db: Db) {
         .select({
           id: issues.id,
           identifier: issues.identifier,
+          status: issues.status,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
         })
         .from(issues)
         .where(
           and(eq(issues.companyId, companyId), inArray(issues.id, deduped)),
-        )) as Array<{ id: string; identifier: string | null; assigneeAgentId: string | null; assigneeUserId: string | null }>;
+        )) as Array<{ id: string; identifier: string | null; status: string; assigneeAgentId: string | null; assigneeUserId: string | null }>;
       if (relatedIssues.length !== deduped.length) {
         throw unprocessable(
           "Blocked-by issues must belong to the same company",
@@ -7841,6 +7860,32 @@ export function issueService(db: Db) {
               humanBlockerIssueIds: newHumanBlockers.map((row) => row.id),
             });
           }
+        }
+      }
+      const backlogBlockers = relatedIssues
+        .filter((related) => related.status === "backlog");
+      if (backlogBlockers.length > 0) {
+        // Existing backlog blockers stay untouched until the one-shot
+        // migration converts them; only newly added ones are rejected.
+        const existingBlockerIds = new Set(
+          (await dbOrTx
+            .select({ issueId: issueRelations.issueId })
+            .from(issueRelations)
+            .where(
+              and(
+                eq(issueRelations.companyId, companyId),
+                eq(issueRelations.relatedIssueId, issueId),
+                eq(issueRelations.type, "blocks"),
+                inArray(issueRelations.issueId, backlogBlockers.map((row) => row.id)),
+              ),
+            ) as Array<{ issueId: string }>).map((row) => row.issueId),
+        );
+        const newBacklogBlockers = backlogBlockers.filter((row) => !existingBlockerIds.has(row.id));
+        if (newBacklogBlockers.length > 0) {
+          throw unprocessable(backlogBlockerRejectionMessage(newBacklogBlockers), {
+            code: "blocker_in_backlog",
+            backlogBlockerIssueIds: newBacklogBlockers.map((row) => row.id),
+          });
         }
       }
       await assertNoBlockingCycles(companyId, issueId, deduped, dbOrTx);
