@@ -9961,6 +9961,37 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(runs).toHaveLength(0);
   });
 
+  it.each(["todo", "cancelled"] as const)(
+    "keeps an assigned todo with a %s blocker idle during recovery",
+    async (blockerStatus) => {
+      const { companyId, agentId, issueId } =
+        await seedAssignedTodoNoRunFixture();
+      const [blocker] = await db.insert(issues).values({
+        companyId,
+        title: "Open dependency",
+        status: blockerStatus,
+        priority: "medium",
+        responsibleUserId: "responsible-user",
+      }).returning();
+      await db.insert(issueRelations).values({
+        companyId,
+        issueId: blocker!.id,
+        relatedIssueId: issueId,
+        type: "blocks",
+      });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.assignmentDispatched).toBe(0);
+      expect(result.dispatchRequeued).toBe(0);
+      expect(result.continuationRequeued).toBe(0);
+      expect(result.issueIds).not.toContain(issueId);
+      expect(await selectRecoveryWakesByAgent(agentId)).toHaveLength(0);
+      expect(await selectRecoveryRunsByAgent(agentId)).toHaveLength(0);
+      expect((await selectRecoveryIssueById(issueId))?.status).toBe("todo");
+    },
+  );
+
   it.each(["preparing", "issued", "processing", "failed"])(
     "does not bypass a %s durable inbound-chat wake intent with generic assignment recovery",
     async (status) => {

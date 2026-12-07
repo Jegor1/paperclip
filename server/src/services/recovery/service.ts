@@ -5591,6 +5591,14 @@ export function recoveryService(
       }
 
       if (issue.status === "todo") {
+        // A todo may still have an open or cancelled dependency. The normal
+        // dependency wake owns its next dispatch; generic recovery must not
+        // create a wake while that dependency is unresolved.
+        const readiness = await issuesSvc.getDependencyReadiness(issue.id);
+        if (!readiness.isDependencyReady) {
+          result.skipped += 1;
+          continue;
+        }
         // The issue has no live path, so an assignee deferred wake left here
         // is orphaned: promote that row rather than queue a duplicate.
         const orphanPromotion = deps.promoteOrphanDeferredWake
