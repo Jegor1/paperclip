@@ -61,8 +61,8 @@ describePostgres("human blocker gate (AGE-8347)", () => {
   }
 
   let counter = 0;
-  async function seed(row: { title: string; assigneeAgentId?: string | null; assigneeUserId?: string | null; status?: string }) {
-    const id = randomUUID();
+  async function seed(row: { id?: string; title: string; assigneeAgentId?: string | null; assigneeUserId?: string | null; status?: string }) {
+    const id = row.id ?? randomUUID();
     counter += 1;
     await db.insert(issues).values({
       id, companyId, identifier: `SEED-${counter}`, priority: "medium",
@@ -190,6 +190,45 @@ describePostgres("human blocker gate (AGE-8347)", () => {
     const [created] = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, childTitle));
     expect(created).toBeDefined();
     expect(await blockersOf(parentId)).toEqual([created.id]);
+  }, 30_000);
+
+  it("child: a parent with an existing blocker B < P and a concurrent PATCH locking [B, P] do not deadlock", async () => {
+    // B sorts before P, as in the QA sequence: a PATCH on another task Q with
+    // blockedByIssueIds [B, P] locks B and then P (syncBlockedByIssueIds order).
+    const blockerId = `00000000${randomUUID().slice(8)}`;
+    const parentId = `ffffffff${randomUUID().slice(8)}`;
+    await seed({ id: blockerId, title: "Existing agent blocker B", assigneeAgentId: agentId });
+    await seed({ id: parentId, title: "Agent parent P blocked by B", assigneeAgentId: agentId, status: "blocked" });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: parentId, type: "blocks" });
+    const childTitle = "Agent child racing a PATCH on B and P";
+    async function waitForLockWaiter() {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const rows = await db.execute(sql`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`);
+        const n = Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+        if (n > 0) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error("child request never waited on a lock");
+    }
+    // T2 is a real second transaction following the PATCH lock order: B first,
+    // then P. T1 (the child request) starts while T2 holds B. Before the fix
+    // T1 held P and waited for B, so T2's lock on P raised 40P01.
+    let childRequest: Promise<request.Response> | null = null;
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM issues WHERE id = ${blockerId} FOR UPDATE`);
+      childRequest = Promise.resolve(
+        request(boardApp()).post(`/api/issues/${parentId}/children`).send({
+          title: childTitle, status: "todo", assigneeAgentId: agentId, blockParentUntilDone: true,
+        }),
+      );
+      await waitForLockWaiter();
+      await tx.execute(sql`SELECT id FROM issues WHERE id = ${parentId} FOR UPDATE`);
+    });
+    const res = await childRequest!;
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [created] = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, childTitle));
+    expect(created).toBeDefined();
+    expect(await blockersOf(parentId)).toEqual([blockerId, created.id].sort());
   }, 30_000);
 
   it("reassignment: rejects moving an agent blocker to a human and keeps assignee and relations", async () => {

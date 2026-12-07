@@ -9759,18 +9759,39 @@ export function issueService(db: Db) {
       // The parent row is locked first, so a concurrent reassignment of the
       // parent waits; if the blocker is rejected (422) the child rolls back.
       // Lock order matches create(): the company row (issue counter) first,
-      // then issue rows, so concurrent creates cannot deadlock.
+      // then issue rows. The parent and its current blockers are locked in a
+      // single statement ordered by id, the same global order used by
+      // syncBlockedByIssueIds, so a concurrent PATCH that locks the same rows
+      // cannot interleave with us into a deadlock (parent ↔ blocker).
       let child = await db.transaction(async (tx) => {
         await tx
           .select({ id: companies.id })
           .from(companies)
           .where(eq(companies.id, parent.companyId))
           .for("no key update");
+        const currentBlockerIds = (await tx
+          .select({ blockerIssueId: issueRelations.issueId })
+          .from(issueRelations)
+          .where(
+            and(
+              eq(issueRelations.companyId, parent.companyId),
+              eq(issueRelations.relatedIssueId, parent.id),
+              eq(issueRelations.type, "blocks"),
+            ),
+          )).map((row) => row.blockerIssueId);
+        await tx.execute(
+          sql`SELECT ${issues.id} FROM ${issues}
+              WHERE ${and(
+                eq(issues.companyId, parent.companyId),
+                inArray(issues.id, [...new Set([parent.id, ...currentBlockerIds])].sort()),
+              )}
+              ORDER BY ${issues.id}
+              FOR UPDATE`,
+        );
         const lockedParent = await tx
           .select({ assigneeAgentId: issues.assigneeAgentId })
           .from(issues)
           .where(eq(issues.id, parent.id))
-          .for("update")
           .then((rows) => rows[0] ?? null);
         if (!lockedParent) throw notFound("Parent issue not found");
         if (
