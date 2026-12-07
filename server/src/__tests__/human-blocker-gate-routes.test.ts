@@ -159,6 +159,39 @@ describePostgres("human blocker gate (AGE-8347)", () => {
     expect(await assigneeOf(parentId)).toEqual({ a: null, u: null });
   });
 
+  it("child: concurrent with a create blocked by the parent, both finish without deadlock", async () => {
+    const parentId = await seed({ title: "Agent parent under concurrent creates", assigneeAgentId: agentId });
+    const childTitle = "Agent child racing a create";
+    async function waitForLockWaiter() {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const rows = await db.execute(sql`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`);
+        const n = Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+        if (n > 0) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error("child request never waited on a lock");
+    }
+    // T2 follows the lock order of create() with blockedByIssueIds: company
+    // row (issue counter) first, then the parent row in syncBlockedByIssueIds.
+    // T1 is the child request; it starts while T2 holds the company row.
+    let childRequest: Promise<request.Response> | null = null;
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`UPDATE companies SET issue_counter = issue_counter WHERE id = ${companyId}`);
+      childRequest = Promise.resolve(
+        request(boardApp()).post(`/api/issues/${parentId}/children`).send({
+          title: childTitle, status: "todo", assigneeAgentId: agentId, blockParentUntilDone: true,
+        }),
+      );
+      await waitForLockWaiter();
+      await tx.execute(sql`SELECT id FROM issues WHERE id = ${parentId} FOR UPDATE`);
+    });
+    const res = await childRequest!;
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [created] = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, childTitle));
+    expect(created).toBeDefined();
+    expect(await blockersOf(parentId)).toEqual([created.id]);
+  }, 30_000);
+
   it("reassignment: rejects moving an agent blocker to a human and keeps assignee and relations", async () => {
     const dependent = await seed({ title: "Dependent agent task", assigneeAgentId: agentId, status: "blocked" });
     const blocker = await seed({ title: "Agent blocker", assigneeAgentId: agentId });

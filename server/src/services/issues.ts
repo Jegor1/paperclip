@@ -9758,7 +9758,14 @@ export function issueService(db: Db) {
       // AGE-8347: the child insert and the parent blocker edge commit together.
       // The parent row is locked first, so a concurrent reassignment of the
       // parent waits; if the blocker is rejected (422) the child rolls back.
+      // Lock order matches create(): the company row (issue counter) first,
+      // then issue rows, so concurrent creates cannot deadlock.
       let child = await db.transaction(async (tx) => {
+        await tx
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, parent.companyId))
+          .for("no key update");
         const lockedParent = await tx
           .select({ assigneeAgentId: issues.assigneeAgentId })
           .from(issues)
