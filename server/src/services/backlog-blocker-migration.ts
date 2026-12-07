@@ -69,7 +69,7 @@ export function classifyBacklogBlocker(blocker: {
   return "convert";
 }
 
-const TITLE_DATE = /(\d{4})-(\d{2})-(\d{2})(?:[^\d]{1,12}?(\d{1,2})[:.](\d{2}))?/;
+const TITLE_DATE = /(\d{4})-(\d{2})-(\d{2})(?:\D{1,80}?\b(\d{1,2})[:.](\d{2})\b)?/;
 
 function romeOffsetMinutes(at: Date) {
   const parts = new Intl.DateTimeFormat("en-US", {
