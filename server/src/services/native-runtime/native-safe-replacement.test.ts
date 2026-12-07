@@ -362,14 +362,14 @@ const support = externalDatabaseUrl
       const [task] = await db.select().from(issues).where(eq(issues.id, source.issueId));
       expect(task).toMatchObject(patch);
       const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
-      expect(action).toMatchObject({ status: "resolved", outcome: "cancelled", evidence: { automaticRecovery: { replay: "superseded" } } });
+      expect(action).toMatchObject({ status: "resolved", outcome: "cancelled", evidence: { automaticRecovery: { replay: "blocked" } } });
     });
     it("keeps a newer todo after an issue_dependencies_blocked run is cancelled", async () => {
       const source = await seed();
       await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.runId));
       await db.update(heartbeatRuns).set({
         runtimeMode: "legacy", status: "cancelled", errorCode: "issue_dependencies_blocked",
-        finishedAt: new Date(), resultJson: { stopReason: "issue_dependencies_blocked" },
+        finishedAt: new Date(), resultJson: { stopReason: "issue_dependencies_blocked", timeoutSource: "dependency_gate" },
       }).where(eq(heartbeatRuns.id, source.runId));
       await issueService(db).update(source.issueId, { status: "blocked" });
       await db.insert(issueRecoveryActions).values({
