@@ -475,6 +475,7 @@ describe("issue execution policy routes", () => {
       executionState: null,
     };
     mockIssueService.getById.mockResolvedValue(issue);
+    mockAccessService.hasPermission.mockResolvedValue(true);
     mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
       ...issue,
       ...patch,
