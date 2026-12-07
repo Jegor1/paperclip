@@ -1,0 +1,178 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import { and, eq } from "drizzle-orm";
+import request from "supertest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, companyMemberships, createDb, issueRelations, issues } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { issueRoutes } from "../routes/issues.js";
+import { errorHandler } from "../middleware/index.js";
+
+// AGE-8347: a task assigned to a human must never become a new blocker of a
+// task assigned to an agent, and agents may not open human requests as plain
+// tasks assigned to the board user.
+const support = await getEmbeddedPostgresTestSupport();
+const describePostgres = support.supported ? describe : describe.skip;
+
+describePostgres("human blocker gate (AGE-8347)", () => {
+  let db: ReturnType<typeof createDb>;
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  const companyId = randomUUID();
+  const agentId = randomUUID();
+  const boardUserId = "board-user";
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-human-blocker-");
+    db = createDb(database.connectionString);
+    await db.insert(companies).values({
+      id: companyId, name: "Gate", issuePrefix: "GAT", defaultResponsibleUserId: boardUserId,
+    });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Coder", role: "engineer", adapterType: "codex_local",
+    });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: boardUserId, status: "active", membershipRole: "owner",
+    });
+  }, 30_000);
+  afterAll(async () => { await database?.cleanup(); });
+
+  function boardApp() {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", userId: boardUserId, source: "local_implicit", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    return app;
+  }
+
+  function agentApp() {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", agentId, companyId, source: "agent_key" } as never;
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    return app;
+  }
+
+  let counter = 0;
+  async function seed(row: { title: string; assigneeAgentId?: string | null; assigneeUserId?: string | null; status?: string }) {
+    const id = randomUUID();
+    counter += 1;
+    await db.insert(issues).values({
+      id, companyId, identifier: `SEED-${counter}`, priority: "medium",
+      status: (row.status ?? "todo") as never, title: row.title,
+      assigneeAgentId: row.assigneeAgentId ?? null, assigneeUserId: row.assigneeUserId ?? null,
+    });
+    return id;
+  }
+
+  async function blockersOf(issueId: string) {
+    const rows = await db.select({ issueId: issueRelations.issueId }).from(issueRelations)
+      .where(and(eq(issueRelations.relatedIssueId, issueId), eq(issueRelations.type, "blocks")));
+    return rows.map((row) => row.issueId).sort();
+  }
+
+  async function assigneeOf(issueId: string) {
+    const [row] = await db.select({ a: issues.assigneeAgentId, u: issues.assigneeUserId }).from(issues).where(eq(issues.id, issueId));
+    return row;
+  }
+
+  it("create: rejects an agent task blocked by a human task, creating nothing", async () => {
+    const humanId = await seed({ title: "Per Jegor", assigneeUserId: boardUserId });
+    const res = await request(boardApp()).post(`/api/companies/${companyId}/issues`).send({
+      title: "Agent work waiting on human", status: "todo", assigneeAgentId: agentId, blockedByIssueIds: [humanId],
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details?.code).toBe("human_blocker_for_agent_task");
+    expect(JSON.stringify(res.body)).toMatch(/interaction|approval/i);
+    const created = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, "Agent work waiting on human"));
+    expect(created).toHaveLength(0);
+    expect(await blockersOf(humanId)).toEqual([]);
+  });
+
+  it("patch: rejects a new human blocker on an agent task and keeps relations unchanged", async () => {
+    const agentTask = await seed({ title: "Agent task", assigneeAgentId: agentId });
+    const prerequisite = await seed({ title: "Agent prerequisite", assigneeAgentId: agentId });
+    const humanId = await seed({ title: "Human decision", assigneeUserId: boardUserId });
+    await db.insert(issueRelations).values({ companyId, issueId: prerequisite, relatedIssueId: agentTask, type: "blocks" });
+    const res = await request(boardApp()).patch(`/api/issues/${agentTask}`).send({ blockedByIssueIds: [prerequisite, humanId] });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details?.code).toBe("human_blocker_for_agent_task");
+    expect(await blockersOf(agentTask)).toEqual([prerequisite]);
+    expect(await assigneeOf(agentTask)).toEqual({ a: agentId, u: null });
+  });
+
+  it("patch: keeps a historical human blocker untouched until the migration", async () => {
+    const agentTask = await seed({ title: "Legacy agent task", assigneeAgentId: agentId, status: "blocked" });
+    const humanId = await seed({ title: "Legacy human request", assigneeUserId: boardUserId });
+    const other = await seed({ title: "Other prerequisite", assigneeAgentId: agentId });
+    await db.insert(issueRelations).values({ companyId, issueId: humanId, relatedIssueId: agentTask, type: "blocks" });
+    const res = await request(boardApp()).patch(`/api/issues/${agentTask}`).send({ blockedByIssueIds: [humanId, other] });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await blockersOf(agentTask)).toEqual([humanId, other].sort());
+  });
+
+  it("child: rejects a human child that would block its agent parent, creating nothing", async () => {
+    const parentId = await seed({ title: "Agent parent", assigneeAgentId: agentId });
+    const res = await request(boardApp()).post(`/api/issues/${parentId}/children`).send({
+      title: "Human child blocking parent", status: "todo", assigneeUserId: boardUserId, blockParentUntilDone: true,
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details?.code).toBe("human_blocker_for_agent_task");
+    const created = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, "Human child blocking parent"));
+    expect(created).toHaveLength(0);
+    expect(await blockersOf(parentId)).toEqual([]);
+  });
+
+  it("reassignment: rejects moving an agent blocker to a human and keeps assignee and relations", async () => {
+    const dependent = await seed({ title: "Dependent agent task", assigneeAgentId: agentId, status: "blocked" });
+    const blocker = await seed({ title: "Agent blocker", assigneeAgentId: agentId });
+    await db.insert(issueRelations).values({ companyId, issueId: blocker, relatedIssueId: dependent, type: "blocks" });
+    const res = await request(boardApp()).patch(`/api/issues/${blocker}`).send({ assigneeAgentId: null, assigneeUserId: boardUserId });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details?.code).toBe("human_blocker_for_agent_task");
+    expect(await assigneeOf(blocker)).toEqual({ a: agentId, u: null });
+    expect(await blockersOf(dependent)).toEqual([blocker]);
+  });
+
+  it("board: a human task without blockers toward agents stays allowed", async () => {
+    const res = await request(boardApp()).post(`/api/companies/${companyId}/issues`).send({
+      title: "Board human task", status: "todo", assigneeUserId: boardUserId,
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body.assigneeUserId).toBe(boardUserId);
+    const humanBlocker = await seed({ title: "Human prerequisite", assigneeUserId: boardUserId });
+    const humanDependent = await request(boardApp()).post(`/api/companies/${companyId}/issues`).send({
+      title: "Human waits on human", status: "todo", assigneeUserId: boardUserId, blockedByIssueIds: [humanBlocker],
+    });
+    expect(humanDependent.status, JSON.stringify(humanDependent.body)).toBe(201);
+  });
+
+  it("agent: creating a task assigned to the board user is redirected to the formal flow", async () => {
+    const res = await request(agentApp()).post(`/api/companies/${companyId}/issues`).send({
+      title: "Agent asks Jegor via task", status: "todo", assigneeUserId: boardUserId,
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details?.code).toBe("human_request_requires_formal_flow");
+    expect(res.body.error).toMatch(/request_confirmation/);
+    const created = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, "Agent asks Jegor via task"));
+    expect(created).toHaveLength(0);
+  });
+
+  it("agent: creating a child assigned to the board user is redirected to the formal flow", async () => {
+    const parentId = await seed({ title: "Agent own task", assigneeAgentId: agentId, status: "in_progress" });
+    const res = await request(agentApp()).post(`/api/issues/${parentId}/children`).send({
+      title: "Agent child for Jegor", status: "todo", assigneeUserId: boardUserId,
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details?.code).toBe("human_request_requires_formal_flow");
+    const created = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, "Agent child for Jegor"));
+    expect(created).toHaveLength(0);
+  });
+});

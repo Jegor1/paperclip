@@ -3436,6 +3436,28 @@ function logIssueListRequest(input: {
   });
 }
 
+export const HUMAN_REQUEST_FORMAL_FLOW_CODE = "human_request_requires_formal_flow";
+
+/**
+ * AGE-8347: agents must not open human requests as plain tasks assigned to a
+ * board user. Such tasks never wake the agent back; the formal interaction on
+ * the agent's own task does. Board users keep creating human tasks freely.
+ */
+export function assertAgentNotCreatingHumanTask(
+  req: Request,
+  body: { assigneeUserId?: unknown; assigneeAgentId?: unknown } | null | undefined,
+) {
+  if (req.actor.type !== "agent") return;
+  if (!body?.assigneeUserId || body.assigneeAgentId) return;
+  throw unprocessable(
+    "Agents cannot create tasks assigned to a human. Ask for the human decision on your own task with a formal " +
+      "interaction: POST /api/issues/:id/interactions with kind request_confirmation (or an approval), " +
+      "resolverPolicy human_only, continuationPolicy wake_assignee. Technical permissions, secrets, manual " +
+      "connections and tests go to IT/Security/CTO, not to the human (see richieste-jegor.md, decisioni.md).",
+    { code: HUMAN_REQUEST_FORMAL_FLOW_CODE },
+  );
+}
+
 /** Il campo `verifica` non è nello schema della PATCH: lo si legge prima che la validazione lo tolga (AGE-5951). */
 function captureVerificaField(req: Request, res: Response, next: NextFunction) {
   const body = req.body as Record<string, unknown> | undefined;
@@ -12547,6 +12569,7 @@ export function issueRoutes(
         },
       );
       if (!sanitizedBody) return;
+      assertAgentNotCreatingHumanTask(req, sanitizedBody);
       const {
         watchdogDiscovery: rawWatchdogDiscovery,
         onboardingFirstTask: rawOnboardingFirstTask,
@@ -13088,6 +13111,7 @@ export function issueRoutes(
         },
       );
       if (!sanitizedBody) return;
+      assertAgentNotCreatingHumanTask(req, sanitizedBody);
       const normalizedAssigneeAgentId =
         await normalizeIssueAssigneeAgentReference(
           parent.companyId,
@@ -13334,6 +13358,7 @@ export function issueRoutes(
           },
         );
         if (!sanitizedChild) return;
+        assertAgentNotCreatingHumanTask(req, sanitizedChild);
         const normalizedAssigneeAgentId =
           await normalizeIssueAssigneeAgentReference(
             sourceIssue.companyId,
