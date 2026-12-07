@@ -68,6 +68,9 @@
   dot-runner), altrimenti 500 prima dell'INSERT.
 - Inventario degli INSERT di `issues`: solo `create` (`issues.ts`) e `importIssues` (`batch-insert`); chiamanti con
   transazione propria: route POST, dot-runner, voce in ingresso (descrizione fissa senza sezione).
-- Permessi crea-task: lettura di `public` senza tabelle di segreti; scrittura solo della superficie di creazione.
+- Permessi crea-task: lettura di `public` solo su un elenco esplicito di tabelle (`CREA_TASK_SELECT_TABLES`,
+  stesso elenco in 0336 e `irrigidisci.sql`, preceduto da `REVOKE ALL ON ALL TABLES IN SCHEMA public`); niente
+  `account`/`verification`/`session`/`user` (KO QA del 7/12: il filtro sul nome lasciava leggere le credenziali).
+  Scrittura solo della superficie di creazione.
 - Test: SQL (nascita da crea-task, app 42501, crea-task senza DELETE/UPDATE fuori superficie, rollback, importazione);
   API (POST da route, 503 senza crea-task, transazione dell'app rifiutata, importazione con `scrittaDaDb`).

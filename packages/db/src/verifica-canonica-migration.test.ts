@@ -1,11 +1,21 @@
 // AGE-6934: migrazione 0336 (Verifica canonica anche per i task chiusi) e confine dei permessi con ruoli veri.
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { applyPendingMigrations } from "./client.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./test-embedded-postgres.js";
-import { applyVerificaBoundary, creaTaskConnectionString, ensureCreaTaskRole, scramSha256Verifier } from "./verifica-boundary.js";
+import {
+  applyVerificaBoundary,
+  CREA_TASK_ROLE,
+  CREA_TASK_SELECT_TABLES,
+  creaTaskConnectionString,
+  ensureCreaTaskRole,
+  scramSha256Verifier,
+} from "./verifica-boundary.js";
 
 const migrationFile = "0336_verifica_canonica_storico.sql";
 const migrationSql = await readFile(new URL(`./migrations/${migrationFile}`, import.meta.url), "utf8");
@@ -107,12 +117,16 @@ describePostgres("migrazione 0336: Verifica canonica di task aperti e chiusi", (
   });
 });
 
+// Lette da crea-task oltre a CREA_TASK_SELECT_TABLES (GRANT a parte, per la decisione approvata e l'idempotenza).
+const BASE_LETTURA = ["issues", "agents", "approvals", "issue_approvals", "issue_create_idempotency_keys"];
+
 describePostgres("confine della Verifica con ruoli veri", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let admin: postgres.Sql;
   let app: postgres.Sql;
   let crea: postgres.Sql;
   const appRole = "paperclip_app_prova";
+  let creaPassword: string;
 
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-verifica-confine-");
@@ -122,7 +136,7 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     await admin.unsafe(`GRANT ALL ON ALL TABLES IN SCHEMA public TO ${appRole}`);
     await admin.unsafe(`GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO ${appRole}`);
     await applyVerificaBoundary(database.connectionString, appRole);
-    const creaPassword = randomUUID();
+    creaPassword = randomUUID();
     await ensureCreaTaskRole(database.connectionString, creaPassword);
     const appUrl = new URL(database.connectionString);
     appUrl.username = appRole;
@@ -191,6 +205,44 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     expect(await admin`SELECT 1 FROM issues WHERE company_id = ${companyId}`).toHaveLength(0);
     const senza = await seedIssue(app, companyId, agentId, "todo", "senza sezione");
     expect(await admin`SELECT 1 FROM verifica.issue_verifiche WHERE issue_id = ${senza}`).toHaveLength(0);
+  });
+
+  it("crea-task non legge credenziali: account e verification negati, anche se concessi da un provisioning vecchio", async () => {
+    // Simula il GRANT per nome del commit 55548df7: il nuovo provisioning deve toglierlo prima dei GRANT espliciti.
+    await admin.unsafe(`GRANT SELECT ON public.account, public.verification TO ${CREA_TASK_ROLE}`);
+    await ensureCreaTaskRole(database.connectionString, creaPassword);
+    await expect(crea`SELECT password, access_token, refresh_token, id_token FROM public.account`)
+      .rejects.toMatchObject({ code: "42501" });
+    await expect(crea`SELECT value FROM public.verification`).rejects.toMatchObject({ code: "42501" });
+    const leggibili = await admin<{ t: string }[]>`
+      SELECT c.relname AS t FROM pg_class c
+      WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
+        AND has_table_privilege(${CREA_TASK_ROLE}, c.oid, 'SELECT')`;
+    expect(leggibili.map((r) => r.t).sort()).toEqual([...CREA_TASK_SELECT_TABLES, ...BASE_LETTURA].sort());
+    for (const t of ["account", "verification", "session", "user"]) {
+      expect(CREA_TASK_SELECT_TABLES).not.toContain(t);
+    }
+    // e la creazione di un task con Verifica resta possibile
+    const { issueId } = await nuovoTask();
+    expect(await admin`SELECT 1 FROM verifica.issue_verifiche WHERE issue_id = ${issueId}`).toHaveLength(1);
+  });
+
+  it("0336, irrigidisci.sql e CREA_TASK_GRANTS concedono la lettura sulle stesse tabelle", () => {
+    const elenco = (sql: string) => {
+      const m = sql.match(/GRANT SELECT(?:, \w+)* ON ((?:public\.\w+,?\s*)+)TO paperclip_crea_task/g) ?? [];
+      return new Set(m.flatMap((g) => [...g.matchAll(/public\.(\w+)/g)].map((x) => x[1])));
+    };
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const migr = elenco(readFileSync(path.join(dir, "migrations/0336_verifica_canonica_storico.sql"), "utf8"));
+    const irr = elenco(readFileSync(path.join(dir, "../verifica/irrigidisci.sql"), "utf8"));
+    const attese = new Set([...CREA_TASK_SELECT_TABLES, ...BASE_LETTURA]);
+    expect([...migr].sort()).toEqual([...attese].sort());
+    expect([...irr].sort()).toEqual([...attese].sort());
+    for (const s of [readFileSync(path.join(dir, "migrations/0336_verifica_canonica_storico.sql"), "utf8"),
+      readFileSync(path.join(dir, "../verifica/irrigidisci.sql"), "utf8")]) {
+      expect(s).not.toMatch(/relname\s*!~/);
+      expect(s).toMatch(/REVOKE ALL ON ALL TABLES IN SCHEMA public FROM paperclip_crea_task/);
+    }
   });
 
   it("crea-task non scrive fuori dalla sua superficie: niente DELETE di task, niente UPDATE di colonne non sue", async () => {

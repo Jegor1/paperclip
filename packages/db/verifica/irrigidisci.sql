@@ -84,24 +84,23 @@ GRANT USAGE ON SCHEMA verifica TO paperclip_crea_task;
 GRANT SELECT, INSERT, UPDATE ON verifica.issue_verifiche TO paperclip_crea_task;
 GRANT SELECT ON verifica.revisioni, verifica.da_ricontrollare TO paperclip_crea_task;
 GRANT EXECUTE ON FUNCTION verifica.estrai_sezione(text) TO paperclip_crea_task;
+-- AGE-6934: prima si toglie tutto su public (anche il vecchio GRANT di lettura per nome), poi l'elenco esplicito.
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM paperclip_crea_task;
 GRANT USAGE ON SCHEMA public TO paperclip_crea_task;
 GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_approvals TO paperclip_crea_task;
 -- AGE-6934: nella stessa transazione crea-task chiude la richiesta approvata e riallinea la descrizione.
 GRANT UPDATE (status, payload, decision_note, decided_by_user_id, decided_at, updated_at) ON public.approvals TO paperclip_crea_task;
 GRANT UPDATE (description, updated_at) ON public.issues TO paperclip_crea_task;
 -- AGE-6934 (strada B): un task con Verifica nasce dalla connessione crea-task, nella transazione di issueService.create
--- o di importIssues con tutte le righe collegate. Lettura: tabelle di public tranne quelle con segreti, chiavi, token
--- e credenziali. Scrittura: solo le tabelle che quella transazione tocca; nessun DELETE di task, nessun UPDATE di altre
+-- o di importIssues con tutte le righe collegate. Lettura: elenco esplicito (CREA_TASK_SELECT_TABLES), niente
+-- account, verification, session, user. Scrittura: solo le tabelle che quella transazione tocca; nessun DELETE di task, nessun UPDATE di altre
 -- colonne di issues.
-DO $crea$
-DECLARE r record;
-BEGIN
-	FOR r IN SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
-		AND c.relname !~ '(secret|token|key|credential|oauth|password|session|invite)' LOOP
-		EXECUTE format('GRANT SELECT ON public.%I TO paperclip_crea_task', r.relname);
-	END LOOP;
-END
-$crea$;
+GRANT SELECT ON public.activity_log, public.chat_task_handoffs, public.companies, public.company_memberships,
+	public.document_revisions, public.documents, public.dot_agent_bindings, public.execution_workspaces,
+	public.fast_response_requests, public.goals, public.heartbeat_runs, public.instance_settings,
+	public.issue_access_grants, public.issue_attachments, public.issue_comments, public.issue_documents,
+	public.issue_labels, public.issue_relations, public.issue_watchdogs, public.labels, public.project_access_members,
+	public.project_workspaces, public.projects TO paperclip_crea_task;
 GRANT INSERT ON public.issues, public.issue_attachments, public.issue_access_grants, public.activity_log,
 	public.chat_task_handoffs, public.issue_watchdogs, public.issue_labels, public.issue_relations, public.documents,
 	public.document_revisions, public.issue_documents, public.projects, public.project_access_members,

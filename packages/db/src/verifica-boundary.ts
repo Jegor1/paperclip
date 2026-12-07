@@ -45,7 +45,41 @@ export async function ensureCreaTaskRole(adminUrl: string, password: string): Pr
   }
 }
 
+/**
+ * AGE-6934: tabelle di public che crea-task legge per far nascere un task con Verifica (create, importIssues, route
+ * POST, dot-runner), oltre a issues, agents, approvals, issue_approvals e issue_create_idempotency_keys concesse a
+ * parte. Elenco esplicito, non un filtro sul nome: niente account, verification, session, user o altre tabelle con
+ * credenziali. Stesso elenco in 0336 e in verifica/irrigidisci.sql (il test lo controlla).
+ */
+export const CREA_TASK_SELECT_TABLES = [
+  "activity_log",
+  "chat_task_handoffs",
+  "companies",
+  "company_memberships",
+  "document_revisions",
+  "documents",
+  "dot_agent_bindings",
+  "execution_workspaces",
+  "fast_response_requests",
+  "goals",
+  "heartbeat_runs",
+  "instance_settings",
+  "issue_access_grants",
+  "issue_attachments",
+  "issue_comments",
+  "issue_documents",
+  "issue_labels",
+  "issue_relations",
+  "issue_watchdogs",
+  "labels",
+  "project_access_members",
+  "project_workspaces",
+  "projects",
+] as const;
+
 export const CREA_TASK_GRANTS = [
+  // Toglie prima ciò che un provisioning precedente aveva concesso (anche il vecchio GRANT per nome); poi solo l'elenco.
+  `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${CREA_TASK_ROLE}`,
   `GRANT USAGE ON SCHEMA verifica TO ${CREA_TASK_ROLE}`,
   `GRANT SELECT, INSERT, UPDATE ON verifica.issue_verifiche TO ${CREA_TASK_ROLE}`,
   `GRANT SELECT ON verifica.revisioni, verifica.da_ricontrollare TO ${CREA_TASK_ROLE}`,
@@ -54,13 +88,7 @@ export const CREA_TASK_GRANTS = [
   `GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_approvals TO ${CREA_TASK_ROLE}`,
   `GRANT UPDATE (status, payload, decision_note, decided_by_user_id, decided_at, updated_at) ON public.approvals TO ${CREA_TASK_ROLE}`,
   `GRANT UPDATE (description, updated_at) ON public.issues TO ${CREA_TASK_ROLE}`,
-  // AGE-6934 (strada B): i task con Verifica nascono da crea-task con le righe collegate (come irrigidisci.sql).
-  `DO $crea$ DECLARE r record; BEGIN
-    FOR r IN SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
-      AND c.relname !~ '(secret|token|key|credential|oauth|password|session|invite)' LOOP
-      EXECUTE format('GRANT SELECT ON public.%I TO ${CREA_TASK_ROLE}', r.relname);
-    END LOOP;
-  END $crea$`,
+  `GRANT SELECT ON ${CREA_TASK_SELECT_TABLES.map((t) => `public.${t}`).join(", ")} TO ${CREA_TASK_ROLE}`,
   `GRANT INSERT ON public.issues, public.issue_attachments, public.issue_access_grants, public.activity_log,
     public.chat_task_handoffs, public.issue_watchdogs, public.issue_labels, public.issue_relations, public.documents,
     public.document_revisions, public.issue_documents, public.projects, public.project_access_members,

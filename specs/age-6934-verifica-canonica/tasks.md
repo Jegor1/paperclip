@@ -13,4 +13,5 @@ Analisi (analyze): requisiti 1-9 della spec coperti da T1-T8; T1 e T5 nascono ro
 - [x] T9 KO QA: test rosso di rollback dopo l'INSERT e di importazione; trigger di nascita; test SQL e API verdi
 - [x] T10 KO QA 2 punto 1: Verifica vuota non canonica e non basta per chiudere (dff695d163)
 - [x] T11 Strada B: test SQL e API rossi (nascita da crea-task, app 42501), trigger, permessi, server, route, dot-runner
-- [ ] T12 Test SQL/API eseguiti su agenzia-build (bloccato: disco pieno, AGE-6990)
+- [x] T12 Test SQL/API eseguiti su agenzia-build (dopo AGE-6990)
+- [x] T13 KO QA 3: lettura di crea-task su elenco esplicito con REVOKE prima; test SQL di diniego su `account` e `verification`

@@ -256,13 +256,21 @@ $$;
 --> statement-breakpoint
 -- AGE-6934 (strada B): superficie di crea-task per far nascere i task con Verifica (stessa lista di irrigidisci.sql).
 DO $$
-DECLARE r record;
 BEGIN
 	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'paperclip_crea_task') THEN RETURN; END IF;
-	FOR r IN SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
-		AND c.relname !~ '(secret|token|key|credential|oauth|password|session|invite)' LOOP
-		EXECUTE format('GRANT SELECT ON public.%I TO paperclip_crea_task', r.relname);
-	END LOOP;
+	-- Lettura: elenco esplicito (niente account, verification, session, user). Il REVOKE toglie anche i GRANT
+	-- concessi prima; poi si rimettono quelli del blocco sopra e quelli di questo blocco.
+	REVOKE ALL ON ALL TABLES IN SCHEMA public FROM paperclip_crea_task;
+	GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_approvals TO paperclip_crea_task;
+	GRANT UPDATE ("status", "payload", "decision_note", "decided_by_user_id", "decided_at", "updated_at")
+		ON public.approvals TO paperclip_crea_task;
+	GRANT UPDATE ("description", "updated_at") ON public.issues TO paperclip_crea_task;
+	GRANT SELECT ON public.activity_log, public.chat_task_handoffs, public.companies, public.company_memberships,
+		public.document_revisions, public.documents, public.dot_agent_bindings, public.execution_workspaces,
+		public.fast_response_requests, public.goals, public.heartbeat_runs, public.instance_settings,
+		public.issue_access_grants, public.issue_attachments, public.issue_comments, public.issue_documents,
+		public.issue_labels, public.issue_relations, public.issue_watchdogs, public.labels, public.project_access_members,
+		public.project_workspaces, public.projects TO paperclip_crea_task;
 	GRANT INSERT ON public.issues, public.issue_attachments, public.issue_access_grants, public.activity_log,
 		public.chat_task_handoffs, public.issue_watchdogs, public.issue_labels, public.issue_relations, public.documents,
 		public.document_revisions, public.issue_documents, public.projects, public.project_access_members,

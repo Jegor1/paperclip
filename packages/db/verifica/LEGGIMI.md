@@ -71,8 +71,9 @@ nasce con il task (trigger nella stessa transazione) e la cambia solo la session
      una sua transazione per un task con Verifica deve averla aperta con `transazioneCreaTask()` (route POST,
      dot-runner), altrimenti 500 `verifica_fuori_da_crea_task` prima dell'INSERT. I task senza sezione restano
      sulla connessione dell'app.
-   - Superficie di crea-task (0336, `irrigidisci.sql`, `CREA_TASK_GRANTS`): SELECT sulle tabelle di `public` tranne
-     quelle il cui nome contiene secret, token, key, credential, oauth, password, session, invite; INSERT solo sulle
+   - Superficie di crea-task (0336, `irrigidisci.sql`, `CREA_TASK_GRANTS`): prima `REVOKE ALL ON ALL TABLES IN SCHEMA
+     public` (toglie anche il vecchio GRANT per nome), poi SELECT solo su un elenco esplicito di tabelle
+     (`CREA_TASK_SELECT_TABLES`; mai `account`, `verification`, `session`, `user`); INSERT solo sulle
      tabelle scritte dalla creazione; DELETE solo su `issue_labels`, `issue_relations`,
      `issue_create_idempotency_keys`; UPDATE di colonne precise (`issues.description`, `companies.issue_counter`,
      `execution_workspaces.metadata`, `dot_agent_bindings.updated_at`) e di `issue_watchdogs`, `documents`,

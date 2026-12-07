@@ -74,6 +74,8 @@ describePostgres("Verifica canonica via API (AGE-6934)", () => {
     creaTask = createDb(creaTaskConnectionString(database.connectionString, creaPassword));
     ({ setCreaTaskDb } = await import("../services/verifica-crea-task.js"));
     setCreaTaskDb(creaTask);
+    // Moduli grandi caricati qui, non a freddo dentro il primo test (limite di 15 s per test).
+    await Promise.all([import("../services/issues.js"), import("../routes/issues.js"), import("../middleware/index.js")]);
 
     companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Verifica", issuePrefix: "VER" });
@@ -83,7 +85,7 @@ describePostgres("Verifica canonica via API (AGE-6934)", () => {
       { id: claudeBis, companyId, name: "Claude bis", role: "engineer", adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } },
       { id: codex, companyId, name: "Codex", role: "engineer", adapterType: "codex_local", adapterConfig: { model: "gpt-6-sol" } },
     ]);
-  }, 60_000);
+  }, 180_000);
 
   afterAll(async () => {
     setCreaTaskDb?.(null);
