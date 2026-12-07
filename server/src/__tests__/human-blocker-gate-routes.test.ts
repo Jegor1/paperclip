@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, companyMemberships, createDb, issueRelations, issues } from "@paperclipai/db";
@@ -128,6 +128,35 @@ describePostgres("human blocker gate (AGE-8347)", () => {
     const created = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, "Human child blocking parent"));
     expect(created).toHaveLength(0);
     expect(await blockersOf(parentId)).toEqual([]);
+  });
+
+  it("child: a parent reassigned to an agent after the child insert rolls the child back", async () => {
+    const parentId = await seed({ title: "Parent without agent" });
+    const childTitle = "Human child racing parent reassignment";
+    // Simulates a concurrent PATCH landing between the child insert and the
+    // parent blocker edge: the insert itself hands the parent to the agent.
+    await db.execute(sql.raw(`
+      CREATE OR REPLACE FUNCTION age8347_race() RETURNS trigger AS $$
+      BEGIN
+        UPDATE issues SET assignee_agent_id = '${agentId}' WHERE id = '${parentId}';
+        RETURN NEW;
+      END $$ LANGUAGE plpgsql;
+      CREATE TRIGGER age8347_race AFTER INSERT ON issues
+        FOR EACH ROW WHEN (NEW.title = '${childTitle}') EXECUTE FUNCTION age8347_race();
+    `));
+    try {
+      const res = await request(boardApp()).post(`/api/issues/${parentId}/children`).send({
+        title: childTitle, status: "todo", assigneeUserId: boardUserId, blockParentUntilDone: true,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details?.code).toBe("human_blocker_for_agent_task");
+    } finally {
+      await db.execute(sql.raw("DROP TRIGGER IF EXISTS age8347_race ON issues; DROP FUNCTION IF EXISTS age8347_race();"));
+    }
+    const created = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, childTitle));
+    expect(created).toHaveLength(0);
+    expect(await blockersOf(parentId)).toEqual([]);
+    expect(await assigneeOf(parentId)).toEqual({ a: null, u: null });
   });
 
   it("reassignment: rejects moving an agent blocker to a human and keeps assignee and relations", async () => {

@@ -9715,7 +9715,7 @@ export function issueService(db: Db) {
               parent.executionWorkspaceSettings,
             )
           : null;
-      let child = await issueService(db).create(parent.companyId, {
+      const childInput: IssueCreateInput = {
         ...issueData,
         parentId: parent.id,
         projectId: childProjectId,
@@ -9748,10 +9748,38 @@ export function issueService(db: Db) {
         ...(inheritStrategyOnly
           ? { skipExecutionWorkspaceInheritance: true }
           : { inheritExecutionWorkspaceFromIssueId: parent.id }),
-      });
+      };
 
-      if (blockParentUntilDone) {
-        const existingBlockers = await db
+      if (!blockParentUntilDone) {
+        const child = await issueService(db).create(parent.companyId, childInput);
+        return { issue: child, parentBlockerAdded: false };
+      }
+
+      // AGE-8347: the child insert and the parent blocker edge commit together.
+      // The parent row is locked first, so a concurrent reassignment of the
+      // parent waits; if the blocker is rejected (422) the child rolls back.
+      let child = await db.transaction(async (tx) => {
+        const lockedParent = await tx
+          .select({ assigneeAgentId: issues.assigneeAgentId })
+          .from(issues)
+          .where(eq(issues.id, parent.id))
+          .for("update")
+          .then((rows) => rows[0] ?? null);
+        if (!lockedParent) throw notFound("Parent issue not found");
+        if (
+          lockedParent.assigneeAgentId &&
+          isHumanAssigned({
+            assigneeAgentId: issueData.assigneeAgentId ?? null,
+            assigneeUserId: issueData.assigneeUserId ?? null,
+          })
+        ) {
+          throw unprocessable(
+            humanBlockerRejectionMessage([{ id: "new child", identifier: issueData.title ?? null }]),
+            { code: HUMAN_BLOCKER_FOR_AGENT_CODE, blockedAgentIssueIds: [parent.id] },
+          );
+        }
+        const created = await issueService(db).create(parent.companyId, childInput, tx);
+        const existingBlockers = await tx
           .select({ blockerIssueId: issueRelations.issueId })
           .from(issueRelations)
           .where(
@@ -9767,22 +9795,17 @@ export function issueService(db: Db) {
           [
             ...new Set([
               ...existingBlockers.map((row) => row.blockerIssueId),
-              child.id,
+              created.id,
             ]),
           ],
           { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
+          tx,
         );
-        [child] = await withIssueRelationSummaries(
-          parent.companyId,
-          [child],
-          db,
-        );
-      }
+        return created;
+      });
+      [child] = await withIssueRelationSummaries(parent.companyId, [child], db);
 
-      return {
-        issue: child,
-        parentBlockerAdded: Boolean(blockParentUntilDone),
-      };
+      return { issue: child, parentBlockerAdded: true };
     },
 
     decomposeAcceptedPlan: async (
