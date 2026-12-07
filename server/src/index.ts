@@ -71,7 +71,8 @@ import { embeddedPostgresOwnerPort } from "./embedded-postgres-owner.js";
 import { deliverExecutionStatuses } from "./services/execution-status-delivery.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
 import type { Db } from "@paperclipai/db";
-import { reconcileLostInteractionWakes } from "./services/recovery/lost-interaction-wakes.js";
+import { startLostInteractionRecovery } from "./services/recovery/lost-interaction-deadline.js";
+import { reconcileLostInteractionWakes, earliestLostInteractionDeadline } from "./services/recovery/lost-interaction-wakes.js";
 import { reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "./services/execution-control-reconciliation.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
@@ -248,11 +249,7 @@ type StartupDatabaseTeardown = { close: (() => Promise<void>) | null };
 
 // Ends the pool behind a drizzle client. Tolerates a client without `$client`
 // (test doubles) and never throws, so it is safe on every exit path.
-// Throttle: il giro di recupero gira ogni ~30s; qui basta una verifica ogni 5 minuti (grace 10 min, retry 15 min).
-let lastLostInteractionWakeScanAt = 0;
 async function runLostInteractionWakeReconciliation(db: Db, heartbeat: ReturnType<typeof heartbeatService>, where: string) {
-  if (where === "periodic" && Date.now() - lastLostInteractionWakeScanAt < 5 * 60 * 1000) return;
-  lastLostInteractionWakeScanAt = Date.now();
   const lost = await reconcileLostInteractionWakes(db, (input) =>
     heartbeat.wakeup(input.agentId, {
       source: "automation",
@@ -274,6 +271,7 @@ async function runLostInteractionWakeReconciliation(db: Db, heartbeat: ReturnTyp
   if (lost.retried > 0 || lost.reassigned > 0 || lost.failed > 0) {
     logger.warn(lost, `${where} lost interaction wake recovery acted on pending review interactions`);
   }
+  return lost;
 }
 
 async function endDatabaseClient(client: unknown, timeoutSeconds: number): Promise<void> {
@@ -1814,7 +1812,10 @@ async function startServerWithDatabaseTeardown(
           logger.warn({ ...escalationRestored }, "startup recovery restarted tasks blocked by a board escalation");
         }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
-        await runLostInteractionWakeReconciliation(db, heartbeat, "startup").catch((err) => logger.warn({ err }, "startup lost interaction wake recovery failed"));
+        startLostInteractionRecovery({
+          run: () => runLostInteractionWakeReconciliation(db, heartbeat, "deadline"),
+          restoreDeadline: () => earliestLostInteractionDeadline(db),
+        });
         if (
           promotion.promoted > 0 ||
           reconciled.assignmentDispatched > 0 ||
@@ -2133,7 +2134,6 @@ async function startServerWithDatabaseTeardown(
                 logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
               }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
-              await runLostInteractionWakeReconciliation(db, heartbeat, "periodic").catch((err) => logger.warn({ err }, "periodic lost interaction wake recovery failed"));
               if (
                 promotion.promoted > 0 ||
                 reconciled.assignmentDispatched > 0 ||
