@@ -862,13 +862,15 @@ export function pluginRoutes(
       return '"runContext.runId" does not belong to "runContext.agentId"';
     }
 
-    const [project] = await db
-      .select({ companyId: projects.companyId })
-      .from(projects)
-      .where(eq(projects.id, runContext.projectId))
-      .limit(1);
-    if (!project || project.companyId !== runContext.companyId) {
-      return '"runContext.projectId" does not belong to "runContext.companyId"';
+    if (runContext.projectId) {
+      const [project] = await db
+        .select({ companyId: projects.companyId })
+        .from(projects)
+        .where(eq(projects.id, runContext.projectId))
+        .limit(1);
+      if (!project || project.companyId !== runContext.companyId) {
+        return '"runContext.projectId" does not belong to "runContext.companyId"';
+      }
     }
 
     return null;
@@ -1037,7 +1039,7 @@ export function pluginRoutes(
    * Request body:
    * - `tool`: Fully namespaced tool name (e.g., "acme.linear:search-issues")
    * - `parameters`: Parameters matching the tool's declared JSON Schema
-   * - `runContext`: Agent run context with agentId, runId, companyId, projectId
+   * - `runContext`: Agent run context with agentId, runId, companyId, and optional projectId
    *
    * Response: `ToolExecutionResult`
    * Errors:
@@ -1073,15 +1075,21 @@ export function pluginRoutes(
       return;
     }
 
-    if (!runContext.agentId || !runContext.runId || !runContext.companyId || !runContext.projectId) {
+    if (!runContext.agentId || !runContext.runId || !runContext.companyId) {
       res.status(400).json({
-        error: '"runContext" must include agentId, runId, companyId, and projectId',
+        error: '"runContext" must include agentId, runId, and companyId',
       });
       return;
     }
 
+    if (runContext.projectId != null && typeof runContext.projectId !== "string") {
+      res.status(400).json({ error: '"runContext.projectId" must be a string or null' });
+      return;
+    }
+    const scopedRunContext = { ...runContext, projectId: runContext.projectId ?? null };
+
     assertCompanyAccess(req, runContext.companyId);
-    const scopeError = await validateToolRunContextScope(runContext);
+    const scopeError = await validateToolRunContextScope(scopedRunContext);
     if (scopeError) {
       res.status(403).json({ error: scopeError });
       return;
@@ -1098,7 +1106,7 @@ export function pluginRoutes(
           },
           tool,
           parameters: parameters ?? {},
-          runContext,
+          runContext: scopedRunContext,
         });
         res.json(result);
       } catch (err) {
@@ -1127,7 +1135,7 @@ export function pluginRoutes(
       const result = await toolDeps.toolDispatcher.executeTool(
         tool,
         parameters ?? {},
-        runContext,
+        scopedRunContext,
       );
       res.json(result);
     } catch (err) {

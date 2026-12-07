@@ -200,7 +200,9 @@ async function handleMcpGatewayProtocol(
       // than a top-level data field. MCP structuredContent must always be a record.
       const structuredContent = resultRecord?.data && typeof resultRecord.data === "object" && !Array.isArray(resultRecord.data)
         ? resultRecord.data
-        : resultRecord ?? { result: result.result ?? null };
+        : resultRecord && typeof resultRecord === "object" && !Array.isArray(resultRecord)
+        ? resultRecord
+        : { result: result.result ?? null };
       res.json({
         jsonrpc: "2.0",
         id,

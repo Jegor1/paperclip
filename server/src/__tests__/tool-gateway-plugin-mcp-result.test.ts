@@ -51,4 +51,19 @@ describe("plugin results over MCP", () => {
 
     expect(response.body.result.structuredContent).toEqual({ value: 1 });
   });
+
+  it("wraps an array result because MCP structuredContent requires an object", async () => {
+    const gateway = { executeTool: async () => ({ result: ["item"] }) } as unknown as ToolGatewayService;
+    const app = express();
+    app.use(express.json());
+    app.use(mcpGatewayProtocolRoutes(gateway));
+
+    const response = await request(app)
+      .post("/mcp/gateways/test")
+      .set("authorization", "Bearer test")
+      .send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "other:read", arguments: {} } })
+      .expect(200);
+
+    expect(response.body.result.structuredContent).toEqual({ result: ["item"] });
+  });
 });
