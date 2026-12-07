@@ -20,6 +20,7 @@ import {
   backlogBlockerMigrationService,
   classifyBacklogBlocker,
   parseReminderDueAt,
+  resolveMonitorNextCheckAt,
 } from "../services/backlog-blocker-migration.ts";
 
 describe("backlog blocker migration helpers", () => {
@@ -35,6 +36,25 @@ describe("backlog blocker migration helpers", () => {
       .toBe("2026-12-05T11:45:00.000Z");
     expect(parseReminderDueAt("Promemoria 2026-07-01")?.toISOString()).toBe("2026-07-01T07:00:00.000Z");
     expect(parseReminderDueAt("Senza data")).toBeNull();
+  });
+
+  it("wakes now when at least one reminder is already due, even if another is in the future", () => {
+    const now = new Date("2026-12-07T09:00:00.000Z");
+    const pastAndFuture = resolveMonitorNextCheckAt([
+      { title: "Promemoria 2026-12-05 · build", monitorNextCheckAt: null },
+      { title: "Promemoria 2026-12-10 · rilascio", monitorNextCheckAt: null },
+    ], now);
+    expect(pastAndFuture.toISOString()).toBe("2026-12-07T09:02:00.000Z");
+    const undatedAndFuture = resolveMonitorNextCheckAt([
+      { title: "Senza data", monitorNextCheckAt: null },
+      { title: "Promemoria 2026-12-10 · rilascio", monitorNextCheckAt: null },
+    ], now);
+    expect(undatedAndFuture.toISOString()).toBe("2026-12-07T09:02:00.000Z");
+    const futureOnly = resolveMonitorNextCheckAt([
+      { title: "Promemoria 2026-12-12 · altro", monitorNextCheckAt: null },
+      { title: "Promemoria 2026-12-10 · rilascio", monitorNextCheckAt: null },
+    ], now);
+    expect(futureOnly.toISOString()).toBe("2026-12-10T08:00:00.000Z");
   });
 });
 
@@ -82,6 +102,7 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
       blockedByJegor: randomUUID(),
       blockedByBoth: randomUUID(),
       untouched: randomUUID(),
+      unowned: randomUUID(),
     };
     await db.insert(issues).values([
       { id: ids.reminder, companyId, identifier: `${prefix}-1`, issueNumber: 1, title: "Promemoria 2026-12-05 · avviare build QA alle 12:45", status: "backlog", priority: "medium" },
@@ -91,6 +112,7 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
       { id: ids.blockedByJegor, companyId, identifier: `${prefix}-5`, issueNumber: 5, title: "Dashboard", status: "blocked", priority: "medium", assigneeAgentId: agentId },
       { id: ids.blockedByBoth, companyId, identifier: `${prefix}-6`, issueNumber: 6, title: "Doppio blocco", status: "blocked", priority: "medium", assigneeAgentId: agentId },
       { id: ids.untouched, companyId, identifier: `${prefix}-7`, issueNumber: 7, title: "Bloccato da lavoro vero", status: "blocked", priority: "medium", assigneeAgentId: agentId },
+      { id: ids.unowned, companyId, identifier: `${prefix}-8`, issueNumber: 8, title: "Senza agente", status: "blocked", priority: "medium" },
     ]);
     await db.insert(issueRelations).values([
       { companyId, issueId: ids.reminder, relatedIssueId: ids.blockedByReminder, type: "blocks" },
@@ -98,6 +120,7 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
       { companyId, issueId: ids.reminder, relatedIssueId: ids.blockedByBoth, type: "blocks" },
       { companyId, issueId: ids.realWork, relatedIssueId: ids.blockedByBoth, type: "blocks" },
       { companyId, issueId: ids.realWork, relatedIssueId: ids.untouched, type: "blocks" },
+      { companyId, issueId: ids.reminder, relatedIssueId: ids.unowned, type: "blocks" },
     ]);
     return { companyId, agentId, ids };
   }
@@ -132,6 +155,8 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
     expect(resume).toMatchObject({ fromStatus: "blocked", toStatus: "in_progress", monitorNextCheckAt: "2026-12-07T09:02:00.000Z" });
     const stays = report.plan.find((item) => item.blockedIssueId === ids.blockedByBoth)!;
     expect(stays).toMatchObject({ fromStatus: "blocked", toStatus: "blocked", monitorNextCheckAt: null });
+    expect(report.skipped.map((item) => item.blockedIssueId)).toEqual([ids.unowned]);
+    expect(report.skipped[0]!.reason).toContain("no agent assignee");
     expect(await snapshot()).toEqual(before);
   });
 
@@ -150,7 +175,7 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
     expect(resumed.monitorNextCheckAt!.getTime()).toBeGreaterThan(now.getTime());
 
     const relationsAfter = await db.select().from(issueRelations);
-    expect(relationsAfter.some((row) => row.issueId === ids.reminder)).toBe(false);
+    expect(relationsAfter.some((row) => row.issueId === ids.reminder && row.relatedIssueId !== ids.unowned)).toBe(false);
     expect(relationsAfter.some((row) => row.issueId === ids.jegor && row.relatedIssueId === ids.blockedByJegor)).toBe(true);
     expect(relationsAfter.some((row) => row.issueId === ids.realWork && row.relatedIssueId === ids.blockedByBoth)).toBe(true);
     expect(relationsAfter.some((row) => row.issueId === ids.realWork && row.relatedIssueId === ids.untouched)).toBe(true);
@@ -159,6 +184,11 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
     expect(both.status).toBe("blocked");
     const reminder = await db.select().from(issues).where(eq(issues.id, ids.reminder)).then((rows) => rows[0]!);
     expect(reminder.status).toBe("backlog");
+    // Unowned blocked task: the only blocker is kept, otherwise nothing would ever wake it.
+    expect(first.skipped.map((item) => item.blockedIssueId)).toEqual([ids.unowned]);
+    expect(relationsAfter.some((row) => row.issueId === ids.reminder && row.relatedIssueId === ids.unowned)).toBe(true);
+    const unowned = await db.select().from(issues).where(eq(issues.id, ids.unowned)).then((rows) => rows[0]!);
+    expect(unowned.status).toBe("blocked");
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, ids.blockedByReminder));
     expect(comments).toHaveLength(1);
@@ -174,6 +204,7 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
     const second = await svc.apply({ now: new Date(now.getTime() + 60_000) });
     expect(second.plan).toEqual([]);
     expect(second.humanRequests).toHaveLength(1);
+    expect(second.skipped.map((item) => item.blockedIssueId)).toEqual([ids.unowned]);
     expect(await snapshot()).toEqual(afterFirst);
   });
 });

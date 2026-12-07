@@ -16,6 +16,9 @@ import { prepareIssueMonitorUpdate } from "./issue-monitors.js";
  *   timed monitor when it can hold one (agent assignee, in_progress/in_review
  *   or a `blocked` task left without unresolved blockers, moved to
  *   in_progress). An audit comment and an activity row record the reason.
+ * - A `blocked` task with no agent assignee whose only unresolved blockers are
+ *   backlog reminders is skipped and reported: removing the relation would
+ *   leave it blocked with nothing that can ever wake it.
  * - Human requests ("Per Jegor", user-assigned blockers) are only reported:
  *   they belong to the human-request migration (AGE-8326).
  * - Blocker tasks are never edited or cleaned up.
@@ -58,6 +61,8 @@ export interface BacklogBlockerMigrationReport {
   entries: BacklogBlockerMigrationEntry[];
   plan: BacklogBlockerMigrationPlanItem[];
   humanRequests: BacklogBlockerMigrationEntry[];
+  /** Left untouched because no wake path exists after removal; needs an owner. */
+  skipped: BacklogBlockerMigrationPlanItem[];
 }
 
 export function classifyBacklogBlocker(blocker: {
@@ -102,12 +107,14 @@ export function resolveMonitorNextCheckAt(
   now: Date,
 ) {
   const floor = now.getTime() + MIN_DELAY_MS;
-  const candidates = blockers
-    .map((blocker) => blocker.monitorNextCheckAt ?? parseReminderDueAt(blocker.title))
-    .filter((value): value is Date => value instanceof Date && value.getTime() > floor);
-  // The earliest future reminder wins; past or unknown reminders are due now.
-  const earliest = candidates.sort((a, b) => a.getTime() - b.getTime())[0];
-  return new Date(earliest ? earliest.getTime() : floor);
+  const dueTimes = blockers.map((blocker) => blocker.monitorNextCheckAt ?? parseReminderDueAt(blocker.title));
+  // A reminder that is already due (or has no readable date) must not be
+  // postponed by a later one: the task wakes now.
+  if (dueTimes.length === 0 || dueTimes.some((value) => !(value instanceof Date) || value.getTime() <= floor)) {
+    return new Date(floor);
+  }
+  const earliest = Math.min(...dueTimes.map((value) => (value as Date).getTime()));
+  return new Date(earliest);
 }
 
 export function backlogBlockerMigrationService(db: Db) {
@@ -159,7 +166,12 @@ export function backlogBlockerMigrationService(db: Db) {
     blockedIssue: typeof issues.$inferSelect,
     convertibleBlockerIds: string[],
     now: Date,
-  ): Promise<{ item: BacklogBlockerMigrationPlanItem; remaining: string[]; blockerRows: Array<typeof issues.$inferSelect> } | null> {
+  ): Promise<{
+    item: BacklogBlockerMigrationPlanItem;
+    remaining: string[];
+    blockerRows: Array<typeof issues.$inferSelect>;
+    skip: boolean;
+  } | null> {
     const currentRelations = await dbOrTx
       .select({ issueId: issueRelations.issueId, status: issues.status })
       .from(issueRelations)
@@ -190,7 +202,11 @@ export function backlogBlockerMigrationService(db: Db) {
     const agentOwned = Boolean(blockedIssue.assigneeAgentId) && !blockedIssue.assigneeUserId;
     let toStatus = blockedIssue.status;
     let reason: string;
-    if (!agentOwned) {
+    let skip = false;
+    if (!agentOwned && blockedIssue.status === "blocked" && unresolvedRemaining.length === 0) {
+      skip = true;
+      reason = "Blocked task has no agent assignee and no other unresolved blocker: relation kept, assign an agent (or a formal interaction) before migrating.";
+    } else if (!agentOwned) {
       reason = "Blocked task has no agent assignee: blocker removed, no monitor (nobody would be woken).";
     } else if (MONITOR_STATUSES.has(blockedIssue.status)) {
       reason = "Timed wait moved to a monitor on the active task.";
@@ -208,6 +224,7 @@ export function backlogBlockerMigrationService(db: Db) {
     return {
       remaining,
       blockerRows,
+      skip,
       item: {
         companyId: blockedIssue.companyId,
         blockedIssueId: blockedIssue.id,
@@ -250,15 +267,16 @@ export function backlogBlockerMigrationService(db: Db) {
     }
 
     const plan: BacklogBlockerMigrationPlanItem[] = [];
+    const skipped: BacklogBlockerMigrationPlanItem[] = [];
     for (const [blockedIssueId, blockerIds] of convertibleByBlocked) {
       if (!options.apply) {
         const blockedIssue = await db.select().from(issues).where(eq(issues.id, blockedIssueId)).then((rows) => rows[0]);
         if (!blockedIssue) continue;
         const planned = await planFor(db, blockedIssue, blockerIds, now);
-        if (planned) plan.push(planned.item);
+        if (planned) (planned.skip ? skipped : plan).push(planned.item);
         continue;
       }
-      const item = await db.transaction(async (tx) => {
+      const outcome = await db.transaction(async (tx) => {
         const blockedIssue = await tx
           .select()
           .from(issues)
@@ -269,6 +287,7 @@ export function backlogBlockerMigrationService(db: Db) {
         const planned = await planFor(tx, blockedIssue, blockerIds, now);
         if (!planned) return null;
         const { item: planItem, remaining, blockerRows } = planned;
+        if (planned.skip) return { item: planItem, skipped: true };
         let patch: Record<string, unknown> = { blockedByIssueIds: remaining };
         if (planItem.toStatus !== blockedIssue.status) patch.status = planItem.toStatus;
         if (planItem.monitorNextCheckAt) {
@@ -303,9 +322,9 @@ export function backlogBlockerMigrationService(db: Db) {
             monitorNextCheckAt: planItem.monitorNextCheckAt,
           },
         });
-        return planItem;
+        return { item: planItem, skipped: false };
       });
-      if (item) plan.push(item);
+      if (outcome) (outcome.skipped ? skipped : plan).push(outcome.item);
     }
 
     return {
@@ -313,6 +332,7 @@ export function backlogBlockerMigrationService(db: Db) {
       entries,
       plan,
       humanRequests,
+      skipped,
     } satisfies BacklogBlockerMigrationReport;
   }
 
