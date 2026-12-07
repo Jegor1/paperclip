@@ -233,6 +233,11 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
     nextAction += " Inspect the run before sending a new message to request continuation.";
   }
 
+  if (action.cause === "legacy_execution_requires_reconciliation" &&
+      (action.evidence.automaticRecovery as { replay?: string } | undefined)?.replay === "blocked") {
+    nextAction = "Inspect the stopped source run and recorded actions. A board operator must submit verified provider-stop and action-outcome evidence through the recovery-action resolution API for this issue; an already-resolved hold has no Resolve button. The hold stays active until that evidence is accepted; the original action is never replayed automatically.";
+  }
+
   if (withoutWorkspace && (restoreHold || run?.status === "cancelled") && !run?.resultJson?.externalWorkspaceInspection) {
     nextAction = run?.driverKind === "grok_bot_mcp"
       ? "Inspect this Bot in Grok Bot, then clear the recovery hold and verify the connection in the agent's Runtime settings before assigning more work."
