@@ -6,7 +6,7 @@ function fakeDb(steps: Step[]) {
   const queue = [...steps];
   const chain: any = {
     from: () => chain, innerJoin: () => chain, where: () => chain, orderBy: () => chain, set: () => chain,
-    limit: () => chain,
+    limit: () => chain, offset: () => chain,
     then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => Promise.resolve(queue.shift() ?? []).then(res, rej),
   };
   return { select: () => chain, update: () => chain } as any;

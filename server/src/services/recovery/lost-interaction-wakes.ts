@@ -10,6 +10,7 @@ export const LOST_INTERACTION_WAKE_GRACE_MS = 10 * 60 * 1000;
 export const LOST_INTERACTION_WAKE_RETRY_INTERVAL_MS = 15 * 60 * 1000;
 export const LOST_INTERACTION_WAKE_MAX_RETRIES = 3;
 const BATCH_LIMIT = 100;
+const MAX_PAGES = 20;
 
 export type LostInteractionWakeInput = {
   issueId: string;
@@ -26,6 +27,7 @@ export async function reconcileLostInteractionWakes(
   now = new Date(),
 ) {
   const result = { checked: 0, retried: 0, reassigned: 0, skipped: 0, failed: 0 };
+  for (let page = 0; page < MAX_PAGES; page += 1) {
   const candidates = await db
     .select({
       id: issueThreadInteractions.id,
@@ -44,7 +46,8 @@ export async function reconcileLostInteractionWakes(
       lte(issueThreadInteractions.createdAt, new Date(now.getTime() - LOST_INTERACTION_WAKE_GRACE_MS)),
     ))
     .orderBy(issueThreadInteractions.createdAt)
-    .limit(BATCH_LIMIT);
+    .limit(BATCH_LIMIT)
+    .offset(page * BATCH_LIMIT);
 
   for (const row of candidates) {
     result.checked += 1;
@@ -59,6 +62,8 @@ export async function reconcileLostInteractionWakes(
           eq(heartbeatRuns.agentId, agentId),
           gte(heartbeatRuns.createdAt, row.createdAt),
           ne(heartbeatRuns.status, "cancelled"),
+          // Un giro solo accodato (mai partito) non conta: è proprio il caso da recuperare.
+          isNotNull(heartbeatRuns.startedAt),
           sql`(${heartbeatRuns.contextSnapshot}->>'issueId' = ${row.issueId} or ${heartbeatRuns.contextSnapshot}->>'taskId' = ${row.issueId})`,
         ))
         .limit(1);
@@ -109,6 +114,8 @@ export async function reconcileLostInteractionWakes(
     } catch {
       result.failed += 1;
     }
+  }
+    if (candidates.length < BATCH_LIMIT) break;
   }
   return result;
 }
