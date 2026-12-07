@@ -3756,8 +3756,8 @@ export function recoveryService(
               ],
             });
           } catch (err) {
-            // A child that the source already blocks would close a cycle.
-            // One bad pair must not abort startup recovery for every issue.
+            // An existing or concurrent dependency can make this child cyclic.
+            // Keep the issue guard and skip the pair without aborting startup recovery.
             logger.warn(
               { err, issueId: issue.id, actionId: action.id },
               "recovery: cannot block source on its children, skipping",
