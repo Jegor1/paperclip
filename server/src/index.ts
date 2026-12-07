@@ -248,7 +248,11 @@ type StartupDatabaseTeardown = { close: (() => Promise<void>) | null };
 
 // Ends the pool behind a drizzle client. Tolerates a client without `$client`
 // (test doubles) and never throws, so it is safe on every exit path.
+// Throttle: il giro di recupero gira ogni ~30s; qui basta una verifica ogni 5 minuti (grace 10 min, retry 15 min).
+let lastLostInteractionWakeScanAt = 0;
 async function runLostInteractionWakeReconciliation(db: Db, heartbeat: ReturnType<typeof heartbeatService>, where: string) {
+  if (where === "periodic" && Date.now() - lastLostInteractionWakeScanAt < 5 * 60 * 1000) return;
+  lastLostInteractionWakeScanAt = Date.now();
   const lost = await reconcileLostInteractionWakes(db, (input) =>
     heartbeat.wakeup(input.agentId, {
       source: "automation",
