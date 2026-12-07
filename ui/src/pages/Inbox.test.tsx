@@ -602,7 +602,7 @@ describe("Inbox toolbar", () => {
     const row = [...container.querySelectorAll("[data-inbox-item]")]
       .find((item) => item.textContent?.includes("AGE-42"));
     expect(row).toBeDefined();
-    expect(row?.querySelector('a[to="/issues/AGE-42"]')).not.toBeNull();
+    expect(row?.querySelector('a[href="/issues/AGE-42"]')).not.toBeNull();
     expect(row?.textContent).toContain("La condizione sul deploy non è verificabile dal QA");
     expect(row?.querySelector('[data-testid="verifica-attuale"]')?.textContent).toContain("PROVA deploy eseguito");
     expect(row?.querySelector('[data-testid="verifica-proposta"]')?.textContent).toContain("PROVA test verdi su develop");
@@ -613,7 +613,7 @@ describe("Inbox toolbar", () => {
     expect(buttonLabels).not.toContain("Approve");
     expect(buttonLabels).not.toContain("Reject");
     expect(row?.querySelector('[data-testid="verifica-approva"]')).toBeNull();
-    expect(row?.querySelector('a[to="/approvals/vc-1"][data-verifica-decidi]')).not.toBeNull();
+    expect(row?.querySelector('a[href="/approvals/vc-1"][data-verifica-decidi]')).not.toBeNull();
 
     act(() => root.unmount());
   });
