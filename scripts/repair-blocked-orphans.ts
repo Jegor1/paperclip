@@ -42,7 +42,9 @@ async function main() {
       const owner = orphan.assigneeAgentId ? `agent ${orphan.assigneeAgentId}` : orphan.assigneeUserId ? `user ${orphan.assigneeUserId} (no wake)` : "unassigned (no wake)";
       console.log(`  ${orphan.identifier ?? orphan.issueId} «${orphan.title}» — ${owner}; blocked since ${orphan.blockedSince ?? "unknown"}`);
     }
-    if (apply) console.log(`- wakes queued: ${report.wakesQueued}`);
+    if (apply) console.log(`- wakes queued: ${report.wakesQueued}; not queued (retried next run): ${report.wakesFailed}`);
+    console.log(`- repaired tasks still owed a wake: ${report.pendingWakes}${report.pendingWakes ? " (run --apply again)" : ""}`);
+    if (apply && report.pendingWakes > 0) process.exitCode = 2;
   }
   await db.$client.end({ timeout: 5 });
 }
