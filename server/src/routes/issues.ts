@@ -4731,6 +4731,14 @@ export function issueRoutes(
     )
       return null;
 
+    const reassignedAssigneeAgentId = input.updateFields.assigneeAgentId;
+    if (
+      typeof reassignedAssigneeAgentId === "string" &&
+      reassignedAssigneeAgentId.trim().length > 0 &&
+      reassignedAssigneeAgentId !== input.existing.assigneeAgentId
+    )
+      return null;
+
     const nextExecutionState =
       input.updateFields.executionState === undefined
         ? input.existing.executionState

@@ -22,6 +22,7 @@ import {
   issueDocuments,
   issueRelations,
   issueRecoveryActions,
+  issueThreadInteractions,
   issueTreeHolds,
   issues,
   nativeRunFinalizations,
@@ -285,6 +286,29 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       .where(eq(heartbeatRuns.id, f.runId));
     expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ ...f, expectedStatus: "queued" }))
       .toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+  });
+
+  it("keeps the interaction_pending wake of a non-assignee addressee and cancels it once the interaction is answered (AGE-8328)", async () => {
+    const { companyId, agentId: authorId } = await seedCompanyAndAgent();
+    const addresseeId = randomUUID();
+    await seedAgent({ id: addresseeId, companyId, name: "Addressee" });
+    const issueId = randomUUID();
+    await seedIssue({ companyId, issueId, assigneeAgentId: authorId, status: "in_review" });
+    const [interaction] = await db.insert(issueThreadInteractions).values({
+      companyId, issueId, kind: "ask_user_questions", status: "pending",
+      addresseeAgentId: addresseeId, createdByAgentId: authorId, payload: { version: 1, questions: [] },
+    }).returning();
+    const contextSnapshot = { issueId, wakeReason: "interaction_pending", interactionId: interaction!.id, interactionKind: "ask_user_questions" };
+    const runId = await seedRun({ companyId, agentId: addresseeId, contextSnapshot });
+    const adapter = createPostgresRunDispatchAdapter(db);
+    expect(await adapter.cancelStaleQueuedRun({ companyId, runId, expectedStatus: "queued", now: new Date() }))
+      .toMatchObject({ outcome: "not_stale" });
+
+    const wrongRunId = await seedRun({ companyId, agentId: authorId,
+      contextSnapshot: { ...contextSnapshot, interactionId: randomUUID() } });
+    await db.update(issues).set({ assigneeAgentId: addresseeId }).where(eq(issues.id, issueId));
+    expect(await adapter.cancelStaleQueuedRun({ companyId, runId: wrongRunId, expectedStatus: "queued", now: new Date() }))
+      .toMatchObject({ outcome: "cancelled", errorCode: "issue_assignee_changed" });
   });
 
   async function seedContinuationSummary(input: {
