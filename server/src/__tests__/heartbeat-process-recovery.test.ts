@@ -8308,7 +8308,21 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect((await selectRecoveryWakesByAgent(agentId)).filter(
       (wake) => wake.idempotencyKey?.startsWith("issue_disposition_repair:"),
     )).toHaveLength(0);
-    expect((await heartbeat.reconcileStrandedAssignedIssues()).escalated).toBe(0);
+    const commentsAfterFirst = await selectRecoveryCommentsForIssue(issueId);
+    expect(commentsAfterFirst.length).toBeGreaterThan(0);
+    const wakesAfterFirst = await selectRecoveryWakesByAgent(agentId);
+
+    // A second pass must be idempotent: no new escalation, action, comment, wake or run.
+    const second = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(second.escalated).toBe(0);
+    expect(second.continuationRequeued).toBe(0);
+    expect(await selectRecoveryIssueById(issueId)).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
+    expect(await selectRecoveryActionsForIssue(issueId)).toHaveLength(1);
+    expect(await selectRecoveryCommentsForIssue(issueId)).toHaveLength(commentsAfterFirst.length);
+    expect(await selectRecoveryWakesByAgent(agentId)).toHaveLength(wakesAfterFirst.length);
+    expect(await selectRecoveryRunsByAgent(agentId)).toEqual([
+      expect.objectContaining({ id: runId, status: "succeeded" }),
+    ]);
   });
 
   it.each([
