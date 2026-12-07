@@ -580,9 +580,19 @@ export async function settleUnrecoverableExecutions(
           !isSupersededConversationRun(task, run) &&
           action.returnOwnerAgentId !== null &&
           task.assigneeAgentId === action.returnOwnerAgentId &&
-          !["done", "cancelled"].includes(task.status) &&
+          // A newer todo/backlog transition releases this run's authority.
+          // A stale disposition must not reverse the operator's decision.
+          !["todo", "backlog", "done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
+        // The dependency gate cancelled this queued run before provider work.
+        // Only this proven pre-dispatch case can release the no-replay hold;
+        // other superseded runs may still have uncertain external actions.
+        const replay = !current && ["todo", "backlog"].includes(task.status) &&
+          run.status === "cancelled" && run.errorCode === "issue_dependencies_blocked" &&
+          !run.startedAt && run.resultJson?.stopReason === "issue_dependencies_blocked" &&
+          run.resultJson?.timeoutSource === "dependency_gate"
+          ? "superseded" : "blocked";
         const note = current
           ? hasWorkspaceRestoreFailure(run.resultJson)
             ? "Workspace repair required. Verify safe staging or repair before continuing. Saved work and approval decisions remain in force."
@@ -633,7 +643,7 @@ export async function settleUnrecoverableExecutions(
               automaticRecovery: {
                 policy: "preserve_without_replay_v1",
                 runId: run.id,
-                replay: "blocked",
+                replay,
                 actionOutcome: "unknown",
                 recordedAt: now.toISOString(),
               },
@@ -671,7 +681,7 @@ export async function settleUnrecoverableExecutions(
             recoveryActionId: action.id,
             cause: action.cause,
             automaticRecovery: "preserve_without_replay_v1",
-            replay: "blocked",
+            replay,
           },
         });
         options.failpoint?.("persisted");
