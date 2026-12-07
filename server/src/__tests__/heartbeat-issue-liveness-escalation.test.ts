@@ -497,7 +497,9 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       const issueId = randomUUID();
       await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}` });
       await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", adapterType: "codex_local" });
-      await db.insert(issues).values({ id: issueId, companyId, title: "Async review", status: "in_review", assigneeAgentId: agentId });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Async review", status: "in_review", assigneeAgentId: agentId,
+        description: "## Verifica\n- The simulated review completes when the source issue reaches done.",
+      });
       const [run] = await db.insert(heartbeatRuns).values({
         companyId, agentId, status: "succeeded", issueId,
         createdAt: new Date(Date.now() - 60_000),
@@ -559,7 +561,9 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
       status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", adapterType: "codex_local", runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Repair finalized before restart", status: "in_review", assigneeAgentId: agentId, responsibleUserId: "responsible-user" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Repair finalized before restart", status: "in_review", assigneeAgentId: agentId, responsibleUserId: "responsible-user",
+      description: "## Verifica\n- The simulated review completes when the source issue reaches done.",
+    });
     await db.insert(agentWakeupRequests).values({
       id: wakeId, companyId, agentId, source: "automation", status: "completed",
       reason: "issue_review_path_lost", payload: { issueId, reviewPathRecoveryAttempt: 1 },
