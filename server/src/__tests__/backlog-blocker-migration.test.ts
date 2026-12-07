@@ -35,6 +35,9 @@ describe("backlog blocker migration helpers", () => {
   it("does not treat a generic backlog blocker as a reminder", () => {
     expect(classifyBacklogBlocker({ title: "Prerequisito vero", assigneeUserId: null })).toBe("unclassified");
     expect(classifyBacklogBlocker({ title: "Migrazione schema 2026-12-05", assigneeUserId: null })).toBe("unclassified");
+    expect(classifyBacklogBlocker({ title: "Implementare promemoria automatici per email", assigneeUserId: null })).toBe("unclassified");
+    expect(classifyBacklogBlocker({ title: "Reminder service 2026-12-05 refactor", assigneeUserId: null })).toBe("unclassified");
+    expect(classifyBacklogBlocker({ title: "Promemoria automatici da implementare", assigneeUserId: null })).toBe("unclassified");
   });
 
   it("reads reminder date and time as Europe/Rome", () => {
@@ -121,7 +124,7 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
       { id: ids.blockedByBoth, companyId, identifier: `${prefix}-6`, issueNumber: 6, title: "Doppio blocco", status: "blocked", priority: "medium", assigneeAgentId: agentId },
       { id: ids.untouched, companyId, identifier: `${prefix}-7`, issueNumber: 7, title: "Bloccato da lavoro vero", status: "blocked", priority: "medium", assigneeAgentId: agentId },
       { id: ids.unowned, companyId, identifier: `${prefix}-8`, issueNumber: 8, title: "Senza agente", status: "blocked", priority: "medium" },
-      { id: ids.generic, companyId, identifier: `${prefix}-9`, issueNumber: 9, title: "Prerequisito vero", status: "backlog", priority: "medium" },
+      { id: ids.generic, companyId, identifier: `${prefix}-9`, issueNumber: 9, title: "Implementare promemoria automatici per email", status: "backlog", priority: "medium" },
       { id: ids.blockedByGeneric, companyId, identifier: `${prefix}-10`, issueNumber: 10, title: "Dipende da prerequisito", status: "blocked", priority: "medium", assigneeAgentId: agentId },
     ]);
     await db.insert(issueRelations).values([
