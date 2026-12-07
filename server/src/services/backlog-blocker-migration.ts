@@ -19,6 +19,9 @@ import { prepareIssueMonitorUpdate } from "./issue-monitors.js";
  * - A `blocked` task with no agent assignee whose only unresolved blockers are
  *   backlog reminders is skipped and reported: removing the relation would
  *   leave it blocked with nothing that can ever wake it.
+ * - Only identifiable reminders ("Promemoria ...") are converted. Any other
+ *   backlog blocker may be a real prerequisite: it is kept and reported as
+ *   `unclassified`.
  * - Human requests ("Per Jegor", user-assigned blockers) are only reported:
  *   they belong to the human-request migration (AGE-8326).
  * - Blocker tasks are never edited or cleaned up.
@@ -30,8 +33,15 @@ const CLOSED_STATUSES = ["done", "cancelled"] as const;
 const MONITOR_STATUSES = new Set(["in_progress", "in_review"]);
 const MIN_DELAY_MS = 2 * 60 * 1000;
 const HUMAN_REQUEST_TITLE = /\b(per\s+jegor|da\s+approvare)\b/i;
+const REMINDER_TITLE = /\b(promemoria|reminder)\b/i;
 
-export type BacklogBlockerClassification = "convert" | "human_request";
+/**
+ * - convert: an identifiable timed reminder ("Promemoria ...").
+ * - human_request: left to the human-request migration (AGE-8326).
+ * - unclassified: any other backlog blocker. It may be a real prerequisite, so
+ *   it is never removed; it is only reported for a human/lead decision.
+ */
+export type BacklogBlockerClassification = "convert" | "human_request" | "unclassified";
 
 export interface BacklogBlockerMigrationEntry {
   companyId: string;
@@ -61,6 +71,8 @@ export interface BacklogBlockerMigrationReport {
   entries: BacklogBlockerMigrationEntry[];
   plan: BacklogBlockerMigrationPlanItem[];
   humanRequests: BacklogBlockerMigrationEntry[];
+  /** Backlog blockers that are not identifiable reminders: never touched, only reported. */
+  unclassified: BacklogBlockerMigrationEntry[];
   /** Left untouched because no wake path exists after removal; needs an owner. */
   skipped: BacklogBlockerMigrationPlanItem[];
 }
@@ -71,7 +83,8 @@ export function classifyBacklogBlocker(blocker: {
 }): BacklogBlockerClassification {
   if (blocker.assigneeUserId) return "human_request";
   if (HUMAN_REQUEST_TITLE.test(blocker.title)) return "human_request";
-  return "convert";
+  if (REMINDER_TITLE.test(blocker.title)) return "convert";
+  return "unclassified";
 }
 
 const TITLE_DATE = /(\d{4})-(\d{2})-(\d{2})(?:\D{1,80}?\b(\d{1,2})[:.](\d{2})\b)?/;
@@ -258,6 +271,7 @@ export function backlogBlockerMigrationService(db: Db) {
     const now = options.now ?? new Date();
     const entries = await listEntries(options.companyId ?? null);
     const humanRequests = entries.filter((entry) => entry.classification === "human_request");
+    const unclassified = entries.filter((entry) => entry.classification === "unclassified");
     const convertibleByBlocked = new Map<string, string[]>();
     for (const entry of entries) {
       if (entry.classification !== "convert") continue;
@@ -332,6 +346,7 @@ export function backlogBlockerMigrationService(db: Db) {
       entries,
       plan,
       humanRequests,
+      unclassified,
       skipped,
     } satisfies BacklogBlockerMigrationReport;
   }

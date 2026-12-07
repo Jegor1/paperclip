@@ -24,6 +24,10 @@ Requisiti:
    Commento di sistema + riga activity `issue.backlog_blocker_migrated` con motivazione.
 5. R5 — Richieste a Jegor (blocker assegnato a utente, titolo «Per Jegor»/«Da approvare») solo elencate:
    le gestisce AGE-8326. I task blocker non si toccano.
+5b. R5b — Si convertono solo i promemoria riconoscibili (titolo con «Promemoria»/«Reminder»). Ogni altro
+   blocker in backlog può essere un prerequisito vero: relazione, stato, monitor e audit restano
+   invariati, anche a ogni `--apply`; compare nell'elenco `unclassified` di anteprima e report
+   (QA AGE-8331, secondo KO).
 6. R6 — Idempotente: la seconda esecuzione non cambia relazioni, monitor, commenti o audit.
 
 ## Clarify
