@@ -32,7 +32,7 @@ import {
   accessService,
 } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
-import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
+import { fetchCompanyQuotaHistory, fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { badRequest, forbidden } from "../errors.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -341,6 +341,14 @@ export function costRoutes(
     }
     const results = await fetchCompanyQuotaWindows(db, companyId, getActorInfo(req).actorId);
     res.json(results);
+  });
+
+  router.get("/companies/:companyId/costs/quota-history", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    res.json(await fetchCompanyQuotaHistory(db, companyId, getActorInfo(req).actorId));
   });
 
   router.get("/companies/:companyId/budgets/overview", async (req, res) => {
