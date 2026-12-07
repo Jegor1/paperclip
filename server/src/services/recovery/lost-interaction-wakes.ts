@@ -26,7 +26,7 @@ export async function reconcileLostInteractionWakes(
   wakeup: (input: LostInteractionWakeInput) => Promise<unknown>,
   now = new Date(),
 ) {
-  const result = { checked: 0, retried: 0, reassigned: 0, skipped: 0, failed: 0 };
+  const result = { checked: 0, retried: 0, reassigned: 0, skipped: 0, failed: 0, unresolved: 0 };
   for (let page = 0; page < MAX_PAGES; page += 1) {
   const candidates = await db
     .select({
@@ -68,6 +68,7 @@ export async function reconcileLostInteractionWakes(
         ))
         .limit(1);
       if (runSince.length > 0) { result.skipped += 1; continue; }
+      result.unresolved += 1;
 
       const prefix = `interaction-pending-retry:${row.id}:`;
       const attempts = await db
@@ -113,9 +114,26 @@ export async function reconcileLostInteractionWakes(
       result.reassigned += 1;
     } catch {
       result.failed += 1;
+      result.unresolved += 1;
     }
   }
     if (candidates.length < BATCH_LIMIT) break;
   }
   return result;
+}
+
+// Scadenza reale: la prima interazione pendente su un task in_review (grace dopo la creazione). Serve solo al riavvio.
+export async function earliestLostInteractionDeadline(db: Db): Promise<number | null> {
+  const rows = await db
+    .select({ createdAt: issueThreadInteractions.createdAt })
+    .from(issueThreadInteractions)
+    .innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId))
+    .where(and(
+      eq(issueThreadInteractions.status, "pending"),
+      isNotNull(issueThreadInteractions.addresseeAgentId),
+      eq(issues.status, "in_review"),
+    ))
+    .orderBy(issueThreadInteractions.createdAt)
+    .limit(1);
+  return rows[0] ? rows[0].createdAt.getTime() + LOST_INTERACTION_WAKE_GRACE_MS : null;
 }

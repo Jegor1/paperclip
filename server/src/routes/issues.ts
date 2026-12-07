@@ -1,3 +1,4 @@
+import { armLostInteractionRecoveryAfterCreate } from "../services/recovery/lost-interaction-deadline.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -17408,6 +17409,7 @@ export function issueRoutes(
             interaction.payload.toolAction !== undefined,
         })
       ) {
+        armLostInteractionRecoveryAfterCreate();
         void heartbeat
           .wakeup(interaction.addresseeAgentId, {
             source: "automation",
