@@ -233,6 +233,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       id: sourceIssueId,
       companyId,
       title: "Implement backend recovery",
+      description: "## Verifica\n- Il recupero del backend registra un esito verificabile nel task di prova.",
       status: "in_progress",
       priority: "medium",
       assigneeAgentId: coderId,
