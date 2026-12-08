@@ -11,6 +11,9 @@ import * as schema from "./schema/index.js";
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
 const DRIZZLE_MIGRATIONS_TABLE = "__drizzle_migrations";
 const MIGRATIONS_JOURNAL_JSON = fileURLToPath(new URL("./migrations/meta/_journal.json", import.meta.url));
+const LEGACY_MIGRATION_NAME_ALIASES: Readonly<Record<string, string>> = {
+  "0336_quota_window_observations.sql": "0419_quota_window_observations.sql",
+};
 
 function createUtilitySql(url: string) {
   return postgres(url, { max: 1, onnotice: () => {} });
@@ -950,7 +953,10 @@ async function loadAppliedMigrations(
 
   if (columnNames.has("name")) {
     const rows = await sql.unsafe<{ name: string }[]>(`SELECT name FROM ${qualifiedTable} ORDER BY id`);
-    return rows.map((row) => row.name).filter((name): name is string => Boolean(name));
+    return rows
+      .map((row) => row.name)
+      .filter((name): name is string => Boolean(name))
+      .map((name) => LEGACY_MIGRATION_NAME_ALIASES[name] ?? name);
   }
 
   if (columnNames.has("hash")) {
