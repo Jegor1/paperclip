@@ -1,10 +1,12 @@
 import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, type Db, type agents, type agentTaskSessions, type heartbeatRuns, type issues, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclipai/shared";
+import { parseObject } from "../../adapters/utils.js";
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { capSessionHandoffForCompactWake } from "../session-handoff-cap.js";
 import {
   describeSessionResetReason, shouldResetTaskSessionForWake, isCanonicalSessionIdForAdapter,
   normalizeResumeParamsForAdapter, normalizeSessionParams, requiresCanonicalSessionIds,
@@ -190,9 +192,22 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
+  const compactWake = parseObject(agent.adapterConfig).compactWake === true;
+  const wakePayload = parseObject(context.paperclipWake);
+  const continuation = parseObject(wakePayload.executionContinuation);
+  const continuationMessages = Array.isArray(continuation.messages) ? continuation.messages : [];
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
+    compact: compactWake
+      ? {
+          skipIds: [wakeCommentId,
+            ...(Array.isArray(wakePayload.commentIds) ? wakePayload.commentIds : []),
+            ...continuationMessages.slice(-2).map((message) => parseObject(message).id)]
+            .filter((id): id is string => typeof id === "string" && id.length > 0),
+          skipKinds: ["original_request"],
+        }
+      : undefined,
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??
@@ -295,8 +310,10 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
     continuationSummaryBody: continuationSummary?.body ?? null,
   });
   if (sessionCompaction.rotate) {
-    context.paperclipSessionHandoffMarkdown =
-      sessionCompaction.handoffMarkdown;
+    context.paperclipSessionHandoffMarkdown = capSessionHandoffForCompactWake(
+      sessionCompaction.handoffMarkdown,
+      compactWake,
+    );
     context.paperclipSessionRotationReason = sessionCompaction.reason;
     context.paperclipPreviousSessionId =
       previousSessionDisplayId ?? runtimeSessionIdForAdapter;
