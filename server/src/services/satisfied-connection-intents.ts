@@ -3,8 +3,8 @@ import { notifyChatConfirmationResolution } from "./chat-confirmation-notificati
 import { enqueueTerminalIssueInteractionChatPublications } from "./chat-interaction-publications.js";
 import { connectionManagementService } from "./connection-management.js";
 import { chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
-import { and, asc, eq, gt, inArray, isNull, or } from "drizzle-orm";
-import { approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolConnections, companyMemberships, connectionIntentDeliveries, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { approvals, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolConnections, companyMemberships, connectionIntentDeliveries, heartbeatRuns, issueApprovals, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { connectionIntentPayloadSchema } from "@paperclipai/shared";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { chatCredentialRotationId, connectionIntentService } from "./connection-intents.js";
@@ -120,10 +120,96 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
   return approval ? "approval" : null;
 }
 
+/** A successful provider turn proves that an earlier authentication request by
+ * this agent is obsolete. It does not grant access or claim a human decision. */
+export async function retireAiConnectionIntentsAfterSuccessfulRun(db: Db, runId: string): Promise<number> {
+  const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const provider = run?.usageJson && typeof run.usageJson === "object" && "provider" in run.usageJson
+    ? run.usageJson.provider : null;
+  if (run?.status !== "succeeded" || !run.finishedAt || typeof provider !== "string" || !provider || provider === "unknown") return 0;
+  const candidates = await db.select({ id: issueThreadInteractions.id, issueId: issueThreadInteractions.issueId })
+    .from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.kind, "connection_intent"),
+      eq(issueThreadInteractions.status, "pending"), lt(issueThreadInteractions.createdAt, run.createdAt),
+      sql`${issueThreadInteractions.payload}->>'purpose' = 'ai'`,
+      sql`${issueThreadInteractions.payload}->>'requestingAgentId' = ${run.agentId}`,
+      sql`${issueThreadInteractions.payload}->>'serviceSlug' = ${provider}`,
+    ));
+  let retiredCount = 0;
+  for (const candidate of candidates) {
+    const publications: ActivityPublication[] = [];
+    const retired = await db.transaction(async tx => {
+      const txDb = tx as unknown as Db;
+      const [intent] = await tx.select().from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.id, candidate.id), eq(issueThreadInteractions.companyId, run.companyId),
+        eq(issueThreadInteractions.issueId, candidate.issueId), eq(issueThreadInteractions.status, "pending"),
+      )).for("update");
+      if (!intent || intent.createdAt >= run.createdAt) return false;
+      const payload = connectionIntentPayloadSchema.safeParse(intent.payload);
+      if (!payload.success || payload.data.purpose !== "ai" || payload.data.requestingAgentId !== run.agentId
+        || payload.data.serviceSlug !== provider) return false;
+      await notifyIssueReviewState(tx, { companyId: run.companyId, issueId: intent.issueId });
+      await notifyChatConfirmationResolution(tx, intent);
+      const now = new Date();
+      const [row] = await tx.update(issueThreadInteractions).set({ status: "expired", resolvedAt: now, updatedAt: now,
+        result: { version: 1, outcome: "expired", reason: "The requesting agent completed a later run with this AI provider." },
+      }).where(and(eq(issueThreadInteractions.id, intent.id), eq(issueThreadInteractions.status, "pending"))).returning();
+      if (!row) return false;
+      const { issueThreadInteractionService } = await import("./issue-thread-interactions.js");
+      const interaction = await issueThreadInteractionService(txDb).getById(row.id);
+      if (interaction) await enqueueTerminalIssueInteractionChatPublications(txDb, interaction);
+      await logActivity(txDb, { companyId: run.companyId, actorType: "system", actorId: "connection-reconciliation",
+        action: "issue.thread_interaction_resolved", entityType: "issue", entityId: intent.issueId,
+        details: { interactionId: intent.id, interactionKind: "connection_intent", status: "expired",
+          resolutionSource: "successful_ai_run", runId: run.id, provider },
+      }, publications);
+      return true;
+    });
+    for (const publication of publications) publishActivity(publication);
+    if (retired) retiredCount += 1;
+  }
+  return retiredCount;
+}
+
 export function satisfiedConnectionIntentService(db: Db) {
   let afterId: string | null = null;
+  let afterAiId: string | null = null;
+  let nextAiSweepAt = 0;
   return {
     async sweepPending() {
+      if (Date.now() >= nextAiSweepAt) {
+        nextAiSweepAt = Date.now() + 60_000;
+        const aiCandidates = await db.select({ id: issueThreadInteractions.id, companyId: issueThreadInteractions.companyId,
+          createdAt: issueThreadInteractions.createdAt, payload: issueThreadInteractions.payload })
+          .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.kind, "connection_intent"),
+            eq(issueThreadInteractions.status, "pending"), sql`${issueThreadInteractions.payload}->>'purpose' = 'ai'`,
+            ...(afterAiId ? [gt(issueThreadInteractions.id, afterAiId)] : [])))
+          .orderBy(asc(issueThreadInteractions.id)).limit(50);
+        afterAiId = aiCandidates.length === 50 ? aiCandidates[49]!.id : null;
+        const groups = new Map<string, { companyId: string; agentId: string; provider: string; oldest: Date }>();
+        for (const candidate of aiCandidates) {
+          const payload = connectionIntentPayloadSchema.safeParse(candidate.payload);
+          if (!payload.success || payload.data.purpose !== "ai") continue;
+          const key = `${candidate.companyId}:${payload.data.requestingAgentId}:${payload.data.serviceSlug}`;
+          const current = groups.get(key);
+          if (!current || candidate.createdAt < current.oldest) groups.set(key, {
+            companyId: candidate.companyId, agentId: payload.data.requestingAgentId,
+            provider: payload.data.serviceSlug, oldest: candidate.createdAt,
+          });
+        }
+        for (const group of groups.values()) {
+          try {
+            const [successful] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, group.companyId), eq(heartbeatRuns.agentId, group.agentId),
+              eq(heartbeatRuns.status, "succeeded"), gt(heartbeatRuns.createdAt, group.oldest),
+              sql`${heartbeatRuns.usageJson}->>'provider' = ${group.provider}`,
+            )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+            if (successful) await retireAiConnectionIntentsAfterSuccessfulRun(db, successful.id);
+          } catch (error) {
+            logger.warn({ err: error, companyId: group.companyId, agentId: group.agentId }, "Could not reconcile historical AI connection requests");
+          }
+        }
+      }
       const candidates = await db.select({ id: issueThreadInteractions.id, issueId: issues.id, companyId: issues.companyId })
         .from(issueThreadInteractions).innerJoin(issues, and(
           eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, issueThreadInteractions.companyId),

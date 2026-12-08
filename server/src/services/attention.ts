@@ -1207,6 +1207,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const includeDismissed = options.includeDismissed === true;
       const now = serviceOptions.now?.() ?? Date.now();
       const collected: AttentionItem[] = [];
+      let companyAgentsPromise: Promise<AgentOrgRow[]> | null = null;
+      const companyAgents = () => companyAgentsPromise ??= db.select({
+        id: agents.id, companyId: agents.companyId, name: agents.name,
+        reportsTo: agents.reportsTo, status: agents.status,
+      }).from(agents).where(eq(agents.companyId, companyId));
+      const hasInvokableOwner = (agentId: string | null | undefined, rows: AgentOrgRow[]) =>
+        Boolean(agentId && evaluateAgentInvokability(rows.find(row => row.id === agentId), rows).invokable);
 
       const add = (item: AttentionItem) => {
         const dismissal = activeDismissalState(dismissals, item.dismissalKey, item.activityAt, now);
@@ -1320,16 +1327,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"
       );
       const companyAgentRows: AgentOrgRow[] = needsCompanyAgents
-        ? await db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            name: agents.name,
-            reportsTo: agents.reportsTo,
-            status: agents.status,
-          })
-          .from(agents)
-          .where(eq(agents.companyId, companyId))
+        ? await companyAgents()
         : [];
       const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
       const boardInteractionRows = interactionRows.filter((row) =>
@@ -1537,10 +1535,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         ),
         issueImageMap(db, companyId, recoveryRows.map((row) => row.sourceIssueId), readCondition),
       ]);
+      const recoveryAgentRows = recoveryRows.some(row => recoveryIssueMap.get(row.sourceIssueId)?.assigneeAgentId)
+        ? await companyAgents() : [];
 
       for (const recovery of recoveryRows) {
         const sourceIssue = recoveryIssueMap.get(recovery.sourceIssueId) ?? null;
         if (!sourceIssue) continue;
+        // The assigned agent already receives the source task and its active
+        // recovery action in inbox-lite. Keep the board for missing or idle
+        // owners, and for actions addressed to a specific human.
+        if (recovery.ownerType === "board" && !sourceIssue.assigneeUserId
+          && hasInvokableOwner(sourceIssue.assigneeAgentId, recoveryAgentRows)) continue;
         const recoveryIssue = recovery.recoveryIssueId ? recoveryIssueMap.get(recovery.recoveryIssueId) ?? null : null;
         const dedupKey = `recovery:${recovery.kind}:${recovery.sourceIssueId}:${recovery.cause}:${recovery.fingerprint}`;
         add(createItem({
@@ -1670,8 +1675,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
 
-      const blockedWorkCounts = await blockedWorkCountMap(db, companyId, [...terminalCandidates.keys()]);
-      for (const [terminalIssueId, candidate] of terminalCandidates) {
+      // A named agent on either end leaves this dependency in its assigned
+      // task chain; the blocked-task sweep can route an idle or unavailable
+      // terminal owner. Human-only verdicts still need board attention.
+      const boardTerminalCandidates = [...terminalCandidates].filter(([, candidate]) =>
+        candidate.terminalSummary.reviewPolicy === "human_only"
+        || !!candidate.terminalSummary.assigneeUserId
+        || !(candidate.terminalSummary.assigneeAgentId || candidate.issueSummary?.assigneeAgentId));
+      const blockedWorkCounts = await blockedWorkCountMap(db, companyId, boardTerminalCandidates.map(([id]) => id));
+      for (const [terminalIssueId, candidate] of boardTerminalCandidates) {
         const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;
         const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
         const dedupKey = `blocker:${terminalIssueId}`;

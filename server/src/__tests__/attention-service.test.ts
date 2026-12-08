@@ -1588,6 +1588,51 @@ describeEmbeddedPostgres("attention service", () => {
     expect(items[0]).toMatchObject({ sourceKind: "blocker_attention", whyNow: "Approve the exception" });
   });
 
+  it("keeps agent-owned recovery and terminal blockers in the agent's task path", async () => {
+    const { companyId, workerId } = await seedCompany("ATA");
+    const recoverySourceId = await insertIssue({ companyId, identifier: "ATA-1", title: "Agent recovery",
+      status: "blocked", assigneeAgentId: workerId });
+    const terminalId = await insertIssue({ companyId, identifier: "ATA-2", title: "Agent terminal blocker",
+      status: "todo", assigneeAgentId: workerId });
+    const blockedId = await insertIssue({ companyId, identifier: "ATA-3", title: "Waiting for agent blocker",
+      status: "blocked", assigneeAgentId: workerId });
+    const backlogId = await insertIssue({ companyId, identifier: "ATA-4", title: "Unassigned backlog blocker",
+      status: "backlog" });
+    const backlogBlockedId = await insertIssue({ companyId, identifier: "ATA-5", title: "Agent waiting on backlog",
+      status: "blocked", assigneeAgentId: workerId });
+    await db.insert(issueRelations).values({ companyId, issueId: terminalId, relatedIssueId: blockedId, type: "blocks" });
+    await db.insert(issueRelations).values({ companyId, issueId: backlogId, relatedIssueId: backlogBlockedId, type: "blocks" });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: recoverySourceId,
+      kind: "missing_disposition", status: "escalated", ownerType: "board", cause: "missing_disposition",
+      fingerprint: "agent-responsible", evidence: {}, nextAction: "Choose recovery disposition" });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(feed.items.find(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === recoverySourceId)).toBeUndefined();
+    expect(feed.items.find(item => item.sourceKind === "blocker_attention" && item.subject.id === terminalId)).toBeUndefined();
+    expect(feed.items.find(item => item.sourceKind === "blocker_attention" && item.subject.id === backlogId)).toBeUndefined();
+    const agentIssues = await db.select({ id: issues.id }).from(issues).where(eq(issues.assigneeAgentId, workerId));
+    expect(agentIssues.map(issue => issue.id)).toEqual(expect.arrayContaining([recoverySourceId, terminalId, backlogBlockedId]));
+  });
+
+  it("keeps board attention when the assigned agent is unavailable or the verdict is human-only", async () => {
+    const { companyId, workerId, errorAgentId } = await seedCompany("ATH");
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, workerId));
+    const pausedSourceId = await insertIssue({ companyId, identifier: "ATH-1", title: "Paused owner recovery",
+      status: "blocked", assigneeAgentId: workerId });
+    const humanReviewId = await insertIssue({ companyId, identifier: "ATH-2", title: "Human verdict",
+      status: "in_review", assigneeAgentId: errorAgentId, reviewPolicy: "human_only" });
+    const blockedId = await insertIssue({ companyId, identifier: "ATH-3", title: "Waiting",
+      status: "blocked" });
+    await db.insert(issueRelations).values({ companyId, issueId: humanReviewId, relatedIssueId: blockedId, type: "blocks" });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: pausedSourceId,
+      kind: "missing_disposition", status: "escalated", ownerType: "board", cause: "missing_disposition",
+      fingerprint: "paused-owner", evidence: {}, nextAction: "Choose recovery disposition" });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(feed.items.some(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === pausedSourceId)).toBe(true);
+    expect(feed.items.some(item => item.sourceKind === "blocker_attention" && item.subject.id === humanReviewId)).toBe(true);
+  });
+
   it("keeps legacy blocker attention visible for pre-rollout blocked issues", async () => {
     const { companyId } = await seedCompany("ATP");
     const issueId = await insertIssue({
