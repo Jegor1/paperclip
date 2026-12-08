@@ -11884,7 +11884,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       });
       const [action] = await db.insert(issueRecoveryActions).values({
         companyId: input.companyId, sourceIssueId: input.issueId, kind: "active_run_watchdog", status: "active",
-        ownerType: "board", cause: "uncertain_provider_action", fingerprint: sourceRunId,
+        // Agent-owned: a board-owned action is already skipped by the sweeper,
+        // so only a non-board hold reproduces the cancelled-run loop.
+        ownerType: "agent", ownerAgentId: input.agentId, cause: "uncertain_provider_action", fingerprint: sourceRunId,
         evidence: { runId: sourceRunId }, nextAction: "Inspect the run before continuing.",
       }).returning();
       expect(await getExecutionBlocker(db, input.companyId, input.issueId)).not.toBeNull();
