@@ -1814,7 +1814,7 @@ async function startServerWithDatabaseTeardown(
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
         startLostInteractionRecovery({
           run: () => runLostInteractionWakeReconciliation(db, heartbeat, "deadline"),
-          restoreDeadline: () => earliestLostInteractionDeadline(db),
+          restoreDeadline: (onlyAfter) => earliestLostInteractionDeadline(db, onlyAfter),
         });
         if (
           promotion.promoted > 0 ||
