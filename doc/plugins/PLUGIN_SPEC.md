@@ -433,7 +433,7 @@ Tool names are automatically namespaced by plugin ID at runtime (e.g. `linear:se
 
 When an agent invokes a plugin tool during a run, the host routes the call to the plugin worker via a `executeTool` RPC method:
 
-- `executeTool(input)` — receives tool name, parsed parameters, and run context (agent ID, run ID, company ID, project ID)
+- `executeTool(input)` — receives tool name, parsed parameters, and run context (agent ID, run ID, company ID, and the task's project ID when present)
 
 The worker executes the tool logic and returns a typed result. The host enforces capability gates — a plugin must declare `agent.tools.register` to contribute tools, and individual tools may require additional capabilities (e.g. `http.outbound` for tools that call external APIs).
 
@@ -645,7 +645,7 @@ The host provides:
 
 - tool name (without plugin namespace prefix)
 - parsed parameters matching the tool's declared schema
-- run context: agent ID, run ID, company ID, project ID
+- run context: agent ID, run ID, company ID, and project ID (null when the task has no project)
 
 The worker executes the tool and returns a typed result (string content, structured data, or error).
 

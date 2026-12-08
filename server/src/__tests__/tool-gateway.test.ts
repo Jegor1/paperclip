@@ -6083,7 +6083,7 @@ rl.on("line", (line) => {
     }).returning();
     const executeTool = vi.fn(async (tool: string) => ({
       pluginId: "demo-plugin",
-      toolName: tool.split(":")[1],
+      toolName: tool.split(":")[1]!,
       result: { content: "plugin ok" },
     }));
     const dispatcher: PluginToolDispatcher = {
