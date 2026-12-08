@@ -1662,14 +1662,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
     }
+    const reviewerAgentId = ctx.agentId;
     if (ctx.companyId === EVALUATION_REGISTER_COMPANY_ID
       && ctx.actorType === "agent"
-      && ctx.agentId
+      && reviewerAgentId
       && ctx.providerType === "paperclip_plugin"
       && ctx.toolName.startsWith(EVALUATION_REGISTER_TOOL_PREFIX)) {
-      const [agent] = await cachedRead(cache, `evaluation-register-reviewer:${ctx.companyId}:${ctx.agentId}`, async () =>
+      const [agent] = await cachedRead(cache, `evaluation-register-reviewer:${ctx.companyId}:${reviewerAgentId}`, async () =>
         db.select({ name: agents.name, role: agents.role }).from(agents)
-          .where(and(eq(agents.companyId, ctx.companyId), eq(agents.id, ctx.agentId))));
+          .where(and(eq(agents.companyId, ctx.companyId), eq(agents.id, reviewerAgentId))));
       if (agent && isEvaluationRegisterReviewer(agent)) {
         return decision("allow", "allow_explicit_grant", "Evaluation register access allowed for reviewer role.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
       }
