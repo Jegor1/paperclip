@@ -41,6 +41,9 @@ const mockHeartbeatService = vi.hoisted(() => ({
 }));
 
 const mockObserveCrossIssueInfluence = vi.hoisted(() => vi.fn(async () => null));
+const mockAccessDecide = vi.hoisted(() => vi.fn(async (input: { action?: string }) => ({
+  allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed by test grant.",
+})));
 
 vi.mock("../services/cross-issue-influence-limit.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../services/cross-issue-influence-limit.js")>(),
@@ -53,12 +56,7 @@ vi.mock("../services/index.js", () => ({
   }),
   accessService: () => ({
     canUser: vi.fn(async () => true),
-    decide: vi.fn(async (input: { action?: string }) => ({
-      allowed: true,
-      action: input.action,
-      reason: "allow_explicit_grant",
-      explanation: "Allowed by test grant.",
-    })),
+    decide: mockAccessDecide,
     hasPermission: vi.fn(async () => true),
   }),
   agentService: () => ({
@@ -276,6 +274,11 @@ describe("issue assignee invokability guard", () => {
 
 describe("agent delegation cycle guard", () => {
   beforeEach(() => {
+    mockAccessDecide.mockReset().mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action !== "tasks:break_delegation_cycle", action: input.action,
+      reason: input.action === "tasks:break_delegation_cycle" ? "deny_missing_grant" : "allow_explicit_grant",
+      explanation: input.action === "tasks:break_delegation_cycle" ? "Missing grant" : "Allowed",
+    }));
     mockIssueService.getById.mockReset();
     mockIssueService.findOpenAncestorCreatedByAgent.mockReset();
     mockIssueService.findOpenAncestorCreatedByAgent.mockResolvedValue(null);
@@ -307,6 +310,30 @@ describe("agent delegation cycle guard", () => {
     expect(res.body.details).toMatchObject({ code: "delegation_cycle" });
     expect(mockIssueService.createChild).not.toHaveBeenCalled();
     expect(mockIssueService.findOpenAncestorCreatedByAgent).toHaveBeenCalledWith(parent.id, IDLE_AGENT_ID);
+  });
+
+  it("allows an explicit scoped grant to break the delegation cycle", async () => {
+    const parent = makeIssue();
+    mockIssueService.getById.mockResolvedValue(parent);
+    mockIssueService.findOpenAncestorCreatedByAgent.mockResolvedValue({
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", identifier: "PAP-100", status: "in_progress",
+    });
+    mockIssueService.createChild.mockResolvedValue({
+      issue: makeIssue({ id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", parentId: parent.id, assigneeAgentId: IDLE_AGENT_ID }),
+      parentBlockerAdded: false,
+    });
+    mockAccessDecide.mockImplementation(async (input: { action?: string }) => ({
+      allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed",
+    }));
+
+    const res = await request(createApp(agentActor())).post(`/api/issues/${parent.id}/children`)
+      .send({ title: "Authorized return", description: "Deliberate", assigneeAgentId: IDLE_AGENT_ID });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "tasks:break_delegation_cycle",
+      scope: expect.objectContaining({ issueId: parent.id, targetAgentId: IDLE_AGENT_ID }),
+    }));
   });
 
   it("allows the same child when no open ancestor was created by the assignee", async () => {
