@@ -1012,8 +1012,7 @@ export function heartbeatService(
       if (!run) return null;
       const agent = await getAgent(run.agentId);
       if (!agent || agent.companyId !== run.companyId) return null;
-      const result = await scheduleBoundedRetryForRun(run, agent);
-      return result.outcome === "scheduled" ? result.run : null;
+      return scheduleBoundedRetryForRun(run, agent);
     },
     // Mirrors scheduleBoundedRetryForRun's transient budget check: a failed
     // or interrupted run that has already consumed every bounded transient
@@ -1665,7 +1664,7 @@ export function heartbeatService(
   }
 
   async function sweepStaleIssueLocks() {
-    return recovery.sweepStaleIssueLocks();
+    return recovery.sweepStaleIssueLocks({ issueCreatedAtGte: await getWorktreeExecutionCutoff() });
   }
 
   function issueIdFromRunContext(contextSnapshot: unknown) {

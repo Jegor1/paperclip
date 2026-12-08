@@ -480,17 +480,46 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
       return queued!;
     });
 
-    const recovery = recoveryService(db, { enqueueWakeup });
+    const recovery = recoveryService(db, {
+      enqueueWakeup,
+      scheduleRecoveryRetry: async () => ({ outcome: "not_scheduled", errorCode: "issue_execution_lock_changed" }),
+      transientRetryBudgetSpent: () => false,
+    });
     const first = await recovery.sweepStaleIssueLocks();
     expect(first).toMatchObject({ cleared: 1, terminalizedRunIds: [runningRunId] });
     expect(enqueueWakeup).toHaveBeenCalledOnce();
     expect(enqueueWakeup).toHaveBeenCalledWith(agentId, expect.objectContaining({
       reason: "issue_continuation_needed",
-      contextSnapshot: expect.objectContaining({ retryOfRunId: runningRunId }),
+      contextSnapshot: expect.objectContaining({
+        retryOfRunId: runningRunId,
+        executionRetryAccounting: expect.objectContaining({ failureRetries: 1 }),
+      }),
     }));
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId)))[0]?.status).toBe("interrupted");
     await recovery.sweepStaleIssueLocks();
     expect(enqueueWakeup).toHaveBeenCalledOnce();
+  });
+
+  it("AGE-8770 keeps pre-cutoff worktree issues out of the stale-lock sweep", async () => {
+    const { companyId, agentId, runningRunId } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Older worktree issue",
+      status: "in_progress", priority: "high", assigneeAgentId: agentId,
+      checkoutRunId: runningRunId, executionRunId: runningRunId,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy", processPid: 2_000_000_000,
+      contextSnapshot: { issueId },
+    }).where(eq(heartbeatRuns.id, runningRunId));
+    const enqueueWakeup = vi.fn(async () => null);
+    const result = await recoveryService(db, { enqueueWakeup }).sweepStaleIssueLocks({
+      issueCreatedAtGte: new Date("2026-02-01T00:00:00.000Z"),
+    });
+    expect(result).toMatchObject({ cleared: 0, terminalizedRunIds: [] });
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runningRunId)))[0]?.status).toBe("running");
   });
 
   it.each(["in_progress", "done"])("preserves a live legacy controller lease when the issue is %s", async (status) => {

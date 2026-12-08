@@ -25,5 +25,10 @@ Requisiti:
   i casi residui e storici, senza cambiare il drain.
 - AGE-8750 riguarda le automazioni e i blocchi della riconciliazione: qui si
   modificano solo le wake dei task assegnati e i log dello sweep.
+- La nuova wake dopo un retry rifiutato è ammessa solo quando il lock del giro
+  interrotto è cambiato; outbox, handoff, gate del task e altri rifiuti restano
+  proprietari del successore. La wake conserva il budget dei retry già speso.
+- La passata mirata dopo un orfano conserva il cutoff del worktree e non avvia
+  il settlement delle conversazioni esterne. I suoi skip sono loggati per motivo.
 - Il controllo in produzione richiede il rilascio del fork e l'osservazione di
   AGE-6734, AGE-6764, AGE-6749, AGE-5803, AGE-6766 e AGE-6760.
