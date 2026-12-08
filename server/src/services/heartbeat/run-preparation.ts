@@ -2627,8 +2627,13 @@ export async function buildPaperclipWakePayload(input: {
   const recoveryEvidence = parseObject(recoveryAction?.evidence);
   // A restored task resumes its deliverable, not the completed repair. A
   // referenced settled/missing action must not fall back to a stale cause.
+  // AGE-8770: the agent that reconciles its own interrupted run needs the
+  // instruction recorded on the (already resolved) hold in its wake.
+  const agentReconciliationTurn =
+    input.contextSnapshot.source === "execution.reconciled" &&
+    Boolean(recoveryEvidence.automaticReconciliation);
   const recoveryStillActive = recoveryAction
-    ? ["active", "escalated"].includes(recoveryAction.status)
+    ? ["active", "escalated"].includes(recoveryAction.status) || agentReconciliationTurn
     : !recoveryActionId && Boolean(recoveryCause);
   const originalAssigneeId =
     recoveryAction?.returnOwnerAgentId ??

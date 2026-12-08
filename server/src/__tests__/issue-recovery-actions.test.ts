@@ -1131,10 +1131,16 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const result = await recovery.reconcileStrandedAssignedIssues();
 
     expect(result.operatorCancelExempted).toBe(0);
-    expect(result.escalated).toBe(1);
+    // AGE-8770: the assigned agent reconciles the held run; the continuation
+    // worker (not this sweep) delivers the single fresh turn.
+    expect(result.escalated).toBe(0);
+    expect(result.continuationRequeued).toBe(1);
     expect(enqueueWakeup).not.toHaveBeenCalled();
     expect(await db.select().from(issueRecoveryActions)).toEqual([expect.objectContaining({
       cause: "legacy_execution_requires_reconciliation", ownerType: "board", returnOwnerAgentId: coderId,
+      status: "resolved", outcome: "restored",
+      evidence: expect.objectContaining({ continuationDelivery: "pending",
+        automaticReconciliation: expect.objectContaining({ policy: "agent_verify_v1", attempt: 1 }) }),
     })]);
   });
 
@@ -1173,20 +1179,23 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       });
     }
 
-    it("creates one durable board action on the first pass and does not rewrite or recount on the second", async () => {
+    it("hands the run to its agent on the first pass and does not rewrite or recount on the second", async () => {
       const { companyId, coderId, sourceIssueId } = await seedCompany();
       const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
       const enqueueWakeup = vi.fn(async () => null);
       const recovery = recoveryService(db, { enqueueWakeup });
 
       const first = await recovery.reconcileStrandedAssignedIssues();
-      expect(first.escalated).toBe(1);
+      expect(first.escalated).toBe(0);
+      expect(first.continuationRequeued).toBe(1);
       const actions = await db.select().from(issueRecoveryActions);
-      expect(actions).toEqual([expect.objectContaining({ ownerType: "board", fingerprint: `legacy-execution:${runId}` })]);
+      expect(actions).toEqual([expect.objectContaining({ ownerType: "board", fingerprint: `legacy-execution:${runId}`,
+        status: "resolved", outcome: "restored" })]);
       const [runAfterFirst] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
 
       const second = await recovery.reconcileStrandedAssignedIssues();
       expect(second.escalated).toBe(0);
+      expect(second.continuationRequeued).toBe(0);
       expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
       const [runAfterSecond] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(runAfterSecond?.executionStatusDeliveryId).toBe(runAfterFirst?.executionStatusDeliveryId);

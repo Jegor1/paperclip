@@ -1,0 +1,205 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  activityLog,
+  agents,
+  agentWakeupRequests,
+  companies,
+  costEvents,
+  environmentLeases,
+  createDb,
+  heartbeatRunEvents,
+  heartbeatRuns,
+  issueComments,
+  issueRecoveryActions,
+  issueRelations,
+  issues,
+} from "@paperclipai/db";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+
+const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
+vi.mock("../telemetry.ts", () => ({ getTelemetryClient: () => mockTelemetryClient }));
+
+import { heartbeatService } from "../services/heartbeat.ts";
+import { deliverReconciledExecutions, validateExecutionReconciliation } from "../services/execution-recovery-resolution.js";
+import { MAX_AUTOMATIC_LEGACY_RECONCILIATIONS } from "../services/legacy-hold-agent-reconciliation.js";
+
+const external = resolveExternalTestDatabaseUrl("PAPERCLIP_STALE_LOCK_TEST_DATABASE_URL");
+const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+if (!embeddedPostgresSupport.supported) console.warn(`Skipping: ${embeddedPostgresSupport.reason ?? "unsupported"}`);
+
+describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent", () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    if (!external) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-legacy-hold-agent-");
+    db = createDb(external ?? tempDb!.connectionString);
+  }, 20_000);
+
+  /** The delivered wake starts a real queued run; wait until it has finished failing (no adapter here). */
+  async function settleRuns() {
+    for (let i = 0; i < 100; i += 1) {
+      const live = (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns))
+        .filter(run => run.status === "queued" || run.status === "running");
+      if (!live.length) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+
+  afterEach(async () => {
+    await settleRuns();
+    await new Promise(resolve => setTimeout(resolve, 500));
+    await db.execute(sql`truncate table companies cascade`);
+  });
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await tempDb?.cleanup();
+  });
+
+  /** Production shape (8/12): interrupted/orphaned_running_run, legacy, no locks, no successor. */
+  async function seedProductionShape(agentStatus = "active") {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const oldRunId = randomUUID();
+    const finished = new Date(Date.now() - 4 * 24 * 3_600_000);
+    await db.insert(companies).values({
+      id: companyId, name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Coder", role: "engineer", status: agentStatus,
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Stuck after restart", status: "in_progress", priority: "high",
+      assigneeAgentId: agentId, checkoutRunId: null, executionRunId: null,
+      createdAt: new Date(Date.now() - 10 * 24 * 3_600_000),
+    });
+    await db.insert(heartbeatRuns).values({
+      id: oldRunId, companyId, agentId, invocationSource: "on_demand", status: "interrupted",
+      runtimeMode: "legacy", error: "Process lost -- server may have restarted", errorCode: "orphaned_running_run",
+      startedAt: new Date(finished.getTime() - 60_000), finishedAt: finished,
+      contextSnapshot: { issueId }, issueId, scopeKind: "issue", responsibleUserId: "local-board",
+    });
+    return { companyId, agentId, issueId, oldRunId };
+  }
+
+  async function successorsOf(runId: string) {
+    return (await db.select().from(heartbeatRuns))
+      .filter(run => (run.contextSnapshot as Record<string, unknown> | null)?.previousRunId === runId);
+  }
+  async function holds(issueId: string) {
+    return db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+  }
+
+  it("first pass hands the run to its agent with a reconciliation context, the second pass does nothing", async () => {
+    const { agentId, issueId, oldRunId } = await seedProductionShape();
+    const heartbeat = heartbeatService(db);
+
+    const first = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await settleRuns();
+    const afterFirst = await successorsOf(oldRunId);
+    const diag = JSON.stringify({ first, holds: (await holds(issueId)).map(h => ({ status: h.status, outcome: h.outcome, ownerType: h.ownerType })),
+      runs: afterFirst.map(run => ({ status: run.status, agent: run.agentId === agentId })) });
+    expect(afterFirst, diag).toHaveLength(1);
+    expect(afterFirst[0]!.agentId).toBe(agentId);
+    expect(afterFirst[0]!.retryOfRunId).toBe(oldRunId);
+    const ctx = afterFirst[0]!.contextSnapshot as Record<string, unknown>;
+    expect(ctx.source).toBe("execution.reconciled");
+    expect(ctx.forceFreshSession).toBe(true);
+    expect(first.continuationRequeued, diag).toBe(1);
+    expect(first.issueIds, diag).toEqual([issueId]);
+
+    const [hold] = await holds(issueId);
+    expect(hold!.status).toBe("resolved");
+    expect(hold!.outcome).toBe("restored");
+    expect(hold!.nextAction).toContain(oldRunId);
+    expect(hold!.nextAction).toContain("verify what is already done");
+    expect((hold!.evidence.automaticReconciliation as { attempt: number }).attempt).toBe(1);
+    expect(ctx.recoveryActionId).toBe(hold!.id);
+    const activity = await db.select().from(activityLog).where(and(
+      eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.execution_reconciliation_delegated")));
+    expect(activity).toHaveLength(1);
+
+    const second = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect(await successorsOf(oldRunId), JSON.stringify({ second })).toHaveLength(1);
+    expect(await holds(issueId)).toHaveLength(1);
+    const wakes = (await db.select().from(agentWakeupRequests))
+      .filter(w => w.idempotencyKey?.startsWith("execution-reconciliation:"));
+    expect(wakes, JSON.stringify({ second })).toHaveLength(1);
+  });
+
+  it("stops after the reconciliation budget and escalates as before", async () => {
+    const { agentId, issueId, oldRunId } = await seedProductionShape();
+    const heartbeat = heartbeatService(db);
+    let source = oldRunId;
+    const results: unknown[] = [];
+    for (let attempt = 1; attempt <= MAX_AUTOMATIC_LEGACY_RECONCILIATIONS; attempt += 1) {
+      results.push(await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true }));
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      await settleRuns();
+      const [next] = await successorsOf(source);
+      let why = "n/a";
+      if (!next) {
+        const last = (await db.select().from(heartbeatRuns)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;
+        try { await validateExecutionReconciliation({ db, companyId: last.companyId, issueId, agentId, sourceRunId: last.id,
+          decision: { runId: last.id, providerStopped: true, actionOutcome: "mixed", outcomeEvidence: "x".repeat(30) } }); why = "valid"; }
+        catch (e) { why = String((e as Error).message).slice(0, 300); }
+      }
+      const dump = JSON.stringify({ why, attempt, results: results.slice(-1),
+        runs: (await db.select().from(heartbeatRuns)).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+          .map(r => ({ id: r.id.slice(0, 8), status: r.status, code: r.errorCode, retryOf: r.retryOfRunId?.slice(0, 8), prev: String((r.contextSnapshot as Record<string, unknown>)?.previousRunId ?? "").slice(0, 8), mode: r.runtimeMode })),
+        holds: (await holds(issueId)).map(h => ({ run: String(h.evidence.runId).slice(0, 8), status: h.status, auto: Boolean(h.evidence.automaticReconciliation) })),
+        issue: (await db.select({ s: issues.status, e: issues.executionRunId, c: issues.checkoutRunId }).from(issues).where(eq(issues.id, issueId))),
+        wakes: (await db.select({ s: agentWakeupRequests.status, k: agentWakeupRequests.idempotencyKey, r: agentWakeupRequests.reason }).from(agentWakeupRequests)) });
+      expect(next, dump).toBeTruthy();
+      // The successor is lost to another restart: same production shape again
+      // (an orphaned run has already had its execution environment released).
+      await db.update(environmentLeases).set({ releasedAt: new Date() }).where(eq(environmentLeases.heartbeatRunId, next!.id));
+      await db.update(heartbeatRuns).set({
+        status: "interrupted", errorCode: "orphaned_running_run", error: "Process lost -- server may have restarted",
+        finishedAt: new Date(Date.now() - 3_600_000), runtimeMode: "legacy", resultJson: null, processPid: null,
+      }).where(eq(heartbeatRuns.id, next!.id));
+      await db.update(agentWakeupRequests).set({ status: "failed" }).where(eq(agentWakeupRequests.agentId, agentId));
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null, executionLockedAt: null, status: "in_progress" })
+        .where(eq(issues.id, issueId));
+      source = next!.id;
+    }
+    const beyond = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const diag = JSON.stringify({ beyond, holds: (await holds(issueId)).map(h => ({ status: h.status, owner: h.ownerType, auto: Boolean(h.evidence.automaticReconciliation) })) });
+    expect(await successorsOf(source), diag).toHaveLength(0);
+    expect(beyond.escalated, diag).toBe(1);
+    const all = await holds(issueId);
+    expect(all, diag).toHaveLength(MAX_AUTOMATIC_LEGACY_RECONCILIATIONS + 1);
+    const latest = all.find(h => h.evidence.runId === source)!;
+    expect(latest.status, diag).toBe("active");
+    expect(latest.ownerType).toBe("board");
+    expect(latest.evidence.executionReconciliation).toBeUndefined();
+  });
+
+  it("keeps the hold and wakes nobody when the assignee is not invokable", async () => {
+    const { issueId, oldRunId } = await seedProductionShape("paused");
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const diag = JSON.stringify({ result, holds: (await holds(issueId)).map(h => ({ status: h.status, auto: Boolean(h.evidence.automaticReconciliation) })) });
+    expect(await successorsOf(oldRunId), diag).toHaveLength(0);
+    expect((await holds(issueId)).filter(h => h.evidence.automaticReconciliation), diag).toHaveLength(0);
+    expect((await db.select().from(agentWakeupRequests)).filter(w => w.idempotencyKey?.startsWith("execution-reconciliation:")), diag).toHaveLength(0);
+    expect(result.continuationRequeued, diag).toBe(0);
+  });
+});

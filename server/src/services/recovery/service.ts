@@ -127,6 +127,7 @@ import {
   legacyReconciliationRunFields,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
+import { reconcileLegacyHoldWithAgent } from "../legacy-hold-agent-reconciliation.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
@@ -5016,6 +5017,43 @@ export function recoveryService(
       if (await hasPendingWakeInteraction(issue.companyId, issue.id)) {
         result.skipped += 1;
         continue;
+      }
+
+      // AGE-8770: an interrupted legacy run is reconciled by its assigned agent,
+      // not parked until the board does it. The agent verifies recorded work and
+      // continues in a fresh turn; the hold is closed here so later passes do not
+      // wake again. Bounded per run chain; beyond it the board hold/escalation below applies.
+      if (
+        issue.status !== "in_review" &&
+        latestRun?.agentId === agentId &&
+        ["failed", "timed_out", "interrupted", "cancelled"].includes(latestRun.status) &&
+        !isOperatorCancelledRun(latestRun, agentId) &&
+        (
+          await readChatControlRecoveryStop(db, {
+            companyId: issue.companyId,
+            issueId: issue.id,
+            agentId,
+            sourceRunId: latestRun.id,
+          })
+        ).kind === "clear" &&
+        !(await isInvocationBudgetBlocked(issue, agentId)) &&
+        !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc))
+      ) {
+        const reconciliation = await reconcileLegacyHoldWithAgent(db, {
+          companyId: issue.companyId,
+          issueId: issue.id,
+          agentId,
+          sourceRunId: latestRun.id,
+        });
+        if (reconciliation === "reconciled") {
+          result.continuationRequeued += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+        if (reconciliation === "already_reconciled") {
+          result.skipped += 1;
+          continue;
+        }
       }
 
       // A board-owned recovery action is already the durable, human-owned
