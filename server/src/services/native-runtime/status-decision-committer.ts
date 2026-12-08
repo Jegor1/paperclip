@@ -65,7 +65,11 @@ import {
   isExternalChatWaitAuthorizationContention,
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
-import { issueService } from "../issues.js";
+import {
+  executeIssuePostCommitActions,
+  issueService,
+  type IssuePostCommitAction,
+} from "../issues.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -1636,6 +1640,7 @@ export async function commitNativeStatusDecision(input: {
     throw new Error("native_provider_failure_owner_required");
   }
   const publications: ActivityPublication[] = [];
+  const postCommitIssueActions: IssuePostCommitAction[] = [];
   const terminalRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
   const committed = await input.db.transaction(async (tx) => {
     const retiredReview = input.requireReassessmentSource?.retiredAutomaticReview;
@@ -2225,6 +2230,7 @@ export async function commitNativeStatusDecision(input: {
         },
         tx,
         publications,
+        postCommitIssueActions,
       );
       if (!projected) throw new NativeStatusRaceError();
       updated = projected;
@@ -2449,5 +2455,6 @@ export async function commitNativeStatusDecision(input: {
   for (const publication of publications) publishActivity(publication);
   for (const terminalRun of terminalRunsToEmit)
     await emitAgentTaskRun(input.db, terminalRun);
+  await executeIssuePostCommitActions(input.db, postCommitIssueActions);
   return committed;
 }
