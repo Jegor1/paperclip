@@ -89,13 +89,15 @@ nella cronologia della shell e con `log_statement` nei log.
 
 ## API e UI (AGE-5951)
 
-Il server legge la Verifica da `verifica.issue_verifiche` e la scrive solo con la connessione esclusiva, aperta
-all'avvio dal file indicato in `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` (`server/src/services/verifica-store.ts`).
+Il server legge la Verifica da `verifica.issue_verifiche` con la connessione ordinaria e invia le scritture
+al demone locale tramite il socket Unix `PAPERCLIP_CREA_TASK_SOCKET` (`server/src/services/verifica-store.ts`).
+Il server non legge il file URL né apre la connessione `paperclip_crea_task`; il demone gira come utente dedicato,
+legge il file `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` e usa la connessione esclusiva.
 Nessuna rotta accetta un URL, un ruolo o un attore dal corpo: l'attore è sempre quello autenticato (`req.actor`).
-Senza il file il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la tabella, se
-c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il server senza il file non parte.
+Senza il socket il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la tabella, se
+c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il server senza il socket non parte.
 
-Con il file (o con `obbligatoria`) ogni prima scrittura è obbligatoria: la riga si scrive con la connessione
+Con il socket (o con `obbligatoria`) ogni prima scrittura è obbligatoria: la riga si scrive con la connessione
 esclusiva prima del commit del task, e se la connessione manca o fallisce (password scaduta, rete) la richiesta
 riceve **503** (`verifica_scrittura_fallita`, `verifica_scrittura_non_configurata`) e il task non nasce né cambia.
 Non c'è mai un 201/200 senza la riga autorevole. Le due connessioni però non condividono il commit: se dopo la
@@ -139,22 +141,19 @@ la descrizione. Adesso:
 
 ### Prima di accendere la scrittura esclusiva (blocca il rilascio)
 
-La sezione «La credenziale di crea-task» vale anche per il server: il file di
-`PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` non deve essere leggibile dall'utente con cui girano gli agenti. Oggi
-server e agenti girano tutti come `agenzia`, quindi **non** basta mettere il file in `~agenzia`. Serve una di
-queste due cose, da decidere con IT:
+Per la scelta C di AGE-8734 il demone deve partire tramite socket activation di systemd: l'unità `.socket`
+fornisce un solo descrittore (`LISTEN_FDS=1`) al processo `server/dist/verifica-writer-daemon.js`. Il file URL
+deve essere del solo utente del demone, regolare (non symlink) e `0400` o `0600`; il demone rifiuta l'utente
+degli agenti. La configurazione del server contiene solo `PAPERCLIP_CREA_TASK_SOCKET` (percorso assoluto) e
+`PAPERCLIP_VERIFICA_SEPARATA=obbligatoria`. Se il vecchio `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` è ancora
+nell'ambiente del server, il server rifiuta l'avvio. Il demone accetta soltanto `POST /v1/insert` e
+`POST /v1/update-approved` sul descrittore Unix, con richieste limitate a 1 MiB e timeout di 5 secondi.
 
-1. il server Paperclip con un utente suo (gli agenti lanciati con `agenzia`), e il file `0400` di quell'utente,
-   per esempio con `LoadCredential=` di systemd;
-2. un servizio crea-task separato (altra macchina o container con il segreto di root) che implementa
-   `VerificaWriter` via HTTP autenticato; nel server cambia solo `configureVerificaWriterFromEnv`.
-
-Il server lo controlla all'avvio (`assertCredentialIsolated`): con il file configurato non parte se gira con
-l'utente degli agenti (`PAPERCLIP_AGENTI_UTENTE`, di norma `agenzia`) o se il file non è suo e solo suo (0400/0600).
-Nel rilascio va messo anche `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria`, così senza il file il server non parte.
-
-Finché non c'è, il server gira senza il file: valgono la regola della descrizione e il 403 con KO, e la tabella
-resta quella copiata dalla migrazione.
+**Confine da rivedere con Sicurezza prima del rilascio:** server e agenti oggi condividono l'UID `agenzia`.
+Un socket accessibile al server tramite permessi Unix è accessibile anche a un agente con lo stesso UID.
+Il file URL resta isolato, ma i permessi del socket da soli non autorizzano le due operazioni. Il revisore
+deve approvare un controllo aggiuntivo o indicare una separazione degli UID; fino ad allora non attivare il
+demone in produzione. Lo script root e l'unità systemd sono nel task IT separato.
 
 ### Registro del merito
 
