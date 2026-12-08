@@ -1769,6 +1769,27 @@ async function startServerWithDatabaseTeardown(
             "startup session-goal recovery resumed durable agent goals",
           );
         }
+        const aiConnectionRestored = await heartbeat.reconcileAiConnectionBlockedIssues().catch((err: unknown) => {
+          logger.error({ err }, "startup AI-connection recovery failed");
+          return null;
+        });
+        if (aiConnectionRestored && aiConnectionRestored.restored > 0) {
+          logger.warn({ ...aiConnectionRestored }, "startup recovery restarted tasks blocked by an unavailable AI connection");
+        }
+        const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
+          logger.error({ err }, "startup escalation recovery failed");
+          return null;
+        });
+        if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
+          logger.warn({ ...escalationRestored }, "startup recovery restarted tasks blocked by a board escalation");
+        }
+        const gapsHandled = await heartbeat.reconcileRecoveryGaps().catch((err: unknown) => {
+          logger.error({ err }, "startup recovery-gaps pass failed");
+          return null;
+        });
+        if (gapsHandled && (gapsHandled.released > 0 || gapsHandled.escalated > 0 || gapsHandled.owned > 0 || gapsHandled.reowned > 0 || gapsHandled.closed > 0)) {
+          logger.warn({ ...gapsHandled }, "startup recovery closed gaps in internal recovery");
+        }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
         if (
           promotion.promoted > 0 ||
@@ -2073,6 +2094,27 @@ async function startServerWithDatabaseTeardown(
             .then(() => heartbeat.promoteDueScheduledRetries())
             .then(async (promotion) => {
               await heartbeat.resumeQueuedRuns();
+              const aiConnectionRestored = await heartbeat.reconcileAiConnectionBlockedIssues().catch((err: unknown) => {
+                logger.error({ err }, "periodic AI-connection recovery failed");
+                return null;
+              });
+              if (aiConnectionRestored && aiConnectionRestored.restored > 0) {
+                logger.warn({ ...aiConnectionRestored }, "periodic recovery restarted tasks blocked by an unavailable AI connection");
+              }
+              const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
+                logger.error({ err }, "periodic escalation recovery failed");
+                return null;
+              });
+              if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
+                logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
+              }
+              const gapsHandled = await heartbeat.reconcileRecoveryGaps().catch((err: unknown) => {
+                logger.error({ err }, "periodic recovery-gaps pass failed");
+                return null;
+              });
+              if (gapsHandled && (gapsHandled.released > 0 || gapsHandled.escalated > 0 || gapsHandled.owned > 0 || gapsHandled.reowned > 0 || gapsHandled.closed > 0)) {
+                logger.warn({ ...gapsHandled }, "periodic recovery closed gaps in internal recovery");
+              }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
               if (
                 promotion.promoted > 0 ||

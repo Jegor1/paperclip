@@ -17,6 +17,7 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
+import { loadProjectCard, projectCardFile, projectCardRoute } from "../project-cards.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
 
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -24,7 +25,7 @@ type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecu
 
 export interface HeartbeatTaskContextInput {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id">;
-  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType">;
+  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig">;
   task: {
     issueRef: Pick<IssueContext,
       "id" | "identifier" | "title" | "status" | "priority" | "workMode" |
@@ -287,22 +288,41 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   if (workflowCase) context.paperclipCase = workflowCase;
   else delete context.paperclipCase;
   const assignmentPrefix = liveVoiceTaskPrefix + caseExecutionMarkdown(workflowCase);
-  let taskMarkdown = assignmentPrefix + buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan }) + chatCompletionInstruction(context);
+  const adapterConfig = parseObject(agent.adapterConfig);
+  const compact = adapterConfig.compactWake === true;
+  const projectCardsDir = readNonEmptyString(adapterConfig.projectCardsDir);
+  const projectCard = loadProjectCard(issueRef?.projectId, projectCardsDir);
+  const cardInContext = projectCardRoute(agent.adapterType) === "context";
+  const cardForMarkdown = cardInContext ? null : projectCard || null;
+  if (cardInContext && projectCard) {
+    context.paperclipProjectCard = projectCard;
+    context.paperclipProjectCardFile = projectCardFile(issueRef?.projectId, projectCardsDir);
+  } else {
+    delete context.paperclipProjectCard;
+    delete context.paperclipProjectCardFile;
+  }
+  let taskMarkdown = assignmentPrefix + buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, compact, projectCard: cardForMarkdown }) + chatCompletionInstruction(context);
   let taskMarkdownAssignment = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
     includeWakeComments: false,
+    compact,
+    projectCard: cardForMarkdown,
   }) + chatCompletionInstruction(context);
   const taskMarkdownCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
     includeDescription: false,
+    compact,
+    projectCard: cardForMarkdown,
   }) + chatCompletionInstruction(context);
   const taskMarkdownAssignmentCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
     includeDescription: false,
     includeWakeComments: false,
+    compact,
+    projectCard: cardForMarkdown,
   }) + chatCompletionInstruction(context);
   if (issueRef) {
     context.paperclipIssue = {

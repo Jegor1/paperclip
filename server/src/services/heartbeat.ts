@@ -476,6 +476,9 @@ import {
 
 import { recoveryService } from "./recovery/service.js";
 import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
+import { aiConnectionRecoveryService } from "./recovery/ai-connection-recovery.js";
+import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
+import { recoveryGapsService } from "./recovery/recovery-gaps.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -1645,6 +1648,28 @@ export function heartbeatService(
       skipExternalConversationSettlement: opts?.skipExternalConversationSettlement,
       issueCreatedAtGte: await getWorktreeExecutionCutoff(),
     });
+  }
+
+  // AGE-5847: blocked tasks whose AI connection is usable again restart with the original assignee.
+  // One instance for the life of the server: its cursor and caches carry over from one pass to the next.
+  let aiConnectionRecovery: ReturnType<typeof aiConnectionRecoveryService> | null = null;
+  async function reconcileAiConnectionBlockedIssues(opts?: Parameters<ReturnType<typeof aiConnectionRecoveryService>["reconcile"]>[0]) {
+    aiConnectionRecovery ??= aiConnectionRecoveryService(db, { enqueueWakeup });
+    return aiConnectionRecovery.reconcile(opts);
+  }
+
+  // AGE-5847 part 2: tasks blocked by a board escalation (assignee not invokable, retried dispatch or continuation, exhausted disposition).
+  let escalationRecovery: ReturnType<typeof escalationRecoveryService> | null = null;
+  async function reconcileEscalationBlockedIssues(opts?: Parameters<ReturnType<typeof escalationRecoveryService>["reconcile"]>[0]) {
+    escalationRecovery ??= escalationRecoveryService(db, { enqueueWakeup });
+    return escalationRecovery.reconcile(opts);
+  }
+
+  // AGE-6911: holds nobody lists, blocked tasks without an action, board escalations nobody classified; uncertain outcomes go to the manager.
+  let recoveryGaps: ReturnType<typeof recoveryGapsService> | null = null;
+  async function reconcileRecoveryGaps(opts?: Parameters<ReturnType<typeof recoveryGapsService>["reconcile"]>[0]) {
+    recoveryGaps ??= recoveryGapsService(db, { enqueueWakeup });
+    return recoveryGaps.reconcile(opts);
   }
 
   async function sweepStaleIssueLocks() {
@@ -4291,6 +4316,9 @@ export function heartbeatService(
     scheduleBoundedRetry,
 
     reconcileStrandedAssignedIssues,
+    reconcileAiConnectionBlockedIssues,
+    reconcileEscalationBlockedIssues,
+    reconcileRecoveryGaps,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 
