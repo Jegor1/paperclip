@@ -653,7 +653,7 @@ export function issueVerificationService(db: Db, deps: {
 // Scelta (AGE-5163, dopo AGE-5161 chiuso il 25/11 senza che nessuna condizione fosse soddisfatta): il server non può
 // giudicare se la prova è vera, ma può impedire una chiusura senza prove dichiarate. Formato fisso, una riga per condizione:
 //   PROVA 1: <comando, file, URL o numero che la dimostra>
-// Servono tante righe PROVA quante sono le condizioni (numerate 1..N) e ognuna con almeno 20 caratteri di prova.
+// Serve una PROVA per ogni condizione obbligatoria o per una delle alternative (numerate 1..N), lunga almeno 20 caratteri.
 // Jegor (board) chiude senza questo vincolo.
 
 export function verificaItems(text: string | null | undefined): string[] {
@@ -661,6 +661,32 @@ export function verificaItems(text: string | null | undefined): string[] {
     .split("\n")
     .map((line) => /^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$/.exec(line)?.[1] ?? null)
     .filter((item): item is string => item !== null);
+}
+
+/** Ogni gruppo richiede una prova; «Oppure» unisce la condizione alla precedente. */
+function closingProofGroups(text: string | null | undefined): number[][] {
+  const groups: number[][] = [];
+  let next = 0;
+  let pendingAlternative = false;
+  for (const line of normalizeVerificaText(text ?? "").split("\n")) {
+    if (/^\s*(?:\*\*)?oppure\s*:?(?:\*\*)?\s*$/i.test(line)) {
+      pendingAlternative = true;
+      continue;
+    }
+    const item = /^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$/.exec(line)?.[1];
+    if (!item) {
+      if (line.trim()) pendingAlternative = false;
+      continue;
+    }
+    next += 1;
+    if (groups.length > 0 && (pendingAlternative || /^oppure\b/i.test(item))) {
+      groups[groups.length - 1]!.push(next);
+    } else {
+      groups.push([next]);
+    }
+    pendingAlternative = false;
+  }
+  return groups;
 }
 
 // Chiusura vera (AGE-5208): una prova che ammette di non aver passato il controllo non chiude niente, e una prova
@@ -765,14 +791,13 @@ export function badClosingProofs(commentBody: string | null | undefined): Array<
 }
 
 export function missingClosingProofs(verificaText: string | null | undefined, commentBody: string | null | undefined): number[] {
-  const n = verificaItems(verificaText).length;
   const proofs = closingProofLines(commentBody);
-  const missing: number[] = [];
-  for (let i = 1; i <= n; i += 1) {
-    const proof = proofs.get(i);
-    if (!proof || proof.length < 20 || PLACEHOLDER_RE.test(proof)) missing.push(i);
-  }
-  return missing;
+  return closingProofGroups(verificaText)
+    .filter((group) => !group.some((n) => {
+      const proof = proofs.get(n);
+      return proof && proof.length >= 20 && !PLACEHOLDER_RE.test(proof);
+    }))
+    .map((group) => group[0]!);
 }
 
 /** Annullare un task regolato da agente richiede nel commento «Annullato perché: <motivo di almeno 30 caratteri>». */
@@ -804,7 +829,7 @@ export function assertClosingProofs(issue: { description: string | null; originK
   const missing = missingClosingProofs(parsed.text, commentBody);
   if (missing.length > 0) {
     throw unprocessable(
-      "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione della verifica, una riga per condizione "
+      "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione obbligatoria della verifica, o di almeno un'alternativa per gruppo, una riga per prova "
         + "nel formato «PROVA <n>: <comando, file, URL o numero che la dimostra>». Mancano o sono vuote le prove: "
         + missing.join(", ") + ". Condizioni:\n"
         + verificaItems(parsed.text).map((item, i) => `${i + 1}. ${item}`).join("\n")
@@ -812,7 +837,18 @@ export function assertClosingProofs(issue: { description: string | null; originK
       { code: "prove_di_chiusura_mancanti", missing },
     );
   }
-  const bad = badClosingProofs(commentBody);
+  const allBad = badClosingProofs(commentBody);
+  const badNumbers = new Set(allBad.map((item) => item.n));
+  const proofs = closingProofLines(commentBody);
+  const groups = closingProofGroups(parsed.text);
+  const bad = allBad.filter(({ n }) => {
+    const group = groups.find((candidate) => candidate.includes(n));
+    if (!group || group.length === 1) return true;
+    return !group.some((alternative) => {
+      const proof = proofs.get(alternative);
+      return proof && proof.length >= 20 && !PLACEHOLDER_RE.test(proof) && !badNumbers.has(alternative);
+    });
+  });
   if (bad.length > 0) {
     throw unprocessable(
       "Chiusura rifiutata (chiusura vera): " + bad.map((b) => `PROVA ${b.n} ${b.motivo}`).join("; ")
