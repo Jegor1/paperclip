@@ -9763,74 +9763,93 @@ export function issueService(db: Db) {
       // single statement ordered by id, the same global order used by
       // syncBlockedByIssueIds, so a concurrent PATCH that locks the same rows
       // cannot interleave with us into a deadlock (parent ↔ blocker).
-      let child = await db.transaction(async (tx) => {
-        await tx
-          .select({ id: companies.id })
-          .from(companies)
-          .where(eq(companies.id, parent.companyId))
-          .for("no key update");
-        const currentBlockerIds = (await tx
-          .select({ blockerIssueId: issueRelations.issueId })
-          .from(issueRelations)
-          .where(
-            and(
-              eq(issueRelations.companyId, parent.companyId),
-              eq(issueRelations.relatedIssueId, parent.id),
-              eq(issueRelations.type, "blocks"),
-            ),
-          )).map((row) => row.blockerIssueId);
-        await tx.execute(
-          sql`SELECT ${issues.id} FROM ${issues}
-              WHERE ${and(
-                eq(issues.companyId, parent.companyId),
-                inArray(issues.id, [...new Set([parent.id, ...currentBlockerIds])].sort()),
-              )}
-              ORDER BY ${issues.id}
-              FOR UPDATE`,
-        );
-        const lockedParent = await tx
-          .select({ assigneeAgentId: issues.assigneeAgentId })
-          .from(issues)
-          .where(eq(issues.id, parent.id))
-          .then((rows) => rows[0] ?? null);
-        if (!lockedParent) throw notFound("Parent issue not found");
-        if (
-          lockedParent.assigneeAgentId &&
-          isHumanAssigned({
-            assigneeAgentId: issueData.assigneeAgentId ?? null,
-            assigneeUserId: issueData.assigneeUserId ?? null,
-          })
-        ) {
-          throw unprocessable(
-            humanBlockerRejectionMessage([{ id: "new child", identifier: issueData.title ?? null }]),
-            { code: HUMAN_BLOCKER_FOR_AGENT_CODE, blockedAgentIssueIds: [parent.id] },
-          );
+      // The blocker list is read before the parent lock is held, so a
+      // concurrent PATCH of the parent can add a blocker in between. Rows that
+      // were not in the first ordered lock are never locked afterwards (that
+      // would invert the id order and deadlock against a PATCH locking
+      // [blocker, parent]); the transaction rolls back and starts over instead.
+      const blockersChangedSignal = Symbol("age8347-blockers-changed");
+      let child = await (async () => {
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            return await db.transaction(async (tx) => {
+              await tx
+                .select({ id: companies.id })
+                .from(companies)
+                .where(eq(companies.id, parent.companyId))
+                .for("no key update");
+              const currentBlockerIds = (await tx
+                .select({ blockerIssueId: issueRelations.issueId })
+                .from(issueRelations)
+                .where(
+                  and(
+                    eq(issueRelations.companyId, parent.companyId),
+                    eq(issueRelations.relatedIssueId, parent.id),
+                    eq(issueRelations.type, "blocks"),
+                  ),
+                )).map((row) => row.blockerIssueId);
+              const lockedIssueIds = new Set([parent.id, ...currentBlockerIds]);
+              await tx.execute(
+                sql`SELECT ${issues.id} FROM ${issues}
+                    WHERE ${and(
+                      eq(issues.companyId, parent.companyId),
+                      inArray(issues.id, [...lockedIssueIds].sort()),
+                    )}
+                    ORDER BY ${issues.id}
+                    FOR UPDATE`,
+              );
+              // With the parent locked no other writer can add a blocker to it
+              // (every blocker change on the parent locks the parent row first).
+              const lockedBlockerIds = (await tx
+                .select({ blockerIssueId: issueRelations.issueId })
+                .from(issueRelations)
+                .where(
+                  and(
+                    eq(issueRelations.companyId, parent.companyId),
+                    eq(issueRelations.relatedIssueId, parent.id),
+                    eq(issueRelations.type, "blocks"),
+                  ),
+                )).map((row) => row.blockerIssueId);
+              if (lockedBlockerIds.some((id) => !lockedIssueIds.has(id))) {
+                throw blockersChangedSignal;
+              }
+              const lockedParent = await tx
+                .select({ assigneeAgentId: issues.assigneeAgentId })
+                .from(issues)
+                .where(eq(issues.id, parent.id))
+                .then((rows) => rows[0] ?? null);
+              if (!lockedParent) throw notFound("Parent issue not found");
+              if (
+                lockedParent.assigneeAgentId &&
+                isHumanAssigned({
+                  assigneeAgentId: issueData.assigneeAgentId ?? null,
+                  assigneeUserId: issueData.assigneeUserId ?? null,
+                })
+              ) {
+                throw unprocessable(
+                  humanBlockerRejectionMessage([{ id: "new child", identifier: issueData.title ?? null }]),
+                  { code: HUMAN_BLOCKER_FOR_AGENT_CODE, blockedAgentIssueIds: [parent.id] },
+                );
+              }
+              const created = await issueService(db).create(parent.companyId, childInput, tx);
+              await syncBlockedByIssueIds(
+                parent.id,
+                parent.companyId,
+                [...new Set([...lockedBlockerIds, created.id])],
+                { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
+                tx,
+              );
+              return created;
+            });
+          } catch (error) {
+            if (error === blockersChangedSignal && attempt < 5) continue;
+            if (error === blockersChangedSignal) {
+              throw conflict("Parent blockers kept changing; retry the request");
+            }
+            throw error;
+          }
         }
-        const created = await issueService(db).create(parent.companyId, childInput, tx);
-        const existingBlockers = await tx
-          .select({ blockerIssueId: issueRelations.issueId })
-          .from(issueRelations)
-          .where(
-            and(
-              eq(issueRelations.companyId, parent.companyId),
-              eq(issueRelations.relatedIssueId, parent.id),
-              eq(issueRelations.type, "blocks"),
-            ),
-          );
-        await syncBlockedByIssueIds(
-          parent.id,
-          parent.companyId,
-          [
-            ...new Set([
-              ...existingBlockers.map((row) => row.blockerIssueId),
-              created.id,
-            ]),
-          ],
-          { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
-          tx,
-        );
-        return created;
-      });
+      })();
       [child] = await withIssueRelationSummaries(parent.companyId, [child], db);
 
       return { issue: child, parentBlockerAdded: true };

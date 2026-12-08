@@ -231,6 +231,52 @@ describePostgres("human blocker gate (AGE-8347)", () => {
     expect(await blockersOf(parentId)).toEqual([blockerId, created.id].sort());
   }, 30_000);
 
+  it("child: a blocker B < P added to the parent between the first read and the parent lock does not deadlock", async () => {
+    // QA sequence (fourth review): T1 (child request) reads P without blockers
+    // and waits for P; T3 (PATCH of Q with [B, P]) queues on B; T2 (PATCH of
+    // P) adds B and commits, so T1 gets P and T3 gets B. Before the fix T1
+    // re-read B and waited for B while holding P, and T3 waited for P:
+    // P ↔ B deadlock, 40P01 on T1 or T3.
+    const blockerId = `00000000${randomUUID().slice(8)}`;
+    const parentId = `ffffffff${randomUUID().slice(8)}`;
+    await seed({ id: blockerId, title: "Late agent blocker B", assigneeAgentId: agentId });
+    await seed({ id: parentId, title: "Agent parent P gaining B", assigneeAgentId: agentId });
+    const childTitle = "Agent child racing a late blocker";
+    async function waitForLockWaiters(expected: number) {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        const rows = await db.execute(sql`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`);
+        const n = Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+        if (n >= expected) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`never reached ${expected} lock waiters`);
+    }
+    let childRequest: Promise<request.Response> | null = null;
+    let thirdTx: Promise<unknown> | null = null;
+    // T2 follows the PATCH lock order of syncBlockedByIssueIds on P: B then P.
+    await db.transaction(async (t2) => {
+      await t2.execute(sql`SELECT id FROM issues WHERE id IN (${blockerId}, ${parentId}) ORDER BY id FOR UPDATE`);
+      childRequest = Promise.resolve(
+        request(boardApp()).post(`/api/issues/${parentId}/children`).send({
+          title: childTitle, status: "todo", assigneeAgentId: agentId, blockParentUntilDone: true,
+        }),
+      );
+      await waitForLockWaiters(1);
+      thirdTx = db.transaction(async (t3) => {
+        await t3.execute(sql`SELECT id FROM issues WHERE id = ${blockerId} FOR UPDATE`);
+        await t3.execute(sql`SELECT id FROM issues WHERE id = ${parentId} FOR UPDATE`);
+      });
+      await waitForLockWaiters(2);
+      await t2.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: parentId, type: "blocks" });
+    });
+    await expect(thirdTx!).resolves.toBeUndefined();
+    const res = await childRequest!;
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [created] = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, childTitle));
+    expect(created).toBeDefined();
+    expect(await blockersOf(parentId)).toEqual([blockerId, created.id].sort());
+  }, 30_000);
+
   it("reassignment: rejects moving an agent blocker to a human and keeps assignee and relations", async () => {
     const dependent = await seed({ title: "Dependent agent task", assigneeAgentId: agentId, status: "blocked" });
     const blocker = await seed({ title: "Agent blocker", assigneeAgentId: agentId });
