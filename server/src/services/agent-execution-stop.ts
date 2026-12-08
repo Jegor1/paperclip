@@ -20,6 +20,8 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
     status: heartbeatRuns.status,
     runtimeMode: heartbeatRuns.runtimeMode,
     startedAt: heartbeatRuns.startedAt,
+    finishedAt: heartbeatRuns.finishedAt,
+    updatedAt: heartbeatRuns.updatedAt,
     processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt,
@@ -71,6 +73,8 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
     if (processAlive || groupAlive) return false;
     if (run.status !== "cancelled" || !run.startedAt) continue;
     if (run.processPid || run.processGroupId) continue;
+    // AGE-4973: a cancelled run without a process, closed more than 10 minutes ago, is stopped.
+    if (Date.now() - new Date(run.finishedAt ?? run.updatedAt ?? 0).getTime() > 10 * 60_000) continue;
     if (run.runtimeMode === "native" && !await hasNativeLocalProcessStop(db, run.companyId, run.id)) {
       const full = await fullRun(run.id);
       if (!full || !await isCancelledNativeStartup(db, full, coordinators.find(row => row.runId === run.id))) return false;
