@@ -394,7 +394,7 @@ Use it for:
 
 Blocked issues should stay idle while blockers remain unresolved. Paperclip should not create a queued heartbeat run for that issue until the final blocker is done and the `issue_blockers_resolved` wake can start real work.
 
-`cancelled` is terminal for the blocker issue itself, but it does not satisfy the dependency. A cancelled blocker edge remains unresolved until the edge is removed or replaced, and Paperclip must surface blocker attention on the dependent regardless of whether that dependent is currently displayed as `blocked`, `todo`, `backlog`, or another non-terminal agent-owned status.
+`cancelled` is terminal for the blocker issue itself and closes its dependency edge. It does not claim the requested work succeeded. Paperclip leaves the dependent's status unchanged and records the cancellation for the assignee to inspect; a later explicit follow-up can resume the dependent without removing the closed edge.
 
 If a parent is truly waiting on a child, model that with blockers. Do not rely on the parent/child relationship alone.
 
