@@ -102,6 +102,7 @@ import {
   nativeRunnerOwnershipNotHeldCondition,
 } from "../native-runtime/native-runner-ownership.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
+import { resolveIssueFallbackAssignee } from "../issue-fallback-assignee.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import {
@@ -2321,25 +2322,22 @@ export function recoveryService(
         identifier: issues.identifier,
         status: issues.status,
         createdByAgentId: issues.createdByAgentId,
+        assigneeAgentId: issues.assigneeAgentId,
+        projectId: issues.projectId,
+        parentId: issues.parentId,
       })
-      .from(issueRelations)
-      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+      .from(issues)
+      .leftJoin(agents, eq(issues.assigneeAgentId, agents.id))
       .where(
         and(
-          eq(issueRelations.type, "blocks"),
-          inArray(issues.status, ["todo", "blocked"]),
-          isNull(issues.assigneeAgentId),
+          inArray(issues.status, ["todo", "in_progress", "blocked", "in_review"]),
           isNull(issues.assigneeUserId),
-          sql`${issues.createdByAgentId} is not null`,
-          sql`exists (
-            select 1
-            from issues blocked_issue
-            where blocked_issue.id = ${issueRelations.relatedIssueId}
-              and blocked_issue.company_id = ${issues.companyId}
-              and blocked_issue.status not in ('done', 'cancelled')
-          )`,
+          isNull(issues.conversationAgentId),
+          or(isNull(issues.assigneeAgentId), isNull(agents.id), eq(agents.status, "terminated")),
         ),
-      );
+      )
+      .orderBy(asc(issues.updatedAt))
+      .limit(500);
 
     let assigned = 0;
     let skipped = 0;
@@ -2350,25 +2348,23 @@ export function recoveryService(
       if (seen.has(candidate.id)) continue;
       seen.add(candidate.id);
 
-      const creatorAgentId = candidate.createdByAgentId;
-      if (!creatorAgentId) {
+      const ownerId = await resolveIssueFallbackAssignee(db, {
+        companyId: candidate.companyId,
+        projectId: candidate.projectId,
+        parentId: candidate.parentId,
+        createdByAgentId: candidate.createdByAgentId,
+        previousAssigneeAgentId: candidate.assigneeAgentId,
+        excludeAgentId: candidate.assigneeAgentId,
+      });
+      if (!ownerId) {
         skipped += 1;
         continue;
       }
-      const creatorAgent = await getAgent(creatorAgentId);
-      if (
-        !creatorAgent ||
-        creatorAgent.companyId !== candidate.companyId ||
-        !(await isAgentInvokable(creatorAgent))
-      ) {
-        skipped += 1;
-        continue;
-      }
-
       const relations = await issuesSvc.getRelationSummaries(candidate.id);
-      const blockingLinks = formatIssueLinksForComment(relations.blocks);
+      const legacyOrphanBlocker = !candidate.assigneeAgentId && relations.blocks.length > 0;
+      const blockingLinks = legacyOrphanBlocker ? formatIssueLinksForComment(relations.blocks) : "";
       const updated = await issuesSvc.update(candidate.id, {
-        assigneeAgentId: creatorAgent.id,
+        assigneeAgentId: ownerId,
         assigneeUserId: null,
       });
       if (!updated) {
@@ -2379,12 +2375,14 @@ export function recoveryService(
       await issuesSvc.addComment(
         candidate.id,
         [
-          "## Assigned Orphan Blocker",
+          legacyOrphanBlocker ? "## Assigned Orphan Blocker" : "## Reassigned Orphaned Work",
           "",
-          `Paperclip found this issue is blocking ${blockingLinks} but had no assignee, so no heartbeat could pick it up.`,
+          legacyOrphanBlocker
+            ? `Paperclip found this issue is blocking ${blockingLinks} but had no assignee, so no heartbeat could pick it up.`
+            : "Paperclip found that this open task had no agent owner or its agent had been terminated.",
           "",
-          "- Assigned it back to the agent that created the blocker.",
-          "- Next action: resolve this blocker or reassign it to the right owner.",
+          "- Assigned it to an available department owner.",
+          "- Next action: complete the task or reassign it to the right specialist.",
         ].join("\n"),
         {},
       );
@@ -2400,19 +2398,24 @@ export function recoveryService(
         entityId: candidate.id,
         details: {
           identifier: candidate.identifier,
-          assigneeAgentId: creatorAgent.id,
-          source: "recovery.reconcile_unassigned_blocking_issue",
+          assigneeAgentId: ownerId,
+          source: "recovery.reconcile_orphaned_issue_assignment",
         },
       });
 
-      const queued = await deps.enqueueWakeup(creatorAgent.id, {
+      if (candidate.status !== "todo" && candidate.status !== "in_progress") {
+        assigned += 1;
+        issueIds.push(candidate.id);
+        continue;
+      }
+      const queued = await deps.enqueueWakeup(ownerId, {
         source: "automation",
         triggerDetail: "system",
         reason: "issue_assigned",
         payload: withRecoveryContext(
           {
             issueId: candidate.id,
-            mutation: "unassigned_blocker_recovery",
+            mutation: legacyOrphanBlocker ? "unassigned_blocker_recovery" : "orphaned_assignment_recovery",
           },
           "normal_model",
         ),
@@ -2423,7 +2426,7 @@ export function recoveryService(
             issueId: candidate.id,
             taskId: candidate.id,
             wakeReason: "issue_assigned",
-            source: "issue.unassigned_blocker_recovery",
+            source: "issue.orphaned_assignment_recovery",
           },
           "normal_model",
         ),

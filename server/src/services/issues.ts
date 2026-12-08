@@ -196,6 +196,7 @@ import {
 import { getRunLogStore } from "./run-log-store.js";
 import { getDefaultCompanyGoal } from "./goals.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
+import { resolveIssueFallbackAssignee } from "./issue-fallback-assignee.js";
 import {
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   isExternalChatPresentationContext,
@@ -10220,21 +10221,29 @@ export function issueService(db: Db) {
         delete issueData.executionWorkspacePreference;
         delete issueData.executionWorkspaceSettings;
       }
-      if (data.assigneeAgentId && data.assigneeUserId) {
+      if (["todo", "in_progress", "blocked", "in_review"].includes(issueData.status ?? "backlog") &&
+          !issueData.assigneeAgentId && !issueData.assigneeUserId) {
+        issueData.assigneeAgentId = await resolveIssueFallbackAssignee(dbOrTx, {
+          companyId, projectId: issueData.projectId, parentId: issueData.parentId,
+          createdByAgentId: issueData.createdByAgentId,
+        });
+        if (!issueData.assigneeAgentId) throw unprocessable("Open work requires an assignable department owner");
+      }
+      if (issueData.assigneeAgentId && issueData.assigneeUserId) {
         throw unprocessable("Issue can only have one assignee");
       }
-      if (data.assigneeAgentId) {
-        await assertAssignableAgent(db, companyId, data.assigneeAgentId, {
+      if (issueData.assigneeAgentId) {
+        await assertAssignableAgent(dbOrTx as Db, companyId, issueData.assigneeAgentId, {
           kind: "work",
         });
       }
-      if (data.assigneeUserId) {
-        await assertAssignableUser(companyId, data.assigneeUserId);
+      if (issueData.assigneeUserId) {
+        await assertAssignableUser(companyId, issueData.assigneeUserId);
       }
       if (
-        data.status === "in_progress" &&
-        !data.assigneeAgentId &&
-        !data.assigneeUserId
+        issueData.status === "in_progress" &&
+        !issueData.assigneeAgentId &&
+        !issueData.assigneeUserId
       ) {
         throw unprocessable("in_progress issues require an assignee");
       }
@@ -11313,6 +11322,19 @@ export function issueService(db: Db) {
         patch.requestDepth = clampIssueRequestDepth(issueData.requestDepth);
       }
 
+      if (["todo", "in_progress", "blocked", "in_review"].includes(patch.status ?? existing.status) &&
+          !(issueData.assigneeAgentId !== undefined ? issueData.assigneeAgentId : existing.assigneeAgentId) &&
+          !(issueData.assigneeUserId !== undefined ? issueData.assigneeUserId : existing.assigneeUserId)) {
+        issueData.assigneeAgentId = await resolveIssueFallbackAssignee(dbOrTx, {
+          companyId: existing.companyId,
+          projectId: issueData.projectId !== undefined ? issueData.projectId : existing.projectId,
+          parentId: issueData.parentId !== undefined ? issueData.parentId : existing.parentId,
+          createdByAgentId: existing.createdByAgentId,
+          previousAssigneeAgentId: existing.assigneeAgentId,
+        });
+        if (!issueData.assigneeAgentId) throw unprocessable("Open work requires an assignable department owner");
+        patch.assigneeAgentId = issueData.assigneeAgentId;
+      }
       const nextAssigneeAgentId =
         issueData.assigneeAgentId !== undefined
           ? issueData.assigneeAgentId
@@ -11367,7 +11389,7 @@ export function issueService(db: Db) {
       const shouldValidateNextAssignee =
         Boolean(nextAssigneeAgentId) &&
         (issueData.assigneeAgentId !== undefined ||
-          patch.status === "in_progress");
+          (patch.status !== undefined && ["todo", "in_progress", "blocked", "in_review"].includes(patch.status)));
       if (shouldValidateNextAssignee) {
         await assertAssignableAgent(
           dbOrTx as Db,
