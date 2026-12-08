@@ -665,6 +665,29 @@ describe("agent routes adapter validation", () => {
     expect(mockHeartbeatService.reconcileAiConnectionBlockedIssues).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["codex_local", { env: { CODEX_HOME: "/home/agenzia/.codex" } }],
+    ["opencode_local", { command: "/home/agenzia/bin/opencode-locale" }],
+  ])("does not require nor keep an AI connection for a %s agent on the machine login (AGE-4943, AGE-5631)", async (adapterType, adapterConfig) => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const existing = {
+      ...(await mockAgentService.getById()),
+      adapterType,
+      runtimeConfig: { heartbeat: { enabled: true }, aiConnection: { mode: "router", connectionId: "22222222-2222-4222-8222-222222222222" } },
+    };
+    mockAgentService.getById.mockResolvedValue(existing);
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig, runtimeConfig: { heartbeat: { enabled: true } } }),
+    );
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const patch = mockAgentService.update.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+    expect((patch.runtimeConfig as Record<string, unknown>)).not.toHaveProperty("aiConnection");
+  });
+
   it("isolates CODEX_HOME when updating a codex_local agent to set its own OPENAI_API_KEY", async () => {
     const agentId = "11111111-1111-4111-8111-111111111111";
     const app = await createApp();
