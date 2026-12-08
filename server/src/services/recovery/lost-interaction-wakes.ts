@@ -123,7 +123,7 @@ export async function reconcileLostInteractionWakes(
 }
 
 // Scadenza reale: la prima interazione pendente su un task in_review (grace dopo la creazione). Serve solo al riavvio.
-export async function earliestLostInteractionDeadline(db: Db): Promise<number | null> {
+export async function earliestLostInteractionDeadline(db: Db, onlyAfter?: number): Promise<number | null> {
   const rows = await db
     .select({ createdAt: issueThreadInteractions.createdAt })
     .from(issueThreadInteractions)
@@ -132,6 +132,7 @@ export async function earliestLostInteractionDeadline(db: Db): Promise<number | 
       eq(issueThreadInteractions.status, "pending"),
       isNotNull(issueThreadInteractions.addresseeAgentId),
       eq(issues.status, "in_review"),
+      ...(onlyAfter === undefined ? [] : [sql`${issueThreadInteractions.createdAt} > ${new Date(onlyAfter - LOST_INTERACTION_WAKE_GRACE_MS)}`]),
     ))
     .orderBy(issueThreadInteractions.createdAt)
     .limit(1);

@@ -6,6 +6,7 @@ import { LOST_INTERACTION_WAKE_GRACE_MS, LOST_INTERACTION_WAKE_RETRY_INTERVAL_MS
 const scheduler = createWorkScheduler();
 let runner: (() => Promise<{ unresolved: number }>) | null = null;
 let running = false;
+let nextDeadline: ((after: number) => Promise<number | null>) | null = null;
 
 export function nextLostInteractionDeadline() { return scheduler.nextWakeAt(); }
 
@@ -24,14 +25,20 @@ function fire() {
   if (!runner || running) return;
   running = true;
   runner()
-    .then(({ unresolved }) => { if (unresolved > 0) armLostInteractionRecovery(Date.now() + LOST_INTERACTION_WAKE_RETRY_INTERVAL_MS); })
+    .then(async ({ unresolved }) => {
+      if (unresolved > 0) armLostInteractionRecovery(Date.now() + LOST_INTERACTION_WAKE_RETRY_INTERVAL_MS);
+      // Altre interazioni create dopo la prima non ancora scadute: la loro scadenza non deve andare persa.
+      const at = nextDeadline ? await nextDeadline(Date.now()) : null;
+      if (at !== null) armLostInteractionRecovery(at);
+    })
     .catch(() => armLostInteractionRecovery(Date.now() + LOST_INTERACTION_WAKE_RETRY_INTERVAL_MS))
     .finally(() => { running = false; });
 }
 
-export function startLostInteractionRecovery(input: { run: () => Promise<{ unresolved: number }>; restoreDeadline: () => Promise<number | null> }) {
+export function startLostInteractionRecovery(input: { run: () => Promise<{ unresolved: number }>; restoreDeadline: (onlyAfter?: number) => Promise<number | null> }) {
   runner = input.run;
+  nextDeadline = (after) => input.restoreDeadline(after);
   void input.restoreDeadline().then((at) => { if (at !== null) armLostInteractionRecovery(Math.max(Date.now(), at)); }).catch(() => undefined);
 }
 
-export function stopLostInteractionRecovery() { scheduler.cancel("lost-interaction"); runner = null; }
+export function stopLostInteractionRecovery() { scheduler.cancel("lost-interaction"); runner = null; nextDeadline = null; }

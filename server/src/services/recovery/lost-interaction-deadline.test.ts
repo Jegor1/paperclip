@@ -25,9 +25,25 @@ describe("lost interaction deadline (sleep-aware)", () => {
   it("se resta qualcosa da risolvere si riarma al retry; all'avvio ripristina dal database", async () => {
     vi.useFakeTimers();
     const run = vi.fn(async () => ({ unresolved: 1 }));
-    startLostInteractionRecovery({ run, restoreDeadline: async () => Date.now() + 1000 });
+    startLostInteractionRecovery({ run, restoreDeadline: async (after?: number) => (after === undefined ? Date.now() + 1000 : null) });
     await vi.advanceTimersByTimeAsync(1001);
     expect(run).toHaveBeenCalledTimes(1);
     expect(Math.abs((nextLostInteractionDeadline() ?? 0) - (Date.now() + LOST_INTERACTION_WAKE_RETRY_INTERVAL_MS))).toBeLessThanOrEqual(5);
+  });
+  it("due interazioni sfalsate: dopo la scadenza della prima si riarma sulla seconda", async () => {
+    vi.useFakeTimers();
+    const t0 = Date.now();
+    const deadlines = [t0 + 1000, t0 + 6000];
+    const run = vi.fn(async () => ({ unresolved: 0 }));
+    startLostInteractionRecovery({
+      run,
+      restoreDeadline: async (after?: number) => deadlines.find((d) => after === undefined || d > after) ?? null,
+    });
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(nextLostInteractionDeadline()).toBe(t0 + 6000);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(nextLostInteractionDeadline()).toBeNull();
   });
 });
