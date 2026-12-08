@@ -127,7 +127,8 @@ import {
   legacyReconciliationRunFields,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
-import { reconcileLegacyHoldWithAgent } from "../legacy-hold-agent-reconciliation.js";
+import { reconcileLegacyHoldWithAgent, RESTART_INTERRUPTION_CODES } from "../legacy-hold-agent-reconciliation.js";
+import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
@@ -4894,7 +4895,10 @@ export function recoveryService(
       if (issue.status === "todo" || (latestRun && latestRun.status !== "succeeded")) {
         const blocker = await getExecutionBlocker(db, issue.companyId, issue.id);
         if (blocker) {
-          const blockerAgent = latestRun?.agentId === agentId && blocker.recoveryActionId
+          // Only a restart-interrupted run may be taken over; any other held run
+          // (e.g. a succeeded run with a workspace-restore hold) stays skipped.
+          const blockerAgent = latestRun?.agentId === agentId && blocker.recoveryActionId &&
+            latestRun.status === "interrupted" && RESTART_INTERRUPTION_CODES.includes(String(latestRun.errorCode))
             ? await getAgent(agentId)
             : null;
           const [ownHold] = latestRun && blocker.recoveryActionId && blockerAgent?.companyId === issue.companyId
@@ -5082,6 +5086,8 @@ export function recoveryService(
           issueId: issue.id,
           agentId,
           sourceRunId: latestRun.id,
+          deliver: (actionId) => deliverReconciledExecutions(
+            db, deps.enqueueWakeup as unknown as Parameters<typeof deliverReconciledExecutions>[1], { actionId }),
         });
         if (reconciliation === "reconciled") {
           result.continuationRequeued += 1;

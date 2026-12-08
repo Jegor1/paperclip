@@ -1193,7 +1193,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
       const [runAfterSecond] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(runAfterSecond?.executionStatusDeliveryId).toBe(runAfterFirst?.executionStatusDeliveryId);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      // The sweep itself delivers the single reconciliation wake (the worker stays the fallback).
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(enqueueWakeup).toHaveBeenCalledWith(coderId, expect.objectContaining({
+        idempotencyKey: expect.stringMatching(/^execution-reconciliation:/), reason: "issue_recovery_action_restored" }));
     });
 
     it("does not count escalation nor rewrite the run when the hold is already resolved with a reconciliation decision", async () => {
@@ -1235,7 +1238,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       // becomes the single durable record of an agent-owned fresh turn.
       expect(result.escalated).toBe(0);
       expect(result.continuationRequeued).toBe(1);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      // The sweep itself delivers the single reconciliation wake (the worker stays the fallback).
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(enqueueWakeup).toHaveBeenCalledWith(coderId, expect.objectContaining({
+        idempotencyKey: expect.stringMatching(/^execution-reconciliation:/), reason: "issue_recovery_action_restored" }));
       const [hold] = await db.select().from(issueRecoveryActions);
       expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
       expect(hold!.evidence).toMatchObject({

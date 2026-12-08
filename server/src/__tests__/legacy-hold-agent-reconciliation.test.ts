@@ -295,4 +295,70 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
     expect(await reconcileLegacyHoldWithAgent(db, { companyId, issueId, agentId, sourceRunId: oldRunId })).toBe("not_applicable");
     expect(await holds(issueId)).toHaveLength(0);
   });
+
+  it("negative (AGE-8750 skip): a succeeded run with a legacy hold stays skipped, exactly as on develop", async () => {
+    const { companyId, agentId, issueId, oldRunId } = await seedProductionShape();
+    await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null, error: null }).where(eq(heartbeatRuns.id, oldRunId));
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active", ownerType: "board",
+      returnOwnerAgentId: agentId, cause: "legacy_execution_requires_reconciliation",
+      fingerprint: `legacy-execution:${oldRunId}`, evidence: { runId: oldRunId, workspaceRestoreFailure: "restore_unsafe_archive" },
+      nextAction: "Workspace repair required.",
+    });
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const diag = JSON.stringify(result);
+    expect(result.continuationRequeued, diag).toBe(0);
+    expect(result.skipped, diag).toBeGreaterThanOrEqual(1);
+    await noReconciliation(issueId, result);
+    expect(await holds(issueId)).toHaveLength(1);
+  });
+
+  it("negative (older blocking hold): takeover rolls back and creates nothing when another no-replay hold still blocks the issue", async () => {
+    const { companyId, agentId, issueId, oldRunId } = await seedProductionShape();
+    const earlier = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: earlier, companyId, agentId, invocationSource: "on_demand", status: "failed",
+      contextSnapshot: { issueId }, issueId, scopeKind: "issue", createdAt: new Date(Date.now() - 20 * 24 * 3_600_000) });
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "board",
+      returnOwnerAgentId: agentId, cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${earlier}`,
+      evidence: { runId: earlier, automaticRecovery: { policy: "preserve_without_replay_v1", runId: earlier, replay: "blocked", actionOutcome: "unknown" } },
+      nextAction: "Held.", resolvedAt: new Date(),
+    });
+    expect(await reconcileLegacyHoldWithAgent(db, { companyId, issueId, agentId, sourceRunId: oldRunId })).toBe("not_applicable");
+    const all = await holds(issueId);
+    expect(all).toHaveLength(1);
+    expect(all[0]!.evidence.runId).toBe(earlier);
+    expect(all[0]!.outcome).toBe("blocked");
+  });
+
+  it("production shape: a settled no-replay hold, released local lease and dead pid is reconciled in the same pass, wake delivered once", { timeout: 90_000 }, async () => {
+    const { companyId, agentId, issueId, oldRunId } = await seedProductionShape();
+    await db.update(heartbeatRuns).set({ processPid: 2_000_000_000, processGroupId: 2_000_000_000 }).where(eq(heartbeatRuns.id, oldRunId));
+    await db.insert(environmentLeases).values({
+      companyId, heartbeatRunId: oldRunId, issueId, status: "released", provider: "local", releasedAt: new Date(), cleanupStatus: "success", metadata: {},
+    });
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "board",
+      returnOwnerAgentId: agentId, cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${oldRunId}`,
+      evidence: { runId: oldRunId, originalFailureCode: "orphaned_running_run",
+        automaticRecovery: { policy: "preserve_without_replay_v1", runId: oldRunId, replay: "blocked", actionOutcome: "unknown" } },
+      nextAction: "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated.",
+      resolvedAt: new Date(),
+    });
+    const heartbeat = heartbeatService(db);
+    const first = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await settleRuns();
+    const wakes = async () => (await db.select().from(agentWakeupRequests)).filter(w => w.idempotencyKey?.startsWith("execution-reconciliation:"));
+    const diag = JSON.stringify({ first, holds: (await holds(issueId)).map(h => ({ status: h.status, outcome: h.outcome })) });
+    expect(first.continuationRequeued, diag).toBe(1);
+    expect(await wakes(), diag).toHaveLength(1);
+    const [hold] = await holds(issueId);
+    expect(hold!.evidence.continuationDelivery, diag).toBe("delivered");
+    const second = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await settleRuns();
+    expect(await wakes(), JSON.stringify({ second })).toHaveLength(1);
+    expect(await holds(issueId)).toHaveLength(1);
+  });
 });

@@ -12,6 +12,8 @@ import { markExecutionReconciliation, validateExecutionReconciliation } from "./
 import { hasUnrestoredRemoteWorkspace } from "./legacy-workspace-restore-recovery.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { persistActivity } from "./activity-log.js";
+import { getExecutionBlocker } from "./execution-blocker.js";
+import { HttpError } from "../errors.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 
 /** AGE-8770: an interrupted legacy run is reconciled by the assigned agent, not the board. */
@@ -19,7 +21,7 @@ export const AUTOMATIC_LEGACY_RECONCILIATION_POLICY = "agent_verify_v1";
 export const MAX_AUTOMATIC_LEGACY_RECONCILIATIONS = 2;
 export const AUTOMATIC_RECONCILIATION_ACTOR = "execution-recovery";
 /** Only a restart can prove the provider died without an outcome; other failures keep the board hold. */
-const RESTART_INTERRUPTION_CODES = ["orphaned_running_run", "server_shutdown_interrupted"];
+export const RESTART_INTERRUPTION_CODES = ["orphaned_running_run", "server_shutdown_interrupted"];
 
 class NotApplicable extends Error {}
 
@@ -79,7 +81,9 @@ async function automaticAttempt(db: Db, source: Run, issueId: string): Promise<n
  */
 export async function reconcileLegacyHoldWithAgent(
   db: Db,
-  input: { companyId: string; issueId: string; agentId: string; sourceRunId: string },
+  input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
+    /** Called after commit with the reconciled action id, to deliver its single wake at once. */
+    deliver?: (actionId: string) => Promise<unknown> },
 ): Promise<LegacyHoldAgentReconciliationOutcome> {
   const { companyId, issueId, agentId } = input;
   const [source] = await db.select(legacyReconciliationRunFields).from(heartbeatRuns).where(and(
@@ -118,8 +122,9 @@ export async function reconcileLegacyHoldWithAgent(
     // (settleUnrecoverableExecutions, a board action) can interleave. If any
     // check fails the hold created here is rolled back and the caller keeps
     // the board-owned behaviour.
-    return await db.transaction(async (tx) => {
+    const reconciled = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
+      await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
       const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
       if (!task || task.assigneeAgentId !== agentId || !["todo", "in_progress"].includes(task.status) ||
           task.executionRunId || task.checkoutRunId) throw new NotApplicable();
@@ -144,8 +149,9 @@ export async function reconcileLegacyHoldWithAgent(
 
       try {
         await validateExecutionReconciliation({ db: txDb, companyId, issueId, agentId, sourceRunId: source.id, decision });
-      } catch {
-        throw new NotApplicable();
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 409) throw new NotApplicable();
+        throw error;
       }
       await markExecutionReconciliation(txDb, hold, decision, AUTOMATIC_RECONCILIATION_ACTOR);
       await tx.update(issueRecoveryActions).set({
@@ -171,10 +177,15 @@ export async function reconcileLegacyHoldWithAgent(
         agentId, runId: source.id,
         details: { recoveryActionId: hold.id, attempt, maxAttempts: MAX_AUTOMATIC_LEGACY_RECONCILIATIONS, policy: AUTOMATIC_LEGACY_RECONCILIATION_POLICY },
       });
-      return "reconciled" as const;
+      // An older no-replay hold on the same issue still blocks execution: this
+      // takeover would not start anything. Roll everything back and stay held.
+      if (await getExecutionBlocker(txDb, companyId, issueId)) throw new NotApplicable();
+      return hold.id;
     });
+    if (input.deliver) await input.deliver(reconciled).catch(() => undefined);
+    return "reconciled";
   } catch (error) {
-    if (error instanceof NotApplicable) return "not_applicable";
+    if (error instanceof NotApplicable || (error instanceof HttpError && error.status === 409)) return "not_applicable";
     throw error;
   }
 }
