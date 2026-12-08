@@ -11867,6 +11867,111 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
   });
 
+  describe("automation wakes while a reconciliation hold is active (AGE-8750)", () => {
+    // linkRunToIssue=false keeps the hold's source run off the issue's run
+    // history, so the sweeper reaches the todo lane once the hold clears
+    // instead of re-running legacy reconciliation of that interrupted run.
+    async function seedReconciliationHold(input: {
+      companyId: string; agentId: string; issueId: string; linkRunToIssue?: boolean;
+    }) {
+      const sourceRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: sourceRunId, companyId: input.companyId, agentId: input.agentId, invocationSource: "automation",
+        triggerDetail: "system", status: "interrupted", errorCode: "server_shutdown_interrupted",
+        startedAt: new Date(Date.now() - 60 * 60_000), finishedAt: new Date(Date.now() - 59 * 60_000),
+        createdAt: new Date(Date.now() - 60 * 60_000),
+        contextSnapshot: input.linkRunToIssue === false ? {} : { issueId: input.issueId, taskId: input.issueId },
+      });
+      const [action] = await db.insert(issueRecoveryActions).values({
+        companyId: input.companyId, sourceIssueId: input.issueId, kind: "active_run_watchdog", status: "active",
+        // Agent-owned: a board-owned action is already skipped by the sweeper,
+        // so only a non-board hold reproduces the cancelled-run loop.
+        ownerType: "agent", ownerAgentId: input.agentId, cause: "uncertain_provider_action", fingerprint: sourceRunId,
+        evidence: { runId: sourceRunId }, nextAction: "Inspect the run before continuing.",
+      }).returning();
+      expect(await getExecutionBlocker(db, input.companyId, input.issueId)).not.toBeNull();
+      return { sourceRunId, actionId: action!.id };
+    }
+
+    async function seedCommentWake(input: { companyId: string; agentId: string; issueId: string; commentId: string }) {
+      const createdAt = new Date(Date.now() - 30 * 60_000);
+      const id = randomUUID();
+      await db.insert(issueComments).values({
+        id: input.commentId, companyId: input.companyId, issueId: input.issueId,
+        authorType: "user", authorUserId: "responsible-user", body: "Please continue after the restart.",
+      });
+      await db.insert(agentWakeupRequests).values({
+        id, companyId: input.companyId, agentId: input.agentId, source: "automation", triggerDetail: "system",
+        reason: "issue_commented",
+        payload: { issueId: input.issueId, commentId: input.commentId, queuedCommentIds: [input.commentId] },
+        status: "deferred_issue_execution", requestedAt: createdAt, createdAt, updatedAt: createdAt,
+      });
+      return id;
+    }
+
+    async function issueRuns(issueId: string) {
+      return db.select().from(heartbeatRuns)
+        .where(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`);
+    }
+
+    it("keeps a deferred comment wake parked across repeated sweeps and delivers it once after reconciliation", async () => {
+      const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      const { sourceRunId, actionId } = await seedReconciliationHold({
+        companyId, agentId, issueId, linkRunToIssue: false,
+      });
+      const commentId = randomUUID();
+      const wakeId = await seedCommentWake({ companyId, agentId, issueId, commentId });
+      const heartbeat = heartbeatService(db);
+
+      for (let pass = 0; pass < 3; pass += 1) {
+        const result = await heartbeat.reconcileStrandedAssignedIssues();
+        expect(result.orphanDeferredPromoted).toBe(0);
+        expect(result.escalated).toBe(0);
+      }
+      expect(await issueRuns(issueId)).toHaveLength(0);
+      const [parked] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(parked).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect(parked!.payload).not.toHaveProperty(ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("todo");
+
+      await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() })
+        .where(eq(issueRecoveryActions.id, actionId));
+      expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+
+      const resumed = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(resumed.orphanDeferredPromoted).toBe(1);
+      const again = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(again.orphanDeferredPromoted).toBe(0);
+
+      const successors = (await issueRuns(issueId)).filter((run) => run.id !== sourceRunId);
+      expect(successors).toHaveLength(1);
+      expect(successors[0]).toMatchObject({ agentId, wakeupRequestId: wakeId });
+      const [delivered] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(delivered).toMatchObject({ runId: successors[0]!.id });
+      expect(delivered!.payload).toMatchObject({ commentId, [ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY]: 1 });
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .toHaveLength(1);
+    });
+
+    it("does not schedule transient retries for a run the dispatch gate cancelled for reconciliation", async () => {
+      const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
+        status: "in_progress", runStatus: "cancelled", runErrorCode: "execution_reconciliation_required",
+        resultJson: { stopReason: "execution_reconciliation_required" },
+      });
+      await seedReconciliationHold({ companyId, agentId, issueId });
+      const heartbeat = heartbeatService(db);
+
+      for (let pass = 0; pass < 3; pass += 1) {
+        const result = await heartbeat.reconcileStrandedAssignedIssues();
+        expect(result.continuationRequeued).toBe(0);
+        expect(result.escalated).toBe(0);
+      }
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+      const live = (await issueRuns(issueId)).filter((run) => ["queued", "running", "scheduled_retry"].includes(run.status));
+      expect(live).toHaveLength(0);
+    });
+  });
+
   describe("orphaned deferred wake promotion (AGE-7074)", () => {
     async function seedOrphanWake(input: {
       companyId: string; agentId: string; issueId: string; ageMs: number;
