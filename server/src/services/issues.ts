@@ -10123,7 +10123,7 @@ export function issueService(db: Db) {
       }
       if (["todo", "in_progress", "blocked", "in_review"].includes(issueData.status ?? "backlog") &&
           !issueData.assigneeAgentId && !issueData.assigneeUserId) {
-        issueData.assigneeAgentId = await resolveIssueFallbackAssignee(db, {
+        issueData.assigneeAgentId = await resolveIssueFallbackAssignee(dbOrTx, {
           companyId, projectId: issueData.projectId, parentId: issueData.parentId,
           createdByAgentId: issueData.createdByAgentId,
         });
@@ -10133,7 +10133,7 @@ export function issueService(db: Db) {
         throw unprocessable("Issue can only have one assignee");
       }
       if (issueData.assigneeAgentId) {
-        await assertAssignableAgent(db, companyId, issueData.assigneeAgentId, {
+        await assertAssignableAgent(dbOrTx as Db, companyId, issueData.assigneeAgentId, {
           kind: "work",
         });
       }
@@ -11289,7 +11289,7 @@ export function issueService(db: Db) {
       const shouldValidateNextAssignee =
         Boolean(nextAssigneeAgentId) &&
         (issueData.assigneeAgentId !== undefined ||
-          patch.status === "in_progress");
+          (patch.status !== undefined && ["todo", "in_progress", "blocked", "in_review"].includes(patch.status)));
       if (shouldValidateNextAssignee) {
         await assertAssignableAgent(
           dbOrTx as Db,
