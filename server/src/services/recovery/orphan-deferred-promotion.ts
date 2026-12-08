@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, heartbeatRuns, issues } from "@paperclipai/db";
 import { enrichPromotedWakeContext } from "../../modules/wake-queue/domain/context.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   executeIssuePostCommitActions,
@@ -149,6 +150,14 @@ export async function promoteOrphanDeferredWake(
       )
       .limit(1);
     if (holder) return { kind: "waiting", cancelledExAssigneeWakeIds };
+    // A reconciliation hold is why these wakes were deferred. Promoting one
+    // only creates a run the dispatch gate cancels with
+    // execution_reconciliation_required, and spends the wake's attempt
+    // budget (AGE-8750). Keep it parked, attempts untouched, until the hold
+    // clears; the next sweep then delivers it exactly once.
+    if (await getExecutionBlocker(tx, companyId, issueId)) {
+      return { kind: "waiting", cancelledExAssigneeWakeIds };
+    }
 
     const [wake] = await tx
       .select()

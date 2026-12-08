@@ -29,6 +29,7 @@ import {
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting } from "../execution-recovery-attempt.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
@@ -4876,6 +4877,17 @@ export function recoveryService(
         latestRun?.status === "succeeded" &&
         parseObject(latestRun.resultJson).finalizationReasonCode === "conversation_turn_finished"
       ) {
+        result.skipped += 1;
+        continue;
+      }
+      // An active reconciliation hold owns the next step (AGE-8750). Any wake
+      // or retry this sweep queued would be cancelled at dispatch with
+      // execution_reconciliation_required, then retried as a transient
+      // failure, in a loop. Deferred wakes and comments stay saved and are
+      // delivered once the hold clears. The read is skipped for issues whose
+      // latest run succeeded and are not todo: no lane below retries those.
+      if ((issue.status === "todo" || (latestRun && latestRun.status !== "succeeded"))
+        && await getExecutionBlocker(db, issue.companyId, issue.id)) {
         result.skipped += 1;
         continue;
       }
