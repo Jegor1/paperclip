@@ -2066,6 +2066,39 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return withAgentStartLock(agentId, async () => {
       const agent = await getAgent(agentId);
       if (!agent) return [];
+      // A former assignee's unstarted run can remain queued while all of that
+      // agent's slots are occupied. Settle it before the concurrency gate: the
+      // ordinary claim path will never reach its stale-run check in this case.
+      // Use the same locked ownership decision as claim, so review and
+      // interaction wakes keep their authority if the assignee changed.
+      const reassignedRuns = await db.select({ run: heartbeatRuns })
+        .from(heartbeatRuns)
+        .innerJoin(issues, and(
+          eq(issues.companyId, heartbeatRuns.companyId),
+          sql`${issues.id} = (case when ${heartbeatRuns.contextSnapshot}->>'issueId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${heartbeatRuns.contextSnapshot}->>'issueId')::uuid end)`,
+        ))
+        .where(and(
+          eq(heartbeatRuns.agentId, agentId),
+          eq(heartbeatRuns.status, "queued"),
+          isNull(heartbeatRuns.startedAt),
+          ne(issues.assigneeAgentId, agentId),
+          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+        ));
+      for (const { run } of reassignedRuns) {
+        const staleness = await runDispatch.cancelStaleQueuedRun({
+          runId: run.id,
+          companyId: run.companyId,
+          expectedStatus: "queued",
+        });
+        if (staleness.outcome !== "cancelled") continue;
+        applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+        if (staleness.errorCode === "issue_assignee_changed") {
+          await releaseIssueExecutionAndPromote(run, {
+            suppressImmediateRecovery: true,
+            deferredPostCommitEffects,
+          });
+        }
+      }
       const invokability = await getAgentInvokability(agent);
       if (!invokability.invokable) {
         if (shouldCancelRunsForNonInvokableAgent(invokability)) {

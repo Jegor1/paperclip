@@ -146,6 +146,7 @@ import {
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
 } from "@paperclipai/shared";
 import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
+import { assertBlockedHasPath } from "./blocked-path.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
@@ -10664,6 +10665,14 @@ export function issueService(db: Db) {
             tx,
           );
         }
+        if (issue.status === "blocked") {
+          // AGE-8414: a task cannot be born blocked without a way out.
+          await assertBlockedHasPath(tx as unknown as Db, {
+            companyId,
+            issueId: issue.id,
+            unblockDescriptor: issue.unblockDescriptor,
+          });
+        }
         if (initialPlan?.trim()) {
           await documentService(tx as unknown as Db).upsertIssueDocument({
             issueId: issue.id, key: "plan", title: "Plan", format: "markdown", body: initialPlan,
@@ -11774,6 +11783,24 @@ export function issueService(db: Db) {
             },
             tx,
           );
+        }
+        // AGE-8414: an agent or user write that touches the way out of a
+        // blocked task (entering blocked, editing blockers or the reason)
+        // must leave one in place, even if the task was already blocked.
+        // System recovery writes carry no actor and open their own
+        // board-owned recovery action, so they are not checked here.
+        if (
+          updated.status === "blocked" &&
+          (actorAgentId || actorUserId) &&
+          (existing.status !== "blocked" ||
+            blockedByIssueIds !== undefined ||
+            issueData.unblockDescriptor !== undefined)
+        ) {
+          await assertBlockedHasPath(tx as unknown as Db, {
+            companyId: existing.companyId,
+            issueId: updated.id,
+            unblockDescriptor: updated.unblockDescriptor,
+          });
         }
         if (
           issueData.executionWorkspaceSettings !== undefined &&
