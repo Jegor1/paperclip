@@ -1756,6 +1756,24 @@ describe("agent issue mutation checkout ownership", () => {
     },
   );
 
+  it("permits a scoped delegated follow-up on a user-assigned task and audits it", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status: "done", assigneeAgentId: null, assigneeUserId: "board-user" }));
+    const baseDecide = mockAccessService.decide.getMockImplementation()!;
+    mockAccessService.decide.mockImplementation(async (input: { action: string }) => input.action === "tasks:request_user_follow_up"
+      ? { allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Delegated" }
+      : baseDecide(input));
+
+    const res = await request(await createApp(peerActor()))
+      .patch(`/api/issues/${issueId}`).send({ status: "todo" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "tasks:request_user_follow_up",
+      scope: expect.objectContaining({ issueId, userId: "board-user" }),
+    }));
+    expect(mockIssueService.update).toHaveBeenCalled();
+  });
+
   it("allows same-company agent mutations on unassigned in-progress issues", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue({ assigneeAgentId: null }));
     mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
@@ -1950,6 +1968,45 @@ describe("agent issue mutation checkout ownership", () => {
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(res.body.details?.code).toBe("recovery_source_authority_required");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it("allows a delegated recovery-source reassignment without granting status resolution", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({ id: recoveryActionId, ownerAgentId });
+    mockAgentService.resolveByReference.mockResolvedValue({ ambiguous: false, agent: makeAgent(peerAgentId) });
+    const baseDecide = mockAccessService.decide.getMockImplementation()!;
+    mockAccessService.decide.mockImplementation(async (input: { action: string }) => input.action === "tasks:break_delegation_cycle"
+      ? { allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Delegated" }
+      : baseDecide(input));
+
+    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`)
+      .send({ assigneeAgentId: peerAgentId });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "tasks:break_delegation_cycle", scope: expect.objectContaining({
+        issueId, targetAgentId: peerAgentId, operation: "reassign_recovery_source",
+      }),
+    }));
+    expect(mockIssueService.update).toHaveBeenCalled();
+  });
+
+  it("keeps a delegated recovery-source reassignment behind the active run lock", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId,
+      checkoutRunId: "another-run" }));
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({ id: recoveryActionId, ownerAgentId });
+    mockAgentService.resolveByReference.mockResolvedValue({ ambiguous: false, agent: makeAgent(peerAgentId) });
+    const baseDecide = mockAccessService.decide.getMockImplementation()!;
+    mockAccessService.decide.mockImplementation(async (input: { action: string }) => input.action === "tasks:break_delegation_cycle"
+      ? { allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Delegated" }
+      : baseDecide(input));
+
+    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`)
+      .send({ assigneeAgentId: peerAgentId });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details?.code).toBe("recovery_source_run_lock");
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 

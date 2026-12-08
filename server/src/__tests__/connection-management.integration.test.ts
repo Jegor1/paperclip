@@ -269,6 +269,19 @@ describe("connection management with production default agents", () => {
     })]));
     const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "fixture-profile", name: "Fixture profile", defaultAction: "deny", entries: [] });
     expect(profile, JSON.stringify(profile)).toMatchObject({ status: 201 });
+    expect(await server.db.select().from(activityLog).where(eq(activityLog.entityId, profile.body.id)))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ actorType: "agent", actorId: f.agentId,
+        action: "tool_profile.created", details: expect.objectContaining({
+          permissionDecision: expect.objectContaining({ action: "connections:profiles" }),
+        }) })]));
+    await server.db.delete(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.principalId, f.agentId),
+      eq(principalPermissionGrants.permissionKey, "tools:manage_profiles"),
+    ));
+    expect(await f.request("POST", `/companies/${f.companyId}/tools/profiles`,
+      { profileKey: "revoked-profile", name: "Revoked profile", entries: [] }))
+      .toMatchObject({ status: 403 });
+    expect((await server.db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, "revoked-profile")))).toHaveLength(0);
   });
 
   it("checks effective-profile connection access once for hundreds of tools on the same account", async () => {
