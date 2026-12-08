@@ -36,8 +36,8 @@ export async function resolveIssueFallbackAssignee(db: Reader, input: {
   const candidateIds = [
     managerOf(input.previousAssigneeAgentId),
     project?.leadAgentId,
-    managerOf(parent?.assigneeAgentId),
     parent?.assigneeAgentId,
+    managerOf(parent?.assigneeAgentId),
     managerOf(input.createdByAgentId),
     ...companyAgents.filter((agent) => agent.role === "ceo" && !agent.reportsTo).map((agent) => agent.id),
     input.createdByAgentId,

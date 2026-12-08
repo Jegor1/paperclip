@@ -42,6 +42,17 @@ describe("open issue owner fallback", () => {
     expect(task.assigneeAgentId).toBe(f.lead.id);
   });
 
+  it("keeps nested work with its active parent owner before escalating to that owner's manager", async () => {
+    const f = await fixture();
+    const parent = await issueService(db).create(f.companyId, {
+      title: "Parent work", status: "todo", assigneeAgentId: f.lead.id,
+    });
+    const child = await issueService(db).create(f.companyId, {
+      title: "Nested work", status: "todo", parentId: parent.id,
+    });
+    expect(child.assigneeAgentId).toBe(f.lead.id);
+  });
+
   it("routes explicit unassignment to the current owner's manager", async () => {
     const f = await fixture();
     const task = await issueService(db).create(f.companyId, {
@@ -53,5 +64,39 @@ describe("open issue owner fallback", () => {
     const [saved] = await db.select({ assigneeAgentId: issues.assigneeAgentId })
       .from(issues).where(eq(issues.id, task.id));
     expect(saved?.assigneeAgentId).toBe(f.director.id);
+  });
+
+  it("rejects ownerless open creation and reopening atomically", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "No owner", issuePrefix: `N${companyId.slice(0, 6)}` });
+    await expect(issueService(db).create(companyId, {
+      title: "Cannot open without owner", status: "todo",
+    })).rejects.toMatchObject({ status: 422 });
+    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId))).toEqual([]);
+
+    const draft = await issueService(db).create(companyId, { title: "Draft", status: "backlog" });
+    await expect(issueService(db).update(draft.id, { status: "todo" })).rejects.toMatchObject({ status: 422 });
+    const [saved] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId })
+      .from(issues).where(eq(issues.id, draft.id));
+    expect(saved).toEqual({ status: "backlog", assigneeAgentId: null });
+  });
+
+  it("resolves an active project lead when reopening a draft", async () => {
+    const f = await fixture();
+    const draft = await issueService(db).create(f.companyId, { title: "Project draft", status: "backlog" });
+    const reopened = await issueService(db).update(draft.id, { status: "todo", projectId: f.project.id });
+    expect(reopened.assigneeAgentId).toBe(f.lead.id);
+    expect(reopened.status).toBe("todo");
+  });
+
+  it("refuses to reopen a legacy draft assigned to a terminated agent", async () => {
+    const f = await fixture();
+    const [draft] = await db.insert(issues).values({
+      companyId: f.companyId, title: "Legacy draft", status: "backlog",
+      assigneeAgentId: f.worker.id,
+    }).returning();
+    await expect(issueService(db).update(draft!.id, { status: "todo" })).rejects.toMatchObject({ status: 409 });
+    const [saved] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, draft!.id));
+    expect(saved?.status).toBe("backlog");
   });
 });

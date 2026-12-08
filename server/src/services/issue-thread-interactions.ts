@@ -3699,7 +3699,7 @@ export function issueThreadInteractionService(
           args.issue.id,
           {
             status: "todo",
-            assigneeAgentId: issueContext.assigneeAgentId,
+            assigneeAgentId: issueContext.assigneeAgentId ?? lockedCurrent.createdByAgentId,
             assigneeUserId: null,
             actorAgentId: args.actor.agentId ?? null,
             actorUserId: args.actor.userId ?? null,
@@ -7066,7 +7066,7 @@ export function issueThreadInteractionService(
             projectId: effectiveProjectId,
             goalId: task.goalId ?? issue.goalId,
             billingCode: task.billingCode ?? null,
-            createdByAgentId: actor.agentId ?? null,
+            createdByAgentId: interaction.createdByAgentId ?? actor.agentId ?? null,
             createdByUserId: actor.userId ?? null,
             originIdentityContextId: interaction.sourceIdentityContextId ?? null,
             originRunId: interaction.sourceRunId ?? null,
