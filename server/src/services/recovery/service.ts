@@ -4887,10 +4887,30 @@ export function recoveryService(
       // failure, in a loop. Deferred wakes and comments stay saved and are
       // delivered once the hold clears. The read is skipped for issues whose
       // latest run succeeded and are not todo: no lane below retries those.
-      if ((issue.status === "todo" || (latestRun && latestRun.status !== "succeeded"))
-        && await getExecutionBlocker(db, issue.companyId, issue.id)) {
-        result.skipped += 1;
-        continue;
+      // AGE-8770: the legacy hold of the latest run itself is the one blocker the
+      // assigned, invokable agent may take over below. If that does not happen,
+      // the issue stays held exactly as before (skip right after the takeover).
+      let heldByOwnLegacyHold = false;
+      if (issue.status === "todo" || (latestRun && latestRun.status !== "succeeded")) {
+        const blocker = await getExecutionBlocker(db, issue.companyId, issue.id);
+        if (blocker) {
+          const blockerAgent = latestRun?.agentId === agentId && blocker.recoveryActionId
+            ? await getAgent(agentId)
+            : null;
+          const [ownHold] = latestRun && blocker.recoveryActionId && blockerAgent?.companyId === issue.companyId
+            ? await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+                eq(issueRecoveryActions.companyId, issue.companyId),
+                eq(issueRecoveryActions.id, blocker.recoveryActionId),
+                eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+                eq(issueRecoveryActions.fingerprint, `legacy-execution:${latestRun.id}`),
+              )).limit(1)
+            : [];
+          if (!ownHold || !(await isAgentInvokable(blockerAgent!))) {
+            result.skipped += 1;
+            continue;
+          }
+          heldByOwnLegacyHold = true;
+        }
       }
 
       // A non-invokable owner can never run the legacy continuation; the
@@ -5073,7 +5093,7 @@ export function recoveryService(
           continue;
         }
       }
-      if (activeRecoveryAction?.ownerType === "board") {
+      if (activeRecoveryAction?.ownerType === "board" || heldByOwnLegacyHold) {
         result.skipped += 1;
         continue;
       }

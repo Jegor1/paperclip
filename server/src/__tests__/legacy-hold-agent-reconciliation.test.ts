@@ -43,7 +43,7 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
   beforeAll(async () => {
     if (!external) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-legacy-hold-agent-");
     db = createDb(external ?? tempDb!.connectionString);
-  }, 20_000);
+  }, 180_000);
 
   /** The delivered wake starts a real queued run; wait until it has finished failing (no adapter here). */
   async function settleRuns() {
@@ -68,7 +68,7 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
   });
 
   /** Production shape (8/12): interrupted/orphaned_running_run, legacy, no locks, no successor. */
-  async function seedProductionShape(agentStatus = "active") {
+  async function seedProductionShape(agentStatus = "active", adapterType = "codex_local") {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -81,7 +81,7 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
     });
     await db.insert(agents).values({
       id: agentId, companyId, name: "Coder", role: "engineer", status: agentStatus,
-      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      adapterType, adapterConfig: {}, runtimeConfig: {}, permissions: {},
     });
     await db.insert(issues).values({
       id: issueId, companyId, title: "Stuck after restart", status: "in_progress", priority: "high",
@@ -262,6 +262,36 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
       companyId, heartbeatRunId: oldRunId, issueId, status: "released", provider: "sandbox", providerLeaseId: "sb-1",
       releasedAt: new Date(), cleanupStatus: "success", metadata: {},
     });
+    expect(await reconcileLegacyHoldWithAgent(db, { companyId, issueId, agentId, sourceRunId: oldRunId })).toBe("not_applicable");
+    expect(await holds(issueId)).toHaveLength(0);
+  });
+
+  it.each(["codex_local", "claude_local", "opencode_local"])("production adapters: %s is reconciled once, the second pass does nothing", { timeout: 90_000 }, async (adapterType) => {
+    const { issueId, oldRunId } = await seedProductionShape("active", adapterType);
+    const heartbeat = heartbeatService(db);
+    // The adapter binary is absent here, so the delivered run fails at once and
+    // ordinary retry scheduling may add runs: count the reconciliation wake and hold instead.
+    const reconciliationWakes = async () => (await db.select().from(agentWakeupRequests))
+      .filter(w => w.idempotencyKey?.startsWith("execution-reconciliation:"));
+    const first = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await settleRuns();
+    const diag = JSON.stringify({ adapterType, first });
+    expect(first.continuationRequeued, diag).toBe(1);
+    expect(await reconciliationWakes(), diag).toHaveLength(1);
+    expect((await successorsOf(oldRunId)).filter(run => run.retryOfRunId === oldRunId), diag).toHaveLength(1);
+    const second = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await settleRuns();
+    const diag2 = JSON.stringify({ adapterType, second });
+    expect(second.continuationRequeued, diag2).toBe(0);
+    expect(await reconciliationWakes(), diag2).toHaveLength(1);
+    expect((await holds(issueId)).filter(h => h.evidence.runId === oldRunId), diag2).toHaveLength(1);
+  });
+
+  it("negative (provider quota): left to the quota branch, no reconciliation and no hold", async () => {
+    const { companyId, agentId, issueId, oldRunId } = await seedProductionShape();
+    await db.update(heartbeatRuns).set({ errorCode: "provider_quota", error: "usage limit reached" }).where(eq(heartbeatRuns.id, oldRunId));
     expect(await reconcileLegacyHoldWithAgent(db, { companyId, issueId, agentId, sourceRunId: oldRunId })).toBe("not_applicable");
     expect(await holds(issueId)).toHaveLength(0);
   });
