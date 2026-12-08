@@ -1,4 +1,4 @@
--- AGE-5947: confine di scrittura della Verifica. Si lancia UNA volta da superuser, dopo la migrazione 0335:
+-- AGE-5947: confine di scrittura della Verifica. Si lancia UNA volta da superuser, dopo la migrazione 0418:
 --   psql -v ON_ERROR_STOP=1 -v app_role=<ruolo dell'app> [-v declassa_app=1] -f irrigidisci.sql
 -- Rilanciarlo è innocuo. Il login paperclip_crea_task nasce senza password (non può entrare): la password si mette
 -- dopo con password-crea-task.sh, mai negli argomenti di un comando. Alla fine stampa verifica.stato_confine().
@@ -17,7 +17,7 @@ BEGIN
 		RAISE EXCEPTION 'irrigidisci.sql va lanciato da superuser, non da %', current_user;
 	END IF;
 	IF to_regnamespace('verifica') IS NULL THEN
-		RAISE EXCEPTION 'manca lo schema verifica: prima la migrazione 0335';
+		RAISE EXCEPTION 'manca lo schema verifica: prima la migrazione 0418';
 	END IF;
 	IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_setting('verifica.app_role')) THEN
 		RAISE EXCEPTION 'ruolo dell''app % inesistente', current_setting('verifica.app_role');

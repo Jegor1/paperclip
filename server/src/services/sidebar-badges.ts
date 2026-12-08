@@ -45,6 +45,7 @@ export function sidebarBadgeService(db: Db) {
           and(
             eq(approvals.companyId, companyId),
             inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
+            boardApprovalQueueCondition(),
             extra?.approvalReadCondition,
           ),
         )

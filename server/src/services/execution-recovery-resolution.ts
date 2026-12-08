@@ -695,7 +695,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
       and(
         not(conversationRecoveryActionPredicate()!),
         sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
-        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
         // A fresh continuation that backed off is checked again when due.
         freshContinuationCheckDue(new Date()),
@@ -732,7 +732,7 @@ export function obsoleteExecutionConversationHold() {
     conversationRecoveryActionPredicate(),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
     or(
-      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
       sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
     ),
   );
@@ -897,7 +897,9 @@ export async function settleUnrecoverableExecutions(
           !isSupersededConversationRun(task, run) &&
           action.returnOwnerAgentId !== null &&
           task.assigneeAgentId === action.returnOwnerAgentId &&
-          !["done", "cancelled"].includes(task.status) &&
+          // A newer todo/backlog transition releases this run's authority.
+          // A stale disposition must not reverse the operator's decision.
+          !["todo", "backlog", "done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
         // Exact recovery is ruled out. Unless the cause is the person's, the
@@ -967,7 +969,7 @@ export async function settleUnrecoverableExecutions(
               automaticRecovery: {
                 policy: "preserve_without_replay_v1",
                 runId: run.id,
-                replay: "blocked",
+                replay,
                 actionOutcome: "unknown",
                 recordedAt: now.toISOString(),
               },
@@ -1005,7 +1007,7 @@ export async function settleUnrecoverableExecutions(
             recoveryActionId: action.id,
             cause: action.cause,
             automaticRecovery: "preserve_without_replay_v1",
-            replay: "blocked",
+            replay,
           },
         });
         options.failpoint?.("persisted");

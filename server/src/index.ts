@@ -67,6 +67,7 @@ import {
 } from "./services/native-runtime/native-workspace-sync-retention.js";
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
+import { configureVerificaWriterFromEnv } from "./services/verifica-store.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
@@ -191,6 +192,7 @@ import {
 import { questionResponseDeliveryService, registerQuestionResponseDeliveryWork } from "./services/question-response-delivery.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
 import { registerStatusCardEvaluationWork, statusCardEvaluationService } from "./services/status-card-evaluation.js";
+import { verificationApproverWork } from "./services/verification-approver-work.js";
 import { createSecretProposalsService } from "./services/secret-proposals.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { historicalCleanupVerificationService } from "./services/historical-cleanup-verification.js";
@@ -759,6 +761,8 @@ async function startServerWithDatabaseTeardown(
     resolvedEmbeddedPostgresPort = port;
     startupDbInfo = { mode: "embedded-postgres", dataDir, port };
   }
+  // Verifica separata (AGE-5951): connessione esclusiva di crea-task, da file, distinta da quella dell'app.
+  configureVerificaWriterFromEnv();
 
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and
@@ -1325,7 +1329,6 @@ async function startServerWithDatabaseTeardown(
   }>) | null = null;
   let heartbeatSchedulerStopped = false;
   const heartbeatSchedulerInFlight = new Set<Promise<void>>();
-  let periodicHeartbeatRecoveryInFlight = false;
   const trackHeartbeatSchedulerWork = (work: Promise<unknown>) => {
     const finishIdleWork = beginIdleTrackedWork();
     let tracked: Promise<void>;
@@ -1678,6 +1681,9 @@ async function startServerWithDatabaseTeardown(
     const routines = routineService(db as any, { pluginWorkerManager });
     const statusCardEvaluation = statusCardEvaluationService(db as any, heartbeat);
     const issues = issueService(db as any);
+    const verificationApprovers = verificationApproverWork(db as any, { issues: issues as any, wakeup: heartbeat.wakeup as any });
+    const VERIFICATION_APPROVER_SWEEP_MS = 10 * 60_000;
+    let lastVerificationApproverSweepAt = 0;
     const mergedPullRequestConfirmations = issueThreadInteractionService(db as any, {
       wakeup: heartbeat.wakeup,
     });
@@ -1877,6 +1883,13 @@ async function startServerWithDatabaseTeardown(
             "startup session-goal recovery resumed durable agent goals",
           );
         }
+        const aiConnectionRestored = await heartbeat.reconcileAiConnectionBlockedIssues().catch((err: unknown) => {
+          logger.error({ err }, "startup AI-connection recovery failed");
+          return null;
+        });
+        if (aiConnectionRestored && aiConnectionRestored.restored > 0) {
+          logger.warn({ ...aiConnectionRestored }, "startup recovery restarted tasks blocked by an unavailable AI connection");
+        }
         const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
           logger.error({ err }, "startup escalation recovery failed");
           return null;
@@ -1884,7 +1897,7 @@ async function startServerWithDatabaseTeardown(
         if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
           logger.warn({ ...escalationRestored }, "startup recovery restarted tasks blocked by a board escalation");
         }
-        const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
+        const reconciled = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
         if (
           reconciled.assignmentDispatched > 0 ||
           reconciled.dispatchRequeued > 0 ||
@@ -2122,6 +2135,21 @@ async function startServerWithDatabaseTeardown(
       });
       await step("attention_retention", () => registerAttentionRetentionWork(deliveryWork, attentionRetentionService(db as any),
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
+      await step("verification_approver_retries", () => {
+        let nextRunAt = Date.now();
+        return deliveryWork.register(DELIVERY_QUEUES.verificationApprovers, {
+          retryMs: 60_000,
+          pausePassiveMaintenance: true,
+          run: async () => {
+            nextRunAt = Date.now() + 10 * 60_000;
+            if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped) return;
+            const result = await verificationApprovers.retryPending({ now: new Date(), limit: 10 });
+            if (result.esaminate > 0) logger.info({ ...result }, "giro di risveglio degli approvatori della verifica");
+          },
+          hasPending: async () => Date.now() >= nextRunAt,
+          nextRunAt: () => nextRunAt,
+        }).ready;
+      });
     };
 
     const startHeartbeatScheduler = () => {

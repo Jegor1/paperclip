@@ -9,6 +9,7 @@ import { fetchCodexQuota } from "@paperclipai/adapter-codex-local/server";
 import { fetchClaudeQuota } from "@paperclipai/adapter-claude-local/server";
 import { aiConnectionService } from "./ai-connections.js";
 import { trackIdleWork } from "./task-admission.js";
+import { quotaHistory, recordQuotaObservations } from "./quota-history.js";
 
 const accountRequests = new Map<string, { expires: number; result: Promise<ProviderQuotaResult> }>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
@@ -96,7 +97,12 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           } else {
             windows = await fetchClaudeQuota(value, controller.signal);
           }
-          return { ...base, ok: true, windows, capturedAt: new Date().toISOString() };
+          const capturedAt = new Date().toISOString();
+          // AGE-7565: keep the successful reading; history failures never hide the live quota.
+          await recordQuotaObservations(db, { companyId, provider: base.provider, connectionId: row.connection.id, grantId: row.grant.id,
+            accountLabel: base.accountLabel, source: base.source, observedAt: capturedAt, windows })
+            .catch(() => logger.warn({ companyId, provider: base.provider }, "Quota history not recorded"));
+          return { ...base, ok: true, windows, capturedAt };
         } catch (error) {
           const message = error instanceof Error ? error.message : "Quota unavailable";
           const missing = message === "credentials_unavailable";
@@ -132,6 +138,12 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
     }
   }));
   return results;
+}
+
+/** AGE-7565: seven-day plan-quota history for the managed accounts this board user can see. */
+export async function fetchCompanyQuotaHistory(db: Db, companyId: string, userId: string) {
+  const accounts = await aiConnectionService(db).quotaAccounts(companyId, userId);
+  return quotaHistory(db, companyId, accounts.map(row => ({ connectionId: row.connection.id, grantId: row.grant.id })));
 }
 
 const QUOTA_PROVIDER_TIMEOUT_MS = 20_000;

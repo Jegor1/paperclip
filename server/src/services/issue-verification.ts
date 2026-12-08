@@ -10,6 +10,8 @@ import { createHash } from "node:crypto";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { agents, approvals, issueApprovals, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { getVerificaWriter, readStoredVerifica } from "./verifica-store.js";
+import { logger } from "../middleware/logger.js";
 
 export const VERIFICATION_APPROVAL_TYPE = "verification_change";
 export const VERIFICA_HEADING = "## Verifica";
@@ -296,7 +298,7 @@ export function assertVerificaOnUpdate(existing: IssueLike, patch: { description
       const same = after.count === before.count && after.text === before.text;
       const isApproved = approved !== undefined && after.count === 1 && after.text === approved;
       if (!same && !isApproved) {
-        throw unprocessable(
+        throw forbidden(
           "Modifica rifiutata: la verifica del task è immutabile (regola di Jegor, AGE-5163). Non si cambia né via descrizione, né via documenti, né via API. "
             + "Se va davvero cambiata: richiesta motivata, approvata da un agente di un vendor diverso dal tuo "
             + "(pc.chiedi_modifica_verifica(task, proposta, motivo, approvatore) oppure POST /api/issues/<id>/verifica/richieste).",
@@ -318,6 +320,47 @@ export function assertVerificaOnUpdate(existing: IssueLike, patch: { description
       { code: "verifica_mancante_per_done" },
     );
   }
+}
+
+export type VerificaPatchOutcome =
+  | { kind: "none" }
+  | { kind: "ok"; description: string | null }
+  | { kind: "first"; description: string; testo: string }
+  | { kind: "tamper"; proposta: string; campo: "descrizione" | "verifica" };
+
+/**
+ * PATCH di un task (AGE-5951). `existing.description` è già allineata alla Verifica autorevole, `rawDescription`
+ * è quella salvata. Una descrizione senza sezione non tocca la Verifica: il server la rimette uguale. Una sezione
+ * uguale alla Verifica (o a quella salvata, se l'app la mostrava vecchia) passa. Ogni altro testo, o il campo
+ * `verifica` nel corpo, è un tentativo di modificarla.
+ */
+export function evaluateVerificaPatch(
+  existing: { description: string | null },
+  rawDescription: string | null,
+  patch: { description?: string | null; verifica?: unknown },
+): VerificaPatchOutcome {
+  const current = parseVerifica(existing.description);
+  if (patch.verifica !== undefined) {
+    const proposta = typeof patch.verifica === "string" ? normalizeVerificaText(patch.verifica) : JSON.stringify(patch.verifica);
+    if (current.count === 0 || proposta !== current.text) return { kind: "tamper", proposta, campo: "verifica" };
+  }
+  if (patch.description === undefined) return { kind: "none" };
+  const next = parseVerifica(patch.description);
+  if (current.count === 0) {
+    return next.count > 0 && patch.description
+      ? { kind: "first", description: patch.description, testo: next.text ?? "" }
+      : { kind: "ok", description: patch.description };
+  }
+  const raw = parseVerifica(rawDescription);
+  const echoesCurrent = next.count === 1 && next.text === current.text;
+  const echoesSaved = next.count === 1 && raw.count === 1 && next.text === raw.text;
+  if (next.count === 0 || echoesCurrent || echoesSaved) {
+    return {
+      kind: "ok",
+      description: echoesCurrent ? patch.description : replaceVerificaSection(patch.description, current.text ?? ""),
+    };
+  }
+  return { kind: "tamper", proposta: next.count === 1 ? (next.text ?? "") : (patch.description ?? ""), campo: "descrizione" };
 }
 
 /** Un task nuovo (creato dopo l'entrata in vigore) arrivato senza verifica non si lavora finché qualcuno non la scrive. */
@@ -565,16 +608,39 @@ export function issueVerificationService(db: Db, deps: {
       if (!closed) throw conflict("La richiesta è stata decisa nel frattempo.", { code: "richiesta_chiusa" });
 
       if (approve) {
-        try {
-          const next = replaceVerificaSection(issue.description, payload.proposta);
-          await withApprovedVerificaChange(issue.id, payload.proposta, () => deps.applyDescription(issue.id, next, actor));
-        } catch (error) {
-          // non applicata: la richiesta torna in attesa
-          await db
-            .update(approvals)
-            .set({ status: "pending", payload: payload as unknown as Record<string, unknown>, decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date() })
-            .where(eq(approvals.id, request.id));
-          throw error;
+        const reopen = () => db
+          .update(approvals)
+          .set({ status: "pending", payload: payload as unknown as Record<string, unknown>, decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date() })
+          .where(eq(approvals.id, request.id));
+        const next = replaceVerificaSection(issue.description, payload.proposta);
+        const applyCopy = () => withApprovedVerificaChange(issue.id, payload.proposta, () => deps.applyDescription(issue.id, next, actor));
+        // Verifica separata (AGE-5951): se il task ha la riga in tabella, la cambia solo la connessione esclusiva, e
+        // quella scrittura è il punto in cui la modifica è applicata. Prima, un errore rimette la richiesta in attesa;
+        // dopo, la richiesta resta approvata come la tabella, e la copia nella descrizione che non riesce si riallinea
+        // alla lettura (withAuthoritativeVerifica): tabella e stato della richiesta non divergono mai.
+        if (await readStoredVerifica(db, issue.id)) {
+          try {
+            const writer = getVerificaWriter();
+            if (!writer) {
+              throw unprocessable("La Verifica di questo task si cambia solo con la connessione di crea-task, che su questo server non è configurata.",
+                { code: "verifica_scrittura_non_configurata" });
+            }
+            await writer.updateApproved({ issueId: issue.id, testo: payload.proposta, approvalId: request.id });
+          } catch (error) {
+            await reopen();
+            throw error;
+          }
+          await applyCopy().catch((error) =>
+            logger.error({ err: error, issueId: issue.id, approvalId: request.id },
+              "Verifica cambiata in tabella, copia nella descrizione non riuscita: si riallinea alla lettura"));
+        } else {
+          // regola della descrizione (AGE-5163): la modifica è la descrizione stessa, se non riesce la richiesta torna in attesa
+          try {
+            await applyCopy();
+          } catch (error) {
+            await reopen();
+            throw error;
+          }
         }
       }
       return { approval: closed, payload: { ...payload, decisione }, requesterAgentId: request.requestedByAgentId };

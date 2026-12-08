@@ -70,7 +70,11 @@ import {
   getIssueContinuationSummaryDocument,
 } from "../../../services/issue-continuation-summary.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
-import { decideQueuedRunStaleness, decideScheduledRetryGate } from "../domain/policy.js";
+import {
+  decideQueuedRunOwnership,
+  decideQueuedRunStaleness,
+  decideScheduledRetryGate,
+} from "../domain/policy.js";
 import type {
   QueuedRunFacts,
   ReviewParticipantFacts,
@@ -87,12 +91,14 @@ import {
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
+  DecideQueuedRunOwnershipInput,
   DispatchResolvedInteractionInput,
   DispatchResolvedInteractionOutcome,
   DueRetryRun,
   EvaluateScheduledRetryGateInput,
   ListDueRetriesInput,
   PromoteOrCancelDueRetryInput,
+  QueuedRunOwnershipReader,
   RunDispatchWriter,
   ScheduledRetryReader,
 } from "../application/ports.js";
@@ -237,7 +243,7 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter {
+): ScheduledRetryReader & RunDispatchWriter & QueuedRunOwnershipReader {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -1217,6 +1223,11 @@ export function createPostgresRunDispatchAdapter(
             ...(decision.errorCode === "execution_reconciliation_required"
               ? { executionWait: decision.details }
               : {}),
+            // Never-started evidence lets the release promote the new
+            // assignee's deferred wake; an operator Stop never carries it.
+            ...(decision.errorCode === "issue_assignee_changed" && expectedStatus === "queued" && !run.startedAt
+              ? { executionRecovery: { kind: "stale_queued_run", providerWorkStarted: false } }
+              : {}),
             effectiveTimeoutSec: 0,
             timeoutConfigured: false,
             timeoutSource: "stale_queued_run_gate",
@@ -1354,6 +1365,33 @@ export function createPostgresRunDispatchAdapter(
       tx,
     );
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
+  }
+
+  /**
+   * Decides whether a queued run's agent still owns its issue, reading the
+   * same facts as the queued-run staleness gate inside the caller's
+   * transaction (which already holds the issue lock).
+   */
+  async function decideQueuedRunOwnershipInTx(input: DecideQueuedRunOwnershipInput) {
+    const run = input.run;
+    const contextSnapshot = parseObject(run.contextSnapshot);
+    const issueId = readNonEmptyString(contextSnapshot.issueId);
+    if (!issueId) return "current_owner" as const;
+    const facts = await loadStalenessFacts(
+      {
+        runId: run.id,
+        companyId: run.companyId,
+        agentId: run.agentId,
+        responsibleUserId: run.responsibleUserId,
+        conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
+        issueId,
+        contextSnapshot,
+        scheduledRetryReason: run.scheduledRetryReason,
+      },
+      new Date(),
+      input.tx,
+    );
+    return decideQueuedRunOwnership(facts);
   }
 
   /**
@@ -1635,6 +1673,7 @@ export function createPostgresRunDispatchAdapter(
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
+    decideQueuedRunOwnershipInTx,
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,
   };

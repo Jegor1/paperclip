@@ -3378,6 +3378,37 @@ export function recoveryService(
     return openChildren;
   }
 
+  async function childrenNotBlockedBySource(
+    issue: Pick<RecoveryIssue, "id" | "companyId">,
+    children: Array<{ id: string; identifier: string | null }>,
+  ) {
+    if (children.length === 0) return children;
+    // A child waiting on the source can look healthy because that wait is
+    // durable. It cannot be used as the source's blocker: that reverses the
+    // existing dependency and closes a cycle (possibly through other issues).
+    const edges = await db
+      .select({ blockerId: issueRelations.issueId, blockedId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.type, "blocks")));
+    const adjacency = new Map<string, string[]>();
+    for (const edge of edges) {
+      const blocked = adjacency.get(edge.blockerId) ?? [];
+      blocked.push(edge.blockedId);
+      adjacency.set(edge.blockerId, blocked);
+    }
+    const blockedBySource = new Set([issue.id]);
+    const pending = [issue.id];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      for (const blockedId of adjacency.get(current) ?? []) {
+        if (blockedBySource.has(blockedId)) continue;
+        blockedBySource.add(blockedId);
+        pending.push(blockedId);
+      }
+    }
+    return children.filter((child) => !blockedBySource.has(child.id));
+  }
+
   async function resolveContinuationWaitingOnReview(
     issue: RecoveryIssue,
   ) {
@@ -3976,14 +4007,15 @@ export function recoveryService(
           healthyOpenChildIssues(issue),
           sourceHasNewPathOutsideRecoveryAction(action),
         ]);
+      const eligibleChildren = await childrenNotBlockedBySource(issue, healthyChildren);
       const durablePathRestored =
         action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
       if (
         durablePathRestored ||
-        healthyChildren.length > 0 ||
+        eligibleChildren.length > 0 ||
         hasNewSourcePath
       ) {
-        if (healthyChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
+        if (eligibleChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
           const blockerIds = await existingUnresolvedBlockerIssueIds(
             issue.companyId,
             issue.id,
@@ -3994,13 +4026,13 @@ export function recoveryService(
               blockedByIssueIds: [
                 ...new Set([
                   ...blockerIds,
-                  ...healthyChildren.map((child) => child.id),
+                  ...eligibleChildren.map((child) => child.id),
                 ]),
               ],
             });
           } catch (err) {
-            // A child that the source already blocks would close a cycle.
-            // One bad pair must not abort startup recovery for every issue.
+            // An existing or concurrent dependency can make this child cyclic.
+            // Keep the issue guard and skip the pair without aborting startup recovery.
             logger.warn(
               { err, issueId: issue.id, actionId: action.id },
               "recovery: cannot block source on its children, skipping",
@@ -4018,7 +4050,7 @@ export function recoveryService(
           outcome: "restored",
           resolutionNote: durablePathRestored
             ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
-            : healthyChildren.length > 0
+            : eligibleChildren.length > 0
               ? "durable_path_restored:healthy_child"
               : "new_source_execution_path",
         });
@@ -4143,7 +4175,7 @@ export function recoveryService(
     await issuesSvc.addComment(
       input.issue.id,
       [
-        "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
+        "Paperclip could not complete the bounded original-owner disposition repair without a durable source-state change.",
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
@@ -4266,7 +4298,8 @@ export function recoveryService(
           isPluginManagedIssueLifecycle(issue) || routine.length > 0 || workspaceChildren.length > 0 ||
           Boolean(goal[0]?.status && goal[0].status !== "complete") || Boolean(active && !ownsRepair),
         conversation: Boolean(issue.conversationAgentId) || isWaitingConversation(issue),
-        agentInvokable: Boolean(agent && await isAgentInvokable(agent) && isHeartbeatWakeOnDemandEnabled(agent)),
+        agentInvokable: Boolean(agent && await isAgentInvokable(agent)),
+        wakeOnDemandEnabled: Boolean(agent && isHeartbeatWakeOnDemandEnabled(agent)),
       },
     });
   }
@@ -4339,6 +4372,7 @@ export function recoveryService(
     const state = await collectDispositionRepairSourceState(db, {
       issue: current,
     });
+    let legacyWakeDisabled = false;
     if (episode) {
       if (!latestRun) return "skipped";
       const decision = await decidePersistedLegacyContinuation(current, latestRun.id, state, episode);
@@ -4351,12 +4385,15 @@ export function recoveryService(
             `durable_path_restored:${state.durablePathReason ?? "unknown"}`,
           );
         }
-        return "skipped";
+        if (decision.reason !== "wake_disabled") return "skipped";
+        legacyWakeDisabled = true;
+        // The successful provider work is already complete. With no on-demand
+        // wake, this open task needs a durable board path, not another run.
       }
       state.fingerprint = legacyDispositionFingerprint(current.companyId, current.id, latestRun.agentId, episode.id);
       // Admission rejected this same episode moments ago: do not create and
       // cancel another repair row every recovery pass while nothing changed.
-      if (isLegacyRepairAdmissionCoolingDown(current.id, state.fingerprint)) return "skipped";
+      if (decision.kind !== "skip" && isLegacyRepairAdmissionCoolingDown(current.id, state.fingerprint)) return "skipped";
     }
     if (state.hasActiveExecutionPath) return "skipped";
     if (state.hasDurableWaitingPath) {
@@ -4413,7 +4450,7 @@ export function recoveryService(
       persistedAttempt,
       historicalAttempt,
     );
-    if (episode && (!ownerInvokable || budgetBlocked)) return "skipped";
+    if (episode && (budgetBlocked || (!ownerInvokable && !legacyWakeDisabled))) return "skipped";
     if (!ownerInvokable || budgetBlocked) {
       const escalated = await escalateDispositionRepair({
         issue: current,
@@ -4484,21 +4521,22 @@ export function recoveryService(
       // Recovery observes candidates before asynchronous policy checks. Serialize
       // its effects with operator decisions; a stale observation grants no new
       // authority to block, assign, or create a recovery action for this task.
+      const observed = input.alreadyBlocked ?? input.issue;
       const current = await tx.select().from(issues).where(and(
         eq(issues.companyId, input.issue.companyId),
         eq(issues.id, input.issue.id),
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || current.hiddenAt
-        || current.status !== input.issue.status
+        || current.status !== observed.status
         || ["done", "cancelled"].includes(current.status)
-        || current.statusVersion !== input.issue.statusVersion
-        || current.lastStatusDecisionId !== input.issue.lastStatusDecisionId
-        || current.assigneeAgentId !== input.issue.assigneeAgentId
-        || current.assigneeUserId !== input.issue.assigneeUserId
-        || current.executionRunId !== input.issue.executionRunId
-        || current.checkoutRunId !== input.issue.checkoutRunId
-        || current.executionAgentNameKey !== input.issue.executionAgentNameKey
-        || current.updatedAt.getTime() !== input.issue.updatedAt.getTime()) {
+        || current.statusVersion !== observed.statusVersion
+        || current.lastStatusDecisionId !== observed.lastStatusDecisionId
+        || current.assigneeAgentId !== observed.assigneeAgentId
+        || current.assigneeUserId !== observed.assigneeUserId
+        || current.executionRunId !== observed.executionRunId
+        || current.checkoutRunId !== observed.checkoutRunId
+        || current.executionAgentNameKey !== observed.executionAgentNameKey
+        || current.updatedAt.getTime() !== observed.updatedAt.getTime()) {
         return null;
       }
 
@@ -4586,7 +4624,7 @@ export function recoveryService(
       input.issue.id,
       tx,
     );
-    const updated = await transactionIssuesSvc.update(input.issue.id, {
+    const updated = input.alreadyBlocked ?? await transactionIssuesSvc.update(input.issue.id, {
       status: "blocked",
       blockedByIssueIds: blockerIds,
       companyGuard: input.issue.companyId,
@@ -6029,6 +6067,14 @@ export function recoveryService(
       }
 
       if (issue.status === "todo") {
+        // A todo may still have an open or cancelled dependency. The normal
+        // dependency wake owns its next dispatch; generic recovery must not
+        // create a wake while that dependency is unresolved.
+        const readiness = await issuesSvc.getDependencyReadiness(issue.id);
+        if (!readiness.isDependencyReady) {
+          result.skipped += 1;
+          continue;
+        }
         // The issue has no live path, so an assignee deferred wake left here
         // is orphaned: promote that row rather than queue a duplicate.
         const orphanPromotion = deps.promoteOrphanDeferredWake

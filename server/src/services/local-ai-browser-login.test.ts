@@ -2,13 +2,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createServer } from "node:http";
+import { localCallbackTarget, startLocalBrowserLogin } from "./local-ai-browser-login.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { startLocalBrowserLogin } from "./local-ai-browser-login.js";
-import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
+import { resolveCodexCommand, startAntigravityBrowserLogin } from "../vendor/paperclip-runner/index.js";
 
 vi.mock("../vendor/paperclip-runner/index.js", () => ({
   resolveCodexCommand: vi.fn(),
+  startAntigravityBrowserLogin: vi.fn(),
 }));
 
 const initialPath = process.env.PATH;
@@ -61,6 +63,16 @@ function resolveFixtureCodexCommand(home: string): string {
 }
 
 describe.skipIf(process.platform === "win32")("local browser subscription login", () => {
+  it("routes Google login to Antigravity without starting a CLI device login", () => {
+    const home = "/private/google-login";
+    const login = { authorizationUrl: "https://accounts.google.com/fixture", abort: vi.fn() };
+    vi.mocked(startAntigravityBrowserLogin).mockReturnValue(login);
+
+    expect(startLocalBrowserLogin("google", home)).toBe(login);
+    expect(startAntigravityBrowserLogin).toHaveBeenCalledExactlyOnceWith(home);
+    expect(resolveCodexCommand).not.toHaveBeenCalled();
+  });
+
   it.each(["native", "arm32", "musl", "glibc-2.38", "glibc-3.0", "unknown"])("uses the selected Codex command with its credential home and ambient HOME/cwd (%s)", async platform => {
     const legacy = platform === "arm32";
     if (platform === "native") targetPlatform("linux", "x64");

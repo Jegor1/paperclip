@@ -16,6 +16,7 @@ export interface LegacyContinuationInput {
     ownedLifecycle: boolean;
     conversation: boolean;
     agentInvokable: boolean;
+    wakeOnDemandEnabled: boolean;
   };
 }
 export interface LegacyDispositionEpisode {
@@ -95,6 +96,7 @@ export function decideLegacyContinuation(input: LegacyContinuationInput):
     [gates.activeExecution, "existing_execution"], [gates.ownedLifecycle, "owned_lifecycle"],
     [gates.conversation, "conversation"],
     [!gates.agentInvokable || ["paused", "terminated", "pending_approval"].includes(agent.status), "agent_not_invokable"],
+    [!gates.wakeOnDemandEnabled, "wake_disabled"],
   ] as const) if (blocked) return { kind: "skip", reason };
   if (episode.attempt >= episode.maxAttempts) return { kind: "exhausted", attempt: episode.attempt, maxAttempts: episode.maxAttempts };
   const nextAttempt = episode.attempt + 1;

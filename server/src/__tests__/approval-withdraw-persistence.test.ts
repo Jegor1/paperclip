@@ -66,16 +66,10 @@ const reason = "Superata: il run context dello Sbloccatore è stato corretto.";
     // requestRevision reads the approval as pending; the withdraw commits
     // right before its update runs.
     const racing = Object.create(db) as Db;
-    racing.update = ((table: typeof approvals) => ({
-      set: (values: Partial<typeof approvals.$inferInsert>) => ({
-        where: (condition: Parameters<ReturnType<ReturnType<Db["update"]>["set"]>["where"]>[0]) => ({
-          returning: async () => {
-            await approvalRecords(db).withdraw(approval.id, agentId, reason);
-            return db.update(table).set(values).where(condition).returning();
-          },
-        }),
-      }),
-    })) as unknown as Db["update"];
+    racing.transaction = (async (...args: Parameters<Db["transaction"]>) => {
+      await approvalRecords(db).withdraw(approval.id, agentId, reason);
+      return db.transaction(...args);
+    }) as Db["transaction"];
 
     await expect(approvalRecords(racing).requestRevision(approval.id, "user-board", "Rivedi")).rejects.toThrow(
       "Only pending approvals can request revision",

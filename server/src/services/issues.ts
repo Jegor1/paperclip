@@ -1,5 +1,6 @@
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { assertBlockedHasPath } from "./blocked-path.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -44,7 +45,8 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectA
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
+import { assertVerificaOnCreate, assertVerificaOnUpdate, parseVerifica } from "./issue-verification.js";
+import { withAuthoritativeVerifica, writeFirstVerifica } from "./verifica-store.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
@@ -186,6 +188,7 @@ import {
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
+import { wakeCancelledBlockerDependents } from "./issue-blocker-cancelled-wakeups.js";
 import { parseObject } from "../adapters/utils.js";
 import {
   hydrateSuccessfulRunHandoffLiveness,
@@ -341,12 +344,22 @@ const ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS = [
   "issue.tree_hold_wakeup_deferred",
 ] as const;
 
-export type IssuePostCommitAction = {
-  type: "cancel_native_question_run";
-  runId: string;
-  issueId: string;
-  issueStatus: string;
-};
+export type IssuePostCommitAction =
+  | {
+      type: "cancel_native_question_run";
+      runId: string;
+      issueId: string;
+      issueStatus: string;
+    }
+  | {
+      // Blocco annullato (AGE-7104): queued by every transition to cancelled
+      // that goes through `update`, so all cancellation paths wake dependents.
+      type: "wake_cancelled_blocker_dependents";
+      companyId: string;
+      blockerIssueId: string;
+      requestedByActorType: "agent" | "user" | "system";
+      requestedByActorId: string | null;
+    };
 
 /** Execute side effects that must never run before the issue transaction commits. */
 export async function executeIssuePostCommitActions(
@@ -354,14 +367,54 @@ export async function executeIssuePostCommitActions(
   actions: readonly IssuePostCommitAction[],
 ): Promise<void> {
   if (actions.length === 0) return;
-  const { heartbeatService } = await import("./heartbeat.js");
-  const heartbeat = heartbeatService(db);
+  // Loaded on first use: most cancellations have no blocked dependent to wake.
+  let heartbeatInstance: ReturnType<typeof import("./heartbeat.js").heartbeatService> | null = null;
+  const getHeartbeat = async () => {
+    if (!heartbeatInstance) {
+      const { heartbeatService } = await import("./heartbeat.js");
+      heartbeatInstance = heartbeatService(db);
+    }
+    return heartbeatInstance;
+  };
   const cancelledRunIds = new Set<string>();
+  const wokenBlockerIds = new Set<string>();
   for (const action of actions) {
+    if (action.type === "wake_cancelled_blocker_dependents") {
+      if (wokenBlockerIds.has(action.blockerIssueId)) continue;
+      wokenBlockerIds.add(action.blockerIssueId);
+      try {
+        const result = await wakeCancelledBlockerDependents(db, {
+          ...action,
+          listDependents: (blockerIssueId) =>
+            issueService(db).listBlockedDependentsForCancelledBlocker(blockerIssueId),
+          wakeup: async (agentId, opts) => (await getHeartbeat()).wakeup(agentId, opts),
+          onWakeError: (err, dependentIssueId, attempt) =>
+            logger.warn(
+              { err, issueId: action.blockerIssueId, dependentIssueId, attempt },
+              "failed to wake dependent of cancelled blocker",
+            ),
+        });
+        if (result.failed.length > 0) {
+          logger.error(
+            {
+              issueId: action.blockerIssueId,
+              undeliveredDependentIssueIds: result.failed.map((wake) => wake.dependentIssueId),
+            },
+            "blocker-cancelled wakes not delivered after retries",
+          );
+        }
+      } catch (err) {
+        logger.warn(
+          { err, issueId: action.blockerIssueId },
+          "failed to wake dependents of cancelled blocker",
+        );
+      }
+      continue;
+    }
     if (cancelledRunIds.has(action.runId)) continue;
     cancelledRunIds.add(action.runId);
     try {
-      await heartbeat.cancelRun(
+      await (await getHeartbeat()).cancelRun(
         action.runId,
         "Task closed while waiting for operator input",
         {
@@ -10067,6 +10120,55 @@ export function issueService(db: Db) {
         }));
     },
 
+    // Blocco annullato (AGE-7104): blocked dependents with an agent assignee that
+    // still hold a `blocks` relation to a cancelled blocker, same company only.
+    listBlockedDependentsForCancelledBlocker: async (blockerIssueId: string) => {
+      const blockerIssue = await db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          status: issues.status,
+          cancelledAt: issues.cancelledAt,
+        })
+        .from(issues)
+        .where(eq(issues.id, blockerIssueId))
+        .then((rows) => rows[0] ?? null);
+      if (!blockerIssue || blockerIssue.status !== "cancelled") return [];
+
+      const rows = await db
+        .select({
+          id: issues.id,
+          assigneeAgentId: issues.assigneeAgentId,
+        })
+        .from(issueRelations)
+        .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
+        .where(
+          and(
+            eq(issueRelations.companyId, blockerIssue.companyId),
+            eq(issueRelations.type, "blocks"),
+            eq(issueRelations.issueId, blockerIssueId),
+            eq(issues.companyId, blockerIssue.companyId),
+            eq(issues.status, "blocked"),
+            isNotNull(issues.assigneeAgentId),
+            isNull(issues.conversationAgentId),
+          ),
+        );
+
+      const seen = new Set<string>();
+      return rows
+        .filter((row) => {
+          if (seen.has(row.id)) return false;
+          seen.add(row.id);
+          return true;
+        })
+        .map((row) => ({
+          id: row.id,
+          assigneeAgentId: row.assigneeAgentId!,
+          cancelledBlockerIssueId: blockerIssue.id,
+          blockerCancelledAt: blockerIssue.cancelledAt,
+        }));
+    },
+
     getWakeableParentAfterChildCompletion: async (
       parentIssueId: string,
       completedChildResult?: { issueId: string; summary: string | null } | null,
@@ -10805,6 +10907,7 @@ export function issueService(db: Db) {
       ) {
         throw unprocessable("in_progress issues require an assignee");
       }
+      let insertedNewIssue = false;
       const persist = async (tx: DbTransaction) => {
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
         if (generateConversationTitle) {
@@ -11462,6 +11565,14 @@ export function issueService(db: Db) {
             tx,
           );
         }
+        if (issue.status === "blocked") {
+          // AGE-8414: a task cannot be born blocked without a way out.
+          await assertBlockedHasPath(tx as unknown as Db, {
+            companyId,
+            issueId: issue.id,
+            unblockDescriptor: issue.unblockDescriptor,
+          });
+        }
         if (initialPlan?.trim()) {
           await documentService(tx as unknown as Db).upsertIssueDocument({
             issueId: issue.id, key: "plan", title: "Plan", format: "markdown", body: initialPlan,
@@ -11476,14 +11587,23 @@ export function issueService(db: Db) {
           [enriched],
           tx,
         );
+        // Verifica separata (AGE-5951): la scrive crea-task con la sua connessione esclusiva, per ultima prima del
+        // commit. Se non riesce l'errore annulla la transazione: nessun task senza la sua Verifica autorevole. Una
+        // riga rimasta da un tentativo non arrivato al commit vale solo con lo stesso testo (altrimenti 409).
+        const verifica = parseVerifica(issue.description);
+        if (verifica.count === 1 && verifica.text) {
+          await writeFirstVerifica({
+            issueId: issue.id,
+            companyId,
+            testo: verifica.text,
+            agentId: issueData.createdByAgentId ?? null,
+            userId: issueData.createdByUserId ?? null,
+          });
+        }
         insertedNewIssue = true;
         return withRelations;
       };
-      let insertedNewIssue = false;
-      const created = dbOrTx === db
-        ? await db.transaction(persist)
-        : await persist(dbOrTx as DbTransaction);
-      // Deduplicated returns are existing rows; only a fresh insert reports an adjustment.
+      const created = dbOrTx === db ? await db.transaction(persist) : await persist(dbOrTx as DbTransaction);
       return withParentAdjustment(created, insertedNewIssue ? parentAdjustment : null);
     },
 
@@ -11931,7 +12051,10 @@ export function issueService(db: Db) {
           : { ...rest, parentId: plan.parentId };
       }
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
-      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      // Verifica separata (AGE-5951): il confronto si fa con la riga in tabella, se c'è.
+      if (data.description !== undefined || data.status === "done") {
+        assertVerificaOnUpdate(await withAuthoritativeVerifica(dbOrTx as Db, existing), { description: data.description, status: data.status });
+      }
       // AGE-5208: il vincolo «verifica prima del lavoro» è solo su done: qui non si blocca (faceva fallire i giri).
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
@@ -12608,7 +12731,18 @@ export function issueService(db: Db) {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });
         }
-        if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
+        // Compare with the row read under the lock: `existing` may predate a
+        // concurrent reopen, and this request would then cancel it again.
+        if (receiptExisting.status !== "cancelled" && updated.status === "cancelled") {
+          queuedPostCommitActions.push({
+            type: "wake_cancelled_blocker_dependents",
+            companyId: updated.companyId,
+            blockerIssueId: updated.id,
+            requestedByActorType: actorAgentId ? "agent" : actorUserId ? "user" : "system",
+            requestedByActorId: actorAgentId ?? actorUserId ?? null,
+          });
+        }
+        if (workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
             task: updated, actor: workspaceSelectionActor,
           }, tx);
@@ -12803,21 +12937,24 @@ export function issueService(db: Db) {
             tx,
           );
         }
-        const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
-        emitTaskStatusTransitionAfterCommit({
-          companyId: updated.companyId,
-          previousStatus: receiptExisting.status,
-          nextStatus: updated.status,
-          parentId: updated.parentId,
-          conversationAgentId: updated.conversationAgentId,
-          actorAgentId,
-          actorUserId,
-          unblockDescriptor: updated.unblockDescriptor,
-          taskCreatedByUserId: updated.createdByUserId,
-          taskResponsibleUserId: updated.responsibleUserId,
-          runOwnerUserId: actorUserId,
-          hasOpenBlockers: enteredBlocked && await hasUnfinishedBlockers(tx, updated),
-        });
+        // AGE-8414: an agent or user write that touches the way out of a
+        // blocked task (entering blocked, editing blockers or the reason)
+        // must leave one in place, even if the task was already blocked.
+        // System recovery writes carry no actor and open their own
+        // board-owned recovery action, so they are not checked here.
+        if (
+          updated.status === "blocked" &&
+          (actorAgentId || actorUserId) &&
+          (existing.status !== "blocked" ||
+            blockedByIssueIds !== undefined ||
+            issueData.unblockDescriptor !== undefined)
+        ) {
+          await assertBlockedHasPath(tx as unknown as Db, {
+            companyId: existing.companyId,
+            issueId: updated.id,
+            unblockDescriptor: updated.unblockDescriptor,
+          });
+        }
         if (
           issueData.executionWorkspaceSettings !== undefined &&
           nextExecutionWorkspaceId &&

@@ -4670,6 +4670,121 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     expect(wakeable[0]?.blockerIssueIds).toHaveLength(2);
   });
 
+  it("lists each blocked dependent of a cancelled blocker once and keeps the relation (AGE-7104)", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const agentOne = randomUUID();
+    const agentTwo = randomUUID();
+    const otherAgent = randomUUID();
+    for (const id of [companyId, otherCompanyId]) {
+      await db.insert(companies).values({
+        id,
+        name: "Paperclip",
+        issuePrefix: `T${id.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      });
+    }
+    for (const [id, company] of [[agentOne, companyId], [agentTwo, companyId], [otherAgent, otherCompanyId]] as const) {
+      await db.insert(agents).values({
+        id,
+        companyId: company,
+        name: `Agent ${id.slice(0, 4)}`,
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      });
+    }
+
+    const blockerA = randomUUID();
+    const dependentOne = randomUUID();
+    const dependentTwo = randomUUID();
+    const notBlocked = randomUUID();
+    const unassigned = randomUUID();
+    const foreignDependent = randomUUID();
+    await db.insert(issues).values([
+      { id: blockerA, companyId, title: "Blocker A", status: "todo", priority: "medium" },
+      { id: dependentOne, companyId, title: "Dep 1", status: "blocked", priority: "medium", assigneeAgentId: agentOne },
+      { id: dependentTwo, companyId, title: "Dep 2", status: "blocked", priority: "medium", assigneeAgentId: agentTwo },
+      { id: notBlocked, companyId, title: "Not blocked", status: "todo", priority: "medium", assigneeAgentId: agentOne },
+      { id: unassigned, companyId, title: "Unassigned", status: "blocked", priority: "medium" },
+      {
+        id: foreignDependent,
+        companyId: otherCompanyId,
+        title: "Foreign",
+        status: "blocked",
+        priority: "medium",
+        assigneeAgentId: otherAgent,
+      },
+    ]);
+    for (const dependent of [dependentOne, dependentTwo, notBlocked, unassigned]) {
+      await svc.update(dependent, { blockedByIssueIds: [blockerA] });
+    }
+    // Cross-company rows can only come from corrupted data: both must be ignored.
+    await db.insert(issueRelations).values([
+      { companyId, issueId: blockerA, relatedIssueId: foreignDependent, type: "blocks" },
+    ]);
+
+    expect(await svc.listBlockedDependentsForCancelledBlocker(blockerA)).toEqual([]);
+
+    await db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(eq(issues.id, blockerA));
+    const dependents = await svc.listBlockedDependentsForCancelledBlocker(blockerA);
+
+    expect(dependents.map((dependent) => dependent.id).sort()).toEqual([dependentOne, dependentTwo].sort());
+    for (const dependent of dependents) {
+      expect(dependent).toEqual({
+        id: dependent.id,
+        assigneeAgentId: dependent.id === dependentOne ? agentOne : agentTwo,
+        cancelledBlockerIssueId: blockerA,
+        blockerCancelledAt: expect.any(Date),
+      });
+    }
+    expect(await svc.listWakeableBlockedDependents(blockerA)).toEqual([]);
+    const remaining = await db
+      .select({ relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(eq(issueRelations.issueId, blockerA));
+    expect(remaining.map((row) => row.relatedIssueId)).toEqual(
+      expect.arrayContaining([dependentOne, dependentTwo, notBlocked, unassigned]),
+    );
+  });
+
+  it("lists no dependents for a blocker that is not cancelled (AGE-7104)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const blocker = randomUUID();
+    const dependent = randomUUID();
+    await db.insert(issues).values([
+      { id: blocker, companyId, title: "Blocker", status: "in_progress", priority: "medium" },
+      { id: dependent, companyId, title: "Dep", status: "blocked", priority: "medium", assigneeAgentId: agentId },
+    ]);
+    await svc.update(dependent, { blockedByIssueIds: [blocker] });
+
+    expect(await svc.listBlockedDependentsForCancelledBlocker(blocker)).toEqual([]);
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, blocker));
+    expect(await svc.listBlockedDependentsForCancelledBlocker(blocker)).toEqual([]);
+    expect(await svc.listBlockedDependentsForCancelledBlocker(randomUUID())).toEqual([]);
+  });
+
   it("treats done blockers on a shared workspace as ready while a foreign issue is in-flight", async () => {
     const {
       companyId,

@@ -54,6 +54,7 @@ const mockBudgetService = vi.hoisted(() => ({
 
 const mockHeartbeatService = vi.hoisted(() => ({
   cancelActiveForAgent: vi.fn(),
+  reconcileAiConnectionBlockedIssues: vi.fn(async () => ({})),
 }));
 
 const mockIssueApprovalService = vi.hoisted(() => ({
@@ -500,6 +501,60 @@ describe("agent routes adapter validation", () => {
     // the service invariant sees the removal.
     const env = ((patch.adapterConfig as Record<string, unknown>).env as Record<string, unknown> | undefined) ?? {};
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+  });
+
+  it("asks the AI-connection recovery to restart the agent's blocked tasks after an adapter change", async () => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).patch(`/api/agents/${agentId}`).send({ adapterConfig: { model: "gpt-5.4" } }),
+    );
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    await vi.waitFor(() => expect(mockHeartbeatService.reconcileAiConnectionBlockedIssues).toHaveBeenCalledWith({ agentId }));
+  });
+
+  it("still answers the PATCH when the AI-connection recovery fails", async () => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    mockHeartbeatService.reconcileAiConnectionBlockedIssues.mockRejectedValueOnce(new Error("boom"));
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).patch(`/api/agents/${agentId}`).send({ adapterConfig: { model: "gpt-5.4" } }),
+    );
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    await vi.waitFor(() => expect(mockHeartbeatService.reconcileAiConnectionBlockedIssues).toHaveBeenCalled());
+  });
+
+  it("does not run the AI-connection recovery for a change that leaves the connection alone", async () => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).patch(`/api/agents/${agentId}`).send({ title: "Nuovo titolo" }),
+    );
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockHeartbeatService.reconcileAiConnectionBlockedIssues).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["codex_local", { env: { CODEX_HOME: "/home/agenzia/.codex" } }],
+    ["opencode_local", { command: "/home/agenzia/bin/opencode-locale" }],
+  ])("does not require nor keep an AI connection for a %s agent on the machine login (AGE-4943, AGE-5631)", async (adapterType, adapterConfig) => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const existing = {
+      ...(await mockAgentService.getById()),
+      adapterType,
+      runtimeConfig: { heartbeat: { enabled: true }, aiConnection: { mode: "router", connectionId: "22222222-2222-4222-8222-222222222222" } },
+    };
+    mockAgentService.getById.mockResolvedValue(existing);
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig, runtimeConfig: { heartbeat: { enabled: true } } }),
+    );
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const patch = mockAgentService.update.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+    expect((patch.runtimeConfig as Record<string, unknown>)).not.toHaveProperty("aiConnection");
   });
 
   it("isolates CODEX_HOME when updating a codex_local agent to set its own OPENAI_API_KEY", async () => {

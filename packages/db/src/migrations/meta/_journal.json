@@ -3620,6 +3620,13 @@
       "when": 1796435141128,
       "tag": "0518_issue_verifica_separata",
       "breakpoints": true
+    },
+    {
+      "idx": 519,
+      "version": "7",
+      "when": 1796435141129,
+      "tag": "0519_quota_window_observations",
+      "breakpoints": true
     }
   ]
 }

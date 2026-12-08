@@ -95,8 +95,9 @@ export function approvalRecords(db: Db) {
     // failed audit leaves the approval pending and a retry can withdraw it.
     withdraw: async (id: string, requestedByAgentId: string, reason: string, runId?: string | null) => {
       const publications: ActivityPublication[] = [];
-      const withdrawn = await db.transaction(async (tx) => {
-        const txDb = tx as unknown as Db;
+      const [existing] = await db.select({ companyId: approvals.companyId }).from(approvals).where(eq(approvals.id, id));
+      if (!existing) return null;
+      const withdrawn = await writeApprovalChange(db, existing.companyId, async (txDb) => {
         const now = new Date();
         const updated = await txDb
           .update(approvals)
@@ -129,7 +130,7 @@ export function approvalRecords(db: Db) {
           details: { type: updated.type, reason },
         }, publications);
         return updated;
-      });
+      }, { approvalId: id });
       publications.forEach(publishActivity);
       return withdrawn;
     },
@@ -144,7 +145,7 @@ export function approvalRecords(db: Db) {
       // Guarded on pending: a concurrent withdraw/resolve between the read and
       // this update must not be overwritten with a board decision.
       const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
+      const updated = await writeApprovalChange(db, existing.companyId, tx => tx
         .update(approvals)
         .set({
           status: "revision_requested",
@@ -155,7 +156,11 @@ export function approvalRecords(db: Db) {
         })
         .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
         .returning()
-        .then((rows) => rows[0]), { approvalId: id });
+        .then((rows) => rows[0] ?? null), { approvalId: id });
+      if (!updated) {
+        throw unprocessable("Only pending approvals can request revision");
+      }
+      return updated;
     },
 
     resubmit: async (id: string, payload?: Record<string, unknown>) => {

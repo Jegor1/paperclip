@@ -9441,6 +9441,55 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(repairWakeups).toHaveLength(0);
   });
 
+  it("escalates an open todo after a successful legacy run when on-demand wakes are disabled", async () => {
+    const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
+      status: "todo",
+      runStatus: "succeeded",
+    });
+    await db
+      .update(agents)
+      .set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } })
+      .where(eq(agents.id, agentId));
+
+    const heartbeat = heartbeatService(db);
+    const first = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(first.escalated).toBe(1);
+    expect(first.continuationRequeued).toBe(0);
+    expect(await selectRecoveryIssueById(issueId)).toMatchObject({
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    expect(await selectRecoveryActionForIssue(companyId, issueId)).toMatchObject({
+      kind: "deliberate_wait_without_target",
+      status: "active",
+      ownerType: "board",
+      ownerAgentId: null,
+      attemptCount: 0,
+      resolutionNote: "owner_not_invokable",
+    });
+    expect(await selectRecoveryRunsByAgent(agentId)).toEqual([
+      expect.objectContaining({ id: runId, status: "succeeded" }),
+    ]);
+    expect((await selectRecoveryWakesByAgent(agentId)).filter(
+      (wake) => wake.idempotencyKey?.startsWith("issue_disposition_repair:"),
+    )).toHaveLength(0);
+    const commentsAfterFirst = await selectRecoveryCommentsForIssue(issueId);
+    expect(commentsAfterFirst.length).toBeGreaterThan(0);
+    const wakesAfterFirst = await selectRecoveryWakesByAgent(agentId);
+
+    // A second pass must be idempotent: no new escalation, action, comment, wake or run.
+    const second = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(second.escalated).toBe(0);
+    expect(second.continuationRequeued).toBe(0);
+    expect(await selectRecoveryIssueById(issueId)).toMatchObject({ status: "blocked", assigneeAgentId: agentId });
+    expect(await selectRecoveryActionsForIssue(issueId)).toHaveLength(1);
+    expect(await selectRecoveryCommentsForIssue(issueId)).toHaveLength(commentsAfterFirst.length);
+    expect(await selectRecoveryWakesByAgent(agentId)).toHaveLength(wakesAfterFirst.length);
+    expect(await selectRecoveryRunsByAgent(agentId)).toEqual([
+      expect.objectContaining({ id: runId, status: "succeeded" }),
+    ]);
+  });
+
   it.each([
     { providerOutcome: "succeeded", cleanupAt: "inner", warningFails: false },
     { providerOutcome: "failed", cleanupAt: "inner", warningFails: false },
@@ -11137,6 +11186,37 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const runs = await selectRecoveryRunsByAgent(agentId);
     expect(runs).toHaveLength(0);
   });
+
+  it.each(["todo", "cancelled"] as const)(
+    "keeps an assigned todo with a %s blocker idle during recovery",
+    async (blockerStatus) => {
+      const { companyId, agentId, issueId } =
+        await seedAssignedTodoNoRunFixture();
+      const [blocker] = await db.insert(issues).values({
+        companyId,
+        title: "Open dependency",
+        status: blockerStatus,
+        priority: "medium",
+        responsibleUserId: "responsible-user",
+      }).returning();
+      await db.insert(issueRelations).values({
+        companyId,
+        issueId: blocker!.id,
+        relatedIssueId: issueId,
+        type: "blocks",
+      });
+
+      const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+      expect(result.assignmentDispatched).toBe(0);
+      expect(result.dispatchRequeued).toBe(0);
+      expect(result.continuationRequeued).toBe(0);
+      expect(result.issueIds).not.toContain(issueId);
+      expect(await selectRecoveryWakesByAgent(agentId)).toHaveLength(0);
+      expect(await selectRecoveryRunsByAgent(agentId)).toHaveLength(0);
+      expect((await selectRecoveryIssueById(issueId))?.status).toBe("todo");
+    },
+  );
 
   it.each(["preparing", "issued", "processing", "failed"])(
     "does not bypass a %s durable inbound-chat wake intent with generic assignment recovery",
@@ -13135,12 +13215,15 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       const capped = await heartbeat.reconcileStrandedAssignedIssues();
 
       expect(capped.orphanDeferredPromoted).toBe(0);
+      expect(capped.escalated).toBe(1);
       expect(capped.assignmentDispatched).toBe(0);
       expect(await runsOfIssue(issueId)).toHaveLength(0);
       const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
       expect(wake?.status).toBe("failed");
       const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(issue?.status).toBe("blocked");
+      const comments = await selectRecoveryCommentsForIssue(issueId);
+      expect(comments.some((comment) => comment.body?.includes("Paperclip promoted the pending wake"))).toBe(true);
     });
 
     it("holds the issue lock from failing the capped wake to blocking, so a reassignment or a second sweep waits", async () => {

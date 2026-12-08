@@ -77,7 +77,7 @@ import {
   isExternalChatWaitAuthorizationContention,
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
-import { issueService } from "../issues.js";
+import { executeIssuePostCommitActions, issueService, type IssuePostCommitAction } from "../issues.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
@@ -1785,6 +1785,7 @@ export async function commitNativeStatusDecision(input: {
     }
   }
   const publications: ActivityPublication[] = [];
+  const postCommitIssueActions: IssuePostCommitAction[] = [];
   const terminalRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
   let completedTask: Parameters<typeof emitAgentTaskCompleted>[1] | null = null;
   const committed = await input.db.transaction(async (tx) => {
@@ -2493,6 +2494,7 @@ export async function commitNativeStatusDecision(input: {
         },
         tx,
         publications,
+        postCommitIssueActions,
       );
       if (!projected) throw new NativeStatusRaceError();
       updated = projected;
@@ -2838,6 +2840,7 @@ export async function commitNativeStatusDecision(input: {
   for (const publication of publications) publishActivity(publication);
   for (const terminalRun of terminalRunsToEmit)
     await emitAgentTaskRun(input.db, terminalRun);
+  await executeIssuePostCommitActions(input.db, postCommitIssueActions);
   if (completedTask && !committed.replayed)
     void emitAgentTaskCompleted(input.db, completedTask);
   return committed;
