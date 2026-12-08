@@ -3604,6 +3604,29 @@ function createIssueBlockerAttention(
   };
 }
 
+export const HUMAN_BLOCKER_FOR_AGENT_CODE = "human_blocker_for_agent_task";
+
+function isHumanAssigned(row: { assigneeAgentId: string | null; assigneeUserId: string | null }) {
+  return Boolean(row.assigneeUserId) && !row.assigneeAgentId;
+}
+
+/**
+ * AGE-8347: a task assigned to a human never wakes the agent it blocks, so a
+ * human blocker parks agent work until someone notices. Human decisions live
+ * on the agent's own task as a formal interaction.
+ */
+export function humanBlockerRejectionMessage(
+  blockers: ReadonlyArray<{ id: string; identifier: string | null }>,
+) {
+  const labels = blockers.map((row) => row.identifier ?? row.id).join(", ");
+  return (
+    `Cannot let ${labels} block agent work: it is assigned to a human, and a human task must not block a task ` +
+    "assigned to an agent. Ask for the human decision on the agent's own task with a formal interaction " +
+    "(request_confirmation / approval, resolverPolicy human_only, continuationPolicy wake_assignee) " +
+    "instead of a blocking task."
+  );
+}
+
 function blockerSampleIdentifier(
   node: IssueBlockerAttentionNode | null | undefined,
 ) {
@@ -7615,16 +7638,52 @@ export function issueService(db: Db) {
             ORDER BY ${issues.id}
             FOR UPDATE`,
       );
-      const relatedIssues = await dbOrTx
-        .select({ id: issues.id })
+      const relatedIssues = (await dbOrTx
+        .select({
+          id: issues.id,
+          identifier: issues.identifier,
+          assigneeAgentId: issues.assigneeAgentId,
+          assigneeUserId: issues.assigneeUserId,
+        })
         .from(issues)
         .where(
           and(eq(issues.companyId, companyId), inArray(issues.id, deduped)),
-        );
+        )) as Array<{ id: string; identifier: string | null; assigneeAgentId: string | null; assigneeUserId: string | null }>;
       if (relatedIssues.length !== deduped.length) {
         throw unprocessable(
           "Blocked-by issues must belong to the same company",
         );
+      }
+      const humanBlockers = relatedIssues.filter(isHumanAssigned);
+      if (humanBlockers.length > 0) {
+        const [dependent] = (await dbOrTx
+          .select({ assigneeAgentId: issues.assigneeAgentId })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))) as Array<{ assigneeAgentId: string | null }>;
+        if (dependent?.assigneeAgentId) {
+          // Historical human blockers stay until the one-shot migration
+          // (AGE-8326) converts them; only newly added edges are rejected.
+          const existingBlockerIds = new Set(
+            ((await dbOrTx
+              .select({ issueId: issueRelations.issueId })
+              .from(issueRelations)
+              .where(
+                and(
+                  eq(issueRelations.companyId, companyId),
+                  eq(issueRelations.relatedIssueId, issueId),
+                  eq(issueRelations.type, "blocks"),
+                  inArray(issueRelations.issueId, humanBlockers.map((row) => row.id)),
+                ),
+              )) as Array<{ issueId: string }>).map((row) => row.issueId),
+          );
+          const newHumanBlockers = humanBlockers.filter((row) => !existingBlockerIds.has(row.id));
+          if (newHumanBlockers.length > 0) {
+            throw unprocessable(humanBlockerRejectionMessage(newHumanBlockers), {
+              code: HUMAN_BLOCKER_FOR_AGENT_CODE,
+              humanBlockerIssueIds: newHumanBlockers.map((row) => row.id),
+            });
+          }
+        }
       }
       await assertNoBlockingCycles(companyId, issueId, deduped, dbOrTx);
     }
@@ -9623,6 +9682,22 @@ export function issueService(db: Db) {
         ...issueData
       } = data;
 
+      // Reject before creating the child: the parent blocker is added after
+      // the insert, so a late rejection would leave an orphan human task.
+      if (
+        blockParentUntilDone &&
+        parent.assigneeAgentId &&
+        isHumanAssigned({
+          assigneeAgentId: issueData.assigneeAgentId ?? null,
+          assigneeUserId: issueData.assigneeUserId ?? null,
+        })
+      ) {
+        throw unprocessable(
+          humanBlockerRejectionMessage([{ id: "new child", identifier: issueData.title ?? null }]),
+          { code: HUMAN_BLOCKER_FOR_AGENT_CODE, blockedAgentIssueIds: [parent.id] },
+        );
+      }
+
       const inheritStrategyOnly =
         executionWorkspaceInheritanceMode === "strategy_only";
       // A child may target another project. Parent workspace identity is only
@@ -9641,7 +9716,7 @@ export function issueService(db: Db) {
               parent.executionWorkspaceSettings,
             )
           : null;
-      let child = await issueService(db).create(parent.companyId, {
+      const childInput: IssueCreateInput = {
         ...issueData,
         parentId: parent.id,
         projectId: childProjectId,
@@ -9674,41 +9749,111 @@ export function issueService(db: Db) {
         ...(inheritStrategyOnly
           ? { skipExecutionWorkspaceInheritance: true }
           : { inheritExecutionWorkspaceFromIssueId: parent.id }),
-      });
+      };
 
-      if (blockParentUntilDone) {
-        const existingBlockers = await db
-          .select({ blockerIssueId: issueRelations.issueId })
-          .from(issueRelations)
-          .where(
-            and(
-              eq(issueRelations.companyId, parent.companyId),
-              eq(issueRelations.relatedIssueId, parent.id),
-              eq(issueRelations.type, "blocks"),
-            ),
-          );
-        await syncBlockedByIssueIds(
-          parent.id,
-          parent.companyId,
-          [
-            ...new Set([
-              ...existingBlockers.map((row) => row.blockerIssueId),
-              child.id,
-            ]),
-          ],
-          { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
-        );
-        [child] = await withIssueRelationSummaries(
-          parent.companyId,
-          [child],
-          db,
-        );
+      if (!blockParentUntilDone) {
+        const child = await issueService(db).create(parent.companyId, childInput);
+        return { issue: child, parentBlockerAdded: false };
       }
 
-      return {
-        issue: child,
-        parentBlockerAdded: Boolean(blockParentUntilDone),
-      };
+      // AGE-8347: the child insert and the parent blocker edge commit together.
+      // The parent row is locked first, so a concurrent reassignment of the
+      // parent waits; if the blocker is rejected (422) the child rolls back.
+      // Lock order matches create(): the company row (issue counter) first,
+      // then issue rows. The parent and its current blockers are locked in a
+      // single statement ordered by id, the same global order used by
+      // syncBlockedByIssueIds, so a concurrent PATCH that locks the same rows
+      // cannot interleave with us into a deadlock (parent ↔ blocker).
+      // The blocker list is read before the parent lock is held, so a
+      // concurrent PATCH of the parent can add a blocker in between. Rows that
+      // were not in the first ordered lock are never locked afterwards (that
+      // would invert the id order and deadlock against a PATCH locking
+      // [blocker, parent]); the transaction rolls back and starts over instead.
+      const blockersChangedSignal = Symbol("age8347-blockers-changed");
+      let child = await (async () => {
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            return await db.transaction(async (tx) => {
+              await tx
+                .select({ id: companies.id })
+                .from(companies)
+                .where(eq(companies.id, parent.companyId))
+                .for("no key update");
+              const currentBlockerIds = (await tx
+                .select({ blockerIssueId: issueRelations.issueId })
+                .from(issueRelations)
+                .where(
+                  and(
+                    eq(issueRelations.companyId, parent.companyId),
+                    eq(issueRelations.relatedIssueId, parent.id),
+                    eq(issueRelations.type, "blocks"),
+                  ),
+                )).map((row) => row.blockerIssueId);
+              const lockedIssueIds = new Set([parent.id, ...currentBlockerIds]);
+              await tx.execute(
+                sql`SELECT ${issues.id} FROM ${issues}
+                    WHERE ${and(
+                      eq(issues.companyId, parent.companyId),
+                      inArray(issues.id, [...lockedIssueIds].sort()),
+                    )}
+                    ORDER BY ${issues.id}
+                    FOR UPDATE`,
+              );
+              // With the parent locked no other writer can add a blocker to it
+              // (every blocker change on the parent locks the parent row first).
+              const lockedBlockerIds = (await tx
+                .select({ blockerIssueId: issueRelations.issueId })
+                .from(issueRelations)
+                .where(
+                  and(
+                    eq(issueRelations.companyId, parent.companyId),
+                    eq(issueRelations.relatedIssueId, parent.id),
+                    eq(issueRelations.type, "blocks"),
+                  ),
+                )).map((row) => row.blockerIssueId);
+              if (lockedBlockerIds.some((id) => !lockedIssueIds.has(id))) {
+                throw blockersChangedSignal;
+              }
+              const lockedParent = await tx
+                .select({ assigneeAgentId: issues.assigneeAgentId })
+                .from(issues)
+                .where(eq(issues.id, parent.id))
+                .then((rows) => rows[0] ?? null);
+              if (!lockedParent) throw notFound("Parent issue not found");
+              if (
+                lockedParent.assigneeAgentId &&
+                isHumanAssigned({
+                  assigneeAgentId: issueData.assigneeAgentId ?? null,
+                  assigneeUserId: issueData.assigneeUserId ?? null,
+                })
+              ) {
+                throw unprocessable(
+                  humanBlockerRejectionMessage([{ id: "new child", identifier: issueData.title ?? null }]),
+                  { code: HUMAN_BLOCKER_FOR_AGENT_CODE, blockedAgentIssueIds: [parent.id] },
+                );
+              }
+              const created = await issueService(db).create(parent.companyId, childInput, tx);
+              await syncBlockedByIssueIds(
+                parent.id,
+                parent.companyId,
+                [...new Set([...lockedBlockerIds, created.id])],
+                { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
+                tx,
+              );
+              return created;
+            });
+          } catch (error) {
+            if (error === blockersChangedSignal && attempt < 5) continue;
+            if (error === blockersChangedSignal) {
+              throw conflict("Parent blockers kept changing; retry the request");
+            }
+            throw error;
+          }
+        }
+      })();
+      [child] = await withIssueRelationSummaries(parent.companyId, [child], db);
+
+      return { issue: child, parentBlockerAdded: true };
     },
 
     decomposeAcceptedPlan: async (
@@ -11585,6 +11730,34 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (isHumanAssigned(updated) && !isHumanAssigned(receiptExisting)) {
+          // AGE-8347: handing a blocker to a human would park the agent work
+          // it blocks. The row lock from UPDATE serializes this with
+          // syncBlockedByIssueIds, which locks blocker rows FOR UPDATE.
+          const agentDependents = (await tx
+            .select({ id: issues.id })
+            .from(issueRelations)
+            .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
+            .where(
+              and(
+                eq(issueRelations.companyId, updated.companyId),
+                eq(issueRelations.issueId, updated.id),
+                eq(issueRelations.type, "blocks"),
+                isNotNull(issues.assigneeAgentId),
+                notInArray(issues.status, ["done", "cancelled"]),
+              ),
+            )) as Array<{ id: string }>;
+          if (agentDependents.length > 0) {
+            throw unprocessable(
+              humanBlockerRejectionMessage([{ id: updated.id, identifier: updated.identifier }]),
+              {
+                code: HUMAN_BLOCKER_FOR_AGENT_CODE,
+                humanBlockerIssueIds: [updated.id],
+                blockedAgentIssueIds: agentDependents.map((row) => row.id),
+              },
+            );
+          }
+        }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });
