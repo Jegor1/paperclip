@@ -403,10 +403,11 @@ describeEmbeddedPostgres("aiConnectionRecoveryService", () => {
       // cancelled while queued: the provider never started
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
       contextSnapshot: { issueId: f.issueId, wakeReason: "ai_connection_recovered" } });
-    const retry = vi.fn(async () => ({ id: randomUUID() }) as never); // the stranded reconciler's bounded retry of the latest run
+    const retry = vi.fn(async (_runId: string, _opts?: unknown) => ({ id: randomUUID() }) as never); // the stranded reconciler's bounded retry of the latest run
     const outcome = await recoveryService(db, { enqueueWakeup: wakeStub(), scheduleRecoveryRetry: retry, transientRetryBudgetSpent: () => false }).reconcileStrandedAssignedIssues();
     const [after] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(retry, JSON.stringify({ outcome, status: after?.status })).toHaveBeenCalledWith(cancelledRunId);
+    expect(retry, JSON.stringify({ outcome, status: after?.status })).toHaveBeenCalledTimes(1);
+    expect(retry.mock.calls[0]?.[0]).toBe(cancelledRunId);
     expect(after!.status).not.toBe("blocked");
   });
 

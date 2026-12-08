@@ -34,6 +34,11 @@ export function renderNativeSessionHandoff(input: {
   issueId: string; generation: number | null; entries: HandoffEntry[]; omittedEntriesAtLeast: number;
   compact?: CompactHandoffOptions;
 }): string {
+  const compact = input.compact;
+  const maxBytes = compact ? COMPACT_HANDOFF_MAX_BYTES : NATIVE_HANDOFF_MAX_BYTES;
+  const entryMax = compact ? COMPACT_ENTRY_MAX_CHARS : ENTRY_MAX_CHARS;
+  const skip = new Set(compact?.skipIds ?? []);
+  const skipKinds = new Set(compact?.skipKinds ?? []);
   const entries: ModelFacingObject[] = [];
   let omitted = input.omittedEntriesAtLeast;
   let truncated = omitted > 0;
