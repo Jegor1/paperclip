@@ -233,6 +233,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       id: sourceIssueId,
       companyId,
       title: "Implement backend recovery",
+      description: "## Verifica\n- Il recupero del backend registra un esito verificabile nel task di prova.",
       status: "in_progress",
       priority: "medium",
       assigneeAgentId: coderId,
@@ -1245,6 +1246,62 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       expect(enqueueWakeup).not.toHaveBeenCalled();
     });
   });
+
+  it.each(["adapter_failed", "process_lost", "acpx_turn_failed"])(
+    "schedules a bounded retry for a native %s bootstrap failure",
+    async (errorCode) => {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId, agentId: coderId, invocationSource: "manual",
+        status: "failed", runtimeMode: "native", errorCode,
+        error: "Provider dispatch did not begin",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        contextSnapshot: { issueId: sourceIssueId },
+        startedAt: new Date("2026-07-15T20:00:00.000Z"),
+        finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+      });
+      const scheduleRecoveryRetry = vi.fn(async () => ({ id: randomUUID() } as typeof heartbeatRuns.$inferSelect));
+      const result = await recoveryService(db, {
+        enqueueWakeup: vi.fn(async () => null), scheduleRecoveryRetry,
+      }).reconcileStrandedAssignedIssues();
+
+      expect(result.continuationRequeued).toBe(1);
+      expect(scheduleRecoveryRetry).toHaveBeenCalledWith(runId);
+      expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0]).toMatchObject({
+        status: "in_progress", assigneeAgentId: coderId,
+      });
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+    },
+  );
+
+  it.each(["adapter_failed", "process_lost", "acpx_turn_failed", "setup_failed"])(
+    "blocks a native %s failure whose prior provider work is uncertain",
+    async (errorCode) => {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId, agentId: coderId, invocationSource: "manual",
+        status: "failed", runtimeMode: "native", errorCode,
+        error: "Prior provider work cannot be excluded",
+        resultJson: { executionRecovery: { kind: "provider_turn", providerWorkStarted: true } },
+        contextSnapshot: { issueId: sourceIssueId },
+        startedAt: new Date("2026-07-15T20:00:00.000Z"),
+        finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+      });
+      const scheduleRecoveryRetry = vi.fn(async () => null);
+      const result = await recoveryService(db, {
+        enqueueWakeup: vi.fn(async () => null), scheduleRecoveryRetry,
+      }).reconcileStrandedAssignedIssues();
+
+      expect(result.escalated).toBe(1);
+      expect(scheduleRecoveryRetry).not.toHaveBeenCalled();
+      expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0]).toMatchObject({
+        status: "blocked", assigneeAgentId: coderId,
+      });
+      expect((await db.select().from(issueRecoveryActions))[0]).toMatchObject({ ownerType: "board" });
+    },
+  );
 
   it("schedules a provider-quota monitor for the original assignee without creating recovery work", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
