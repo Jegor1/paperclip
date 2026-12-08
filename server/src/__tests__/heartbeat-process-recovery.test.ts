@@ -11868,14 +11868,19 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
   });
 
   describe("automation wakes while a reconciliation hold is active (AGE-8750)", () => {
-    async function seedReconciliationHold(input: { companyId: string; agentId: string; issueId: string }) {
+    // linkRunToIssue=false keeps the hold's source run off the issue's run
+    // history, so the sweeper reaches the todo lane once the hold clears
+    // instead of re-running legacy reconciliation of that interrupted run.
+    async function seedReconciliationHold(input: {
+      companyId: string; agentId: string; issueId: string; linkRunToIssue?: boolean;
+    }) {
       const sourceRunId = randomUUID();
       await db.insert(heartbeatRuns).values({
         id: sourceRunId, companyId: input.companyId, agentId: input.agentId, invocationSource: "automation",
         triggerDetail: "system", status: "interrupted", errorCode: "server_shutdown_interrupted",
         startedAt: new Date(Date.now() - 60 * 60_000), finishedAt: new Date(Date.now() - 59 * 60_000),
         createdAt: new Date(Date.now() - 60 * 60_000),
-        contextSnapshot: { issueId: input.issueId, taskId: input.issueId },
+        contextSnapshot: input.linkRunToIssue === false ? {} : { issueId: input.issueId, taskId: input.issueId },
       });
       const [action] = await db.insert(issueRecoveryActions).values({
         companyId: input.companyId, sourceIssueId: input.issueId, kind: "active_run_watchdog", status: "active",
@@ -11909,7 +11914,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
 
     it("keeps a deferred comment wake parked across repeated sweeps and delivers it once after reconciliation", async () => {
       const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
-      const { sourceRunId, actionId } = await seedReconciliationHold({ companyId, agentId, issueId });
+      const { sourceRunId, actionId } = await seedReconciliationHold({
+        companyId, agentId, issueId, linkRunToIssue: false,
+      });
       const commentId = randomUUID();
       const wakeId = await seedCommentWake({ companyId, agentId, issueId, commentId });
       const heartbeat = heartbeatService(db);
@@ -11919,7 +11926,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         expect(result.orphanDeferredPromoted).toBe(0);
         expect(result.escalated).toBe(0);
       }
-      expect((await issueRuns(issueId)).map((run) => run.id)).toEqual([sourceRunId]);
+      expect(await issueRuns(issueId)).toHaveLength(0);
       const [parked] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
       expect(parked).toMatchObject({ status: "deferred_issue_execution", runId: null });
       expect(parked!.payload).not.toHaveProperty(ORPHAN_DEFERRED_PROMOTION_ATTEMPTS_KEY);
