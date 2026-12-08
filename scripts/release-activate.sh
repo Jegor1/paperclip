@@ -7,6 +7,7 @@
 # 3. attesa che activeRuns e pendingWakes siano a zero (due letture di fila), entro DRAIN_TIMEOUT_S;
 # 4. solo se il drenaggio è riuscito: install.json, stop, switch di `current`, start, health;
 # 5. timeout, errore o interruzione prima dello stop: DELETE task-drain, nessuna attivazione (exit 3/4).
+#    Stop fallito: install.json ripristinato, current invariato, DELETE task-drain (exit 5).
 #    Il drain ha anche un TTL (DRAIN_TTL_S) come rete di sicurezza se lo script muore.
 # Il drain è nello stato del processo: il riavvio lo azzera da solo.
 # NON lanciarlo dentro un giro di agente (il giro conta come attivo e il drenaggio non finirebbe):
@@ -62,6 +63,8 @@ done
 echo "drenaggio riuscito dopo $((SECONDS - t0))s"
 
 [ -f "$CLI/install.json.prima-$STAMP" ] || cp -p "$CLI/install.json" "$CLI/install.json.prima-$STAMP"
+PRE_RUN=$CLI/install.json.pre-run.$$
+cp -p "$CLI/install.json" "$PRE_RUN"
 cp -p "$SHIM" "$SHIM.prima-$STAMP" 2>/dev/null || true
 python3 - "$CLI/install.json" "$DEST" <<'PY'
 import json, sys, datetime, os
@@ -77,9 +80,15 @@ print("install.json ->", j["version"])
 PY
 ln -sfn "installs/npm/$(basename "$DEST")" "$CLI/.current-nuovo"
 echo "stop $(date -u +%T)"
-# Da qui il riavvio è deciso: il drain muore col processo, non si riapre più.
+if ! "$SYSTEMCTL" --user stop "$UNIT"; then
+  # Stop fallito: il servizio resta su; si annulla la preparazione e il trap riapre il dispatch.
+  echo "stop fallito: install.json ripristinato, current invariato, nessuna attivazione" >&2
+  cp -p "$PRE_RUN" "$CLI/install.json"; rm -f "$CLI/.current-nuovo" "$PRE_RUN"
+  exit 5
+fi
+# Da qui il servizio è fermo: il drain è morto col processo, non c'è più nulla da riaprire.
 DRAIN_OURS=0
-"$SYSTEMCTL" --user stop "$UNIT"
+rm -f "$PRE_RUN"
 mv -T "$CLI/.current-nuovo" "$CLI/current"
 readlink "$CLI/current"
 grep -q "managed install shim v1" "$SHIM" && echo "shim intatto"
