@@ -93,8 +93,9 @@ export function approvalRecords(db: Db) {
     // failed audit leaves the approval pending and a retry can withdraw it.
     withdraw: async (id: string, requestedByAgentId: string, reason: string, runId?: string | null) => {
       const publications: ActivityPublication[] = [];
-      const withdrawn = await db.transaction(async (tx) => {
-        const txDb = tx as unknown as Db;
+      const [existing] = await db.select({ companyId: approvals.companyId }).from(approvals).where(eq(approvals.id, id));
+      if (!existing) return null;
+      const withdrawn = await writeApprovalChange(db, existing.companyId, async (txDb) => {
         const now = new Date();
         const updated = await txDb
           .update(approvals)
@@ -127,7 +128,7 @@ export function approvalRecords(db: Db) {
           details: { type: updated.type, reason },
         }, publications);
         return updated;
-      });
+      }, { approvalId: id });
       publications.forEach(publishActivity);
       return withdrawn;
     },
