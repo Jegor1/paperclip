@@ -975,6 +975,24 @@ describe("runChildProcess", () => {
   );
 });
 
+describe("renderPaperclipWakePrompt agent reconciliation (AGE-8770)", () => {
+  const payload = {
+    reason: "issue_recovery_action_restored",
+    issue: { id: "i1", identifier: "AGE-1", title: "Stuck task", status: "in_progress", priority: "high" },
+    agentReconciliation: { runId: "run-old", instruction: "Run run-old was interrupted by a server restart. Before redoing anything, verify what is already done and do not repeat external actions. Then continue the task." },
+  };
+  it.each([true, false])("tells the assignee to verify and continue, with no recovery-owner contract (resumed: %s)", (resumedSession) => {
+    const prompt = renderPaperclipWakePrompt(payload, { resumedSession });
+    expect(prompt).toContain("You are the assignee of this task and you own it.");
+    expect(prompt).toContain("interrupted run: run-old");
+    expect(prompt).toContain("verify what is already done");
+    expect(prompt).not.toContain("Recovery contract");
+    expect(prompt).not.toContain("Do not produce the deliverable yourself");
+    expect(prompt).not.toContain("hand it back");
+    expect(prompt).not.toContain("Fallback preference order");
+  });
+});
+
 describe("renderPaperclipWakePrompt", () => {
   it.each([false, true])("renders the runtime checkout flag for ordinary task wakes (resume=%s)", resumedSession => {
     const payload = { reason: "issue_assigned", issue: { id: "issue-1", status: "in_progress" },

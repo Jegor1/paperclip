@@ -249,6 +249,7 @@ export async function markExecutionReconciliation(
 export async function deliverReconciledExecutions(
   db: Db,
   wake: ReturnType<typeof import("./heartbeat.js").heartbeatService>["wakeup"],
+  options: { actionId?: string } = {},
 ) {
   const pending = await db
     .select()
@@ -257,6 +258,7 @@ export async function deliverReconciledExecutions(
       and(
         eq(issueRecoveryActions.status, "resolved"),
         sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+        ...(options.actionId ? [eq(issueRecoveryActions.id, options.actionId)] : []),
       ),
     )
     .limit(25);

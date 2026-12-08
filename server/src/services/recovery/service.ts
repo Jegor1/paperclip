@@ -129,6 +129,8 @@ import {
   legacyReconciliationRunFields,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
+import { reconcileLegacyHoldWithAgent, RESTART_INTERRUPTION_CODES } from "../legacy-hold-agent-reconciliation.js";
+import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
@@ -5082,10 +5084,33 @@ export function recoveryService(
       // failure, in a loop. Deferred wakes and comments stay saved and are
       // delivered once the hold clears. The read is skipped for issues whose
       // latest run succeeded and are not todo: no lane below retries those.
-      if ((issue.status === "todo" || (latestRun && latestRun.status !== "succeeded"))
-        && await getExecutionBlocker(db, issue.companyId, issue.id)) {
-        result.skipped += 1;
-        continue;
+      // AGE-8770: the legacy hold of the latest run itself is the one blocker the
+      // assigned, invokable agent may take over below. If that does not happen,
+      // the issue stays held exactly as before (skip right after the takeover).
+      let heldByOwnLegacyHold = false;
+      if (issue.status === "todo" || (latestRun && latestRun.status !== "succeeded")) {
+        const blocker = await getExecutionBlocker(db, issue.companyId, issue.id);
+        if (blocker) {
+          // Only a restart-interrupted run may be taken over; any other held run
+          // (e.g. a succeeded run with a workspace-restore hold) stays skipped.
+          const blockerAgent = latestRun?.agentId === agentId && blocker.recoveryActionId &&
+            latestRun.status === "interrupted" && RESTART_INTERRUPTION_CODES.includes(String(latestRun.errorCode))
+            ? await getAgent(agentId)
+            : null;
+          const [ownHold] = latestRun && blocker.recoveryActionId && blockerAgent?.companyId === issue.companyId
+            ? await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+                eq(issueRecoveryActions.companyId, issue.companyId),
+                eq(issueRecoveryActions.id, blocker.recoveryActionId),
+                eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+                eq(issueRecoveryActions.fingerprint, `legacy-execution:${latestRun.id}`),
+              )).limit(1)
+            : [];
+          if (!ownHold || !(await isAgentInvokable(blockerAgent!))) {
+            result.skipped += 1;
+            continue;
+          }
+          heldByOwnLegacyHold = true;
+        }
       }
 
       // A non-invokable owner can never run the legacy continuation; the
@@ -5235,7 +5260,55 @@ export function recoveryService(
         issue.companyId,
         issue.id,
       );
-      if (activeRecoveryAction?.ownerType === "board") {
+      // The one board action the agent may take over is the legacy hold of the run itself.
+      const isOwnLegacyHold =
+        activeRecoveryAction?.cause === LEGACY_RECOVERY_CAUSE &&
+        latestRun != null &&
+        activeRecoveryAction.fingerprint === `legacy-execution:${latestRun.id}`;
+      if (activeRecoveryAction?.ownerType === "board" && !isOwnLegacyHold) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // AGE-8770: an interrupted legacy run is reconciled by its assigned agent,
+      // not parked until the board does it. The agent verifies recorded work and
+      // continues in a fresh turn; the hold is closed here so later passes do not
+      // wake again. Bounded per run chain; beyond it the board hold/escalation below applies.
+      if (
+        issue.status !== "in_review" &&
+        latestRun?.agentId === agentId &&
+        ["failed", "timed_out", "interrupted", "cancelled"].includes(latestRun.status) &&
+        !isOperatorCancelledRun(latestRun, agentId) &&
+        (
+          await readChatControlRecoveryStop(db, {
+            companyId: issue.companyId,
+            issueId: issue.id,
+            agentId,
+            sourceRunId: latestRun.id,
+          })
+        ).kind === "clear" &&
+        !(await isInvocationBudgetBlocked(issue, agentId)) &&
+        !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc))
+      ) {
+        const reconciliation = await reconcileLegacyHoldWithAgent(db, {
+          companyId: issue.companyId,
+          issueId: issue.id,
+          agentId,
+          sourceRunId: latestRun.id,
+          deliver: (actionId) => deliverReconciledExecutions(
+            db, deps.enqueueWakeup as unknown as Parameters<typeof deliverReconciledExecutions>[1], { actionId }),
+        });
+        if (reconciliation === "reconciled") {
+          result.continuationRequeued += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+        if (reconciliation === "already_reconciled") {
+          result.skipped += 1;
+          continue;
+        }
+      }
+      if (activeRecoveryAction?.ownerType === "board" || heldByOwnLegacyHold) {
         result.skipped += 1;
         continue;
       }

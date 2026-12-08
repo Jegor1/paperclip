@@ -785,6 +785,8 @@ type PaperclipWakePayload = {
   executionContinuation: ExecutionContinuationEnvelope | null;
   reason: string | null;
   recovery: PaperclipWakeRecovery | null;
+  /** The assignee verifies its own interrupted run; not a recovery-owner contract. */
+  agentReconciliation: { runId: string; instruction: string } | null;
   issue: PaperclipWakeIssue | null;
   checkedOutByHarness: boolean;
   externalChatExecutionBound: boolean;
@@ -1752,6 +1754,11 @@ export function normalizePaperclipWakePayload(
   );
   const taskWatchdog = normalizePaperclipWakeTaskWatchdog(payload.taskWatchdog);
   const recovery = normalizePaperclipWakeRecovery(payload.recovery);
+  const reconciliationValue = parseObject(payload.agentReconciliation);
+  const agentReconciliation =
+    asString(reconciliationValue.runId, "").trim() && asString(reconciliationValue.instruction, "").trim()
+      ? { runId: asString(reconciliationValue.runId, "").trim(), instruction: asString(reconciliationValue.instruction, "").trim() }
+      : null;
   const childIssueSummaries = Array.isArray(payload.childIssueSummaries)
     ? payload.childIssueSummaries
         .map((entry) => normalizePaperclipWakeChildIssueSummary(entry))
@@ -1833,6 +1840,7 @@ export function normalizePaperclipWakePayload(
     !executionWorkspace &&
     !agentMessage &&
     !recovery &&
+    !agentReconciliation &&
     !issue
   ) {
     return null;
@@ -1850,6 +1858,7 @@ export function normalizePaperclipWakePayload(
         }) : [],
     executionContinuation: parseObject(payload.executionContinuation).version === 1 ? payload.executionContinuation as ExecutionContinuationEnvelope : null,
     recovery,
+    agentReconciliation,
     issue,
     checkedOutByHarness: asBoolean(payload.checkedOutByHarness, false),
     externalChatExecutionBound: payload.externalChatExecutionBound === true,
@@ -2589,6 +2598,12 @@ function renderPaperclipWakePromptBody(
     ...(normalized.reason === "issue_recovery_action_restored"
       ? [
           "- instruction: Do not narrate the recovery in your next comment — at most one short sentence; lead with the work.",
+        ]
+      : []),
+    ...(normalized.agentReconciliation
+      ? [
+          `- interrupted run: ${normalized.agentReconciliation.runId}`,
+          `- reconciliation: You are the assignee of this task and you own it. ${normalized.agentReconciliation.instruction}`,
         ]
       : []),
   ];
