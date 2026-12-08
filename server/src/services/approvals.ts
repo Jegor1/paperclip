@@ -9,6 +9,7 @@ import { approvalComments, approvals } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 
 import { instanceSettingsService } from "./instance-settings.js";
 
@@ -84,6 +85,46 @@ export function approvalRecords(db: Db) {
       return updated;
     },
 
+    withdraw: async (id: string, requestedByAgentId: string, reason: string, runId?: string | null) => {
+      const [existing] = await db.select({ companyId: approvals.companyId }).from(approvals).where(eq(approvals.id, id));
+      if (!existing) return null;
+      const publications: ActivityPublication[] = [];
+      const withdrawn = await writeApprovalChange(db, existing.companyId, async tx => {
+        const now = new Date();
+        const updated = await tx
+          .update(approvals)
+          .set({
+            status: "cancelled",
+            decisionNote: reason,
+            decidedAt: now,
+            updatedAt: now,
+          })
+          .where(and(
+            eq(approvals.id, id),
+            eq(approvals.type, "request_board_approval"),
+            eq(approvals.status, "pending"),
+            eq(approvals.requestedByAgentId, requestedByAgentId),
+          ))
+          .returning()
+          .then(rows => rows[0] ?? null);
+        if (!updated) return null;
+        await logActivity(tx, {
+          companyId: updated.companyId,
+          actorType: "agent",
+          actorId: requestedByAgentId,
+          agentId: requestedByAgentId,
+          runId: runId ?? null,
+          action: "approval.withdrawn",
+          entityType: "approval",
+          entityId: updated.id,
+          details: { type: updated.type, reason },
+        }, publications);
+        return updated;
+      }, { approvalId: id });
+      publications.forEach(publishActivity);
+      return withdrawn;
+    },
+
     requestRevision: async (id: string, decidedByUserId: string, decisionNote?: string | null) => {
       const existing = await getExistingApproval(id);
       assertNotVerificationChange(existing);
@@ -92,7 +133,8 @@ export function approvalRecords(db: Db) {
       }
 
       const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
+      return writeApprovalChange(db, existing.companyId, async tx => {
+        const updated = await tx
         .update(approvals)
         .set({
           status: "revision_requested",
@@ -101,9 +143,12 @@ export function approvalRecords(db: Db) {
           decidedAt: now,
           updatedAt: now,
         })
-        .where(eq(approvals.id, id))
+        .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
         .returning()
-        .then((rows) => rows[0]), { approvalId: id });
+        .then((rows) => rows[0] ?? null);
+        if (!updated) throw unprocessable("Only pending approvals can request revision");
+        return updated;
+      }, { approvalId: id });
     },
 
     resubmit: async (id: string, payload?: Record<string, unknown>) => {
