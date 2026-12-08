@@ -1138,6 +1138,48 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     })]);
   });
 
+  it("AGE-8770 admits one continuation wake after an interrupted run has no retry successor", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const predecessorId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: predecessorId,
+      companyId,
+      agentId: coderId,
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      status: "interrupted",
+      errorCode: "server_shutdown_interrupted",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: sourceIssueId },
+      resultJson: { conversationContinuation: "continue_conversation_v1" },
+    });
+    const enqueueWakeup = vi.fn(async () => {
+      const [queued] = await db.insert(heartbeatRuns).values({
+        id: randomUUID(), companyId, agentId: coderId,
+        invocationSource: "automation", status: "queued",
+        contextSnapshot: { issueId: sourceIssueId },
+      }).returning();
+      return queued!;
+    });
+    const recovery = recoveryService(db, {
+      enqueueWakeup,
+      scheduleRecoveryRetry: async () => null,
+      transientRetryBudgetSpent: () => false,
+    });
+
+    const first = await recovery.reconcileStrandedAssignedIssues();
+    expect(first.continuationRequeued).toBe(1);
+    expect(enqueueWakeup).toHaveBeenCalledOnce();
+    expect(enqueueWakeup).toHaveBeenCalledWith(coderId, expect.objectContaining({
+      reason: "issue_continuation_needed",
+      contextSnapshot: expect.objectContaining({ retryOfRunId: predecessorId }),
+    }));
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(2);
+
+    await recovery.reconcileStrandedAssignedIssues();
+    expect(enqueueWakeup).toHaveBeenCalledOnce();
+  });
+
   describe("AGE-7221 orphaned legacy run with a settled hold", () => {
     async function seedOrphanedRun(companyId: string, coderId: string, sourceIssueId: string) {
       const runId = randomUUID();

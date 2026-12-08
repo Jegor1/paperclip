@@ -1848,6 +1848,7 @@ async function startServerWithDatabaseTeardown(
         }, 60 * 60 * 1000);
         staleTimer.unref?.();
         void runStaleInteractionEscalation(db, heartbeat).catch((err: unknown) => logger.error({ err }, "startup stale interaction escalation failed"));
+        logger.info({ skippedByReason: reconciled.skippedByReason, skipped: reconciled.skipped }, "startup assigned-issue recovery sweep skips");
         if (
           promotion.promoted > 0 ||
           reconciled.assignmentDispatched > 0 ||
@@ -2166,6 +2167,7 @@ async function startServerWithDatabaseTeardown(
                 logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
               }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+              logger.info({ skippedByReason: reconciled.skippedByReason, skipped: reconciled.skipped }, "periodic assigned-issue recovery sweep skips");
               if (
                 promotion.promoted > 0 ||
                 reconciled.assignmentDispatched > 0 ||
