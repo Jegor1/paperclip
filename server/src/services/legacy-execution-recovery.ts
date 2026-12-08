@@ -41,9 +41,22 @@ export const legacyReconciliationRunFields = {
     else ${heartbeatRuns.runnerProfileJson} end`,
 };
 
+/** Zero tokens and no useful action: the provider refused before doing anything. */
+function providerDidNoWork(run: Partial<Pick<Run, "usageJson" | "lastUsefulActionAt">>): boolean {
+  if (!run.usageJson || run.lastUsefulActionAt) return false;
+  const read = (...keys: string[]) => {
+    for (const key of keys) {
+      const value = run.usageJson?.[key];
+      if (typeof value === "number") return value;
+    }
+    return null;
+  };
+  return read("inputTokens", "input_tokens") === 0 && read("outputTokens", "output_tokens") === 0;
+}
+
 /** Error families describe availability, not whether earlier actions happened. */
 export function legacyExecutionNeedsReconciliation(
-  run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson"> & Partial<Pick<Run, "scheduledRetryAttempt" | "scheduledRetryReason" | "contextSnapshot">>,
+  run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson"> & Partial<Pick<Run, "scheduledRetryAttempt" | "scheduledRetryReason" | "contextSnapshot" | "usageJson" | "lastUsefulActionAt">>,
 ): boolean {
   if (
     run.runtimeMode === "native" ||
@@ -81,7 +94,9 @@ export function legacyExecutionNeedsReconciliation(
   // A quota refusal that provably happened before any provider work is
   // availability, not an action outcome: the retry count must not turn it into
   // a permanent reconciliation hold (AGE-8770). Unknown evidence stays held.
-  if (run.errorCode === "provider_quota" && evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
+  if (run.errorCode === "provider_quota" && (
+    (evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) || providerDidNoWork(run)
+  )) return false;
   if (executionFailureRetryCount(run) >= 2) return true;
   return !(
     evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false

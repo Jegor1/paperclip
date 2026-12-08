@@ -47,7 +47,7 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
 
   // Exact production shape (8/12): in_progress, no locks, codex_local legacy agent,
   // last run failed/provider_quota with 3/3 retries burnt in under a minute.
-  async function seedProductionShape(opts: { successAfter: boolean; failedAgoMs?: number }) {
+  async function seedProductionShape(opts: { successAfter: boolean; failedAgoMs?: number; outputTokens?: number }) {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -71,10 +71,10 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
       id: failedRunId, companyId, agentId, invocationSource: "automation", status: "failed",
       error: "You've hit your usage limit", errorCode: "provider_quota", runtimeMode: "legacy", responsibleUserId: "board-user",
       startedAt: new Date(finished.getTime() - 5_000), finishedAt: finished,
-      scheduledRetryAttempt: 3, scheduledRetryReason: "bounded_transient_retry",
+      scheduledRetryAttempt: 3, scheduledRetryReason: "transient_failure",
+      usageJson: { inputTokens: 0, outputTokens: opts.outputTokens ?? 0 }, lastUsefulActionAt: null,
       resultJson: {
-        errorFamily: "provider_quota",
-        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        stopReason: "adapter_failed",
         execution: {
           phase: "failed", cause: "provider_quota", attempt: 3, maxAttempts: 3,
           retryAt: new Date(finished.getTime() - 26_000).toISOString(), successorRunId: null,
@@ -143,5 +143,13 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
     for (const run of afterSecond.runs) expect(new Date(run.at ?? 0).getTime(), diagnostics).toBeGreaterThan(Date.now());
     expect(afterSecond.wakes, diagnostics).toEqual([]);
     expect(afterSecond.runs.length, diagnostics).toBeLessThanOrEqual(1);
+  });
+
+  it("keeps the hold when the exhausted quota run produced output tokens (provider work started)", async () => {
+    const { issueId, agentId, failedRunId } = await seedProductionShape({ successAfter: true, outputTokens: 12 });
+    const heartbeat = heartbeatService(db);
+    const first = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const after = await observe(issueId, agentId, failedRunId);
+    expect(after.runs.length + after.wakes.length, JSON.stringify({ first, after })).toBe(0);
   });
 });
