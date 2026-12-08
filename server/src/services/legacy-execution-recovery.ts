@@ -19,6 +19,7 @@ import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { logActivity } from "./activity-log.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { issueService } from "./issues.js";
+import { providerQuotaRunDidNoWork } from "./provider-quota-no-work.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
@@ -41,22 +42,10 @@ export const legacyReconciliationRunFields = {
     else ${heartbeatRuns.runnerProfileJson} end`,
 };
 
-/** Zero tokens and no useful action: the provider refused before doing anything. */
-function providerDidNoWork(run: Partial<Pick<Run, "usageJson" | "lastUsefulActionAt">>): boolean {
-  if (!run.usageJson || run.lastUsefulActionAt) return false;
-  const read = (...keys: string[]) => {
-    for (const key of keys) {
-      const value = run.usageJson?.[key];
-      if (typeof value === "number") return value;
-    }
-    return null;
-  };
-  return read("inputTokens", "input_tokens") === 0 && read("outputTokens", "output_tokens") === 0;
-}
-
 /** Error families describe availability, not whether earlier actions happened. */
 export function legacyExecutionNeedsReconciliation(
-  run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson"> & Partial<Pick<Run, "scheduledRetryAttempt" | "scheduledRetryReason" | "contextSnapshot" | "usageJson" | "lastUsefulActionAt">>,
+  run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson"> & Partial<Pick<Run, "scheduledRetryAttempt" | "scheduledRetryReason" | "contextSnapshot">>,
+  opts?: { quotaRefusalWithoutWork?: boolean },
 ): boolean {
   if (
     run.runtimeMode === "native" ||
@@ -95,7 +84,7 @@ export function legacyExecutionNeedsReconciliation(
   // availability, not an action outcome: the retry count must not turn it into
   // a permanent reconciliation hold (AGE-8770). Unknown evidence stays held.
   if (run.errorCode === "provider_quota" && (
-    (evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) || providerDidNoWork(run)
+    (evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) || opts?.quotaRefusalWithoutWork === true
   )) return false;
   if (executionFailureRetryCount(run) >= 2) return true;
   return !(
@@ -106,8 +95,10 @@ export function legacyExecutionNeedsReconciliation(
 /** Admission-wait receipts are only exempt after retained execution evidence agrees.
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
+  const quotaRefusalWithoutWork = run.errorCode === "provider_quota" && legacyExecutionNeedsReconciliation(run)
+    && await providerQuotaRunDidNoWork(db, run);
   return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
+    (legacyExecutionNeedsReconciliation(run, { quotaRefusalWithoutWork }) && !(await isPreDispatchReviewWaitVerified(db, run))
       && !(await isPreDispatchExecutionWaitVerified(db, run)));
 }
 

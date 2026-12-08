@@ -246,13 +246,7 @@ const LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS = [
   "cost.reported",
 ];
 
-const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
-  "lifecycle",
-  "adapter.invoke",
-  "error",
-  "legacy.case_handoff_cleanup_intent",
-  "legacy.case_handoff_cleanup_verified",
-];
+import { LIVENESS_BOOKKEEPING_EVENT_TYPES } from "./liveness-bookkeeping.js";
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "project_access_denied",

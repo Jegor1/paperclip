@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -47,21 +47,26 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
 
   // Exact production shape (8/12): in_progress, no locks, codex_local legacy agent,
   // last run failed/provider_quota with 3/3 retries burnt in under a minute.
-  async function seedProductionShape(opts: { successAfter: boolean; failedAgoMs?: number; outputTokens?: number }) {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
+  async function seedProductionShape(opts: {
+    successAfter: boolean; failedAgoMs?: number; outputTokens?: number; adapterType?: string;
+    withComment?: boolean; agentStatus?: string; base?: { companyId: string; agentId: string };
+  }) {
+    const companyId = opts.base?.companyId ?? randomUUID();
+    const agentId = opts.base?.agentId ?? randomUUID();
     const issueId = randomUUID();
     const failedRunId = randomUUID();
     const finished = new Date(Date.now() - (opts.failedAgoMs ?? 24 * HOUR));
-    await db.insert(companies).values({
-      id: companyId, name: "Paperclip",
-      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
-      requireBoardApprovalForNewAgents: false,
-    });
-    await db.insert(agents).values({
-      id: agentId, companyId, name: "Coder", role: "engineer", status: "active",
-      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
-    });
+    if (!opts.base) {
+      await db.insert(companies).values({
+        id: companyId, name: "Paperclip",
+        issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      });
+      await db.insert(agents).values({
+        id: agentId, companyId, name: "Coder", role: "engineer", status: opts.agentStatus ?? "active",
+        adapterType: opts.adapterType ?? "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+    }
     await db.insert(issues).values({
       id: issueId, companyId, title: "Fermo per quota", status: "in_progress", priority: "high",
       assigneeAgentId: agentId, checkoutRunId: null, executionRunId: null, createdByUserId: "board-user",
@@ -72,7 +77,7 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
       error: "You've hit your usage limit", errorCode: "provider_quota", runtimeMode: "legacy", responsibleUserId: "board-user",
       startedAt: new Date(finished.getTime() - 5_000), finishedAt: finished,
       scheduledRetryAttempt: 3, scheduledRetryReason: "transient_failure",
-      usageJson: { inputTokens: 0, outputTokens: opts.outputTokens ?? 0 }, lastUsefulActionAt: null,
+      usageJson: { inputTokens: 0, cachedInputTokens: 0, outputTokens: opts.outputTokens ?? 0 },
       resultJson: {
         stopReason: "adapter_failed",
         execution: {
@@ -82,7 +87,12 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
       },
       contextSnapshot: { issueId }, issueId, scopeKind: "issue",
     });
-    if (opts.successAfter) {
+    if (opts.withComment) {
+      await db.insert(issueComments).values({
+        id: randomUUID(), companyId, issueId, body: "Ho iniziato", createdByRunId: failedRunId,
+      });
+    }
+    if (opts.successAfter && !opts.base) {
       await db.insert(heartbeatRuns).values({
         id: randomUUID(), companyId, agentId, invocationSource: "automation", status: "succeeded",
         runtimeMode: "legacy", startedAt: new Date(finished.getTime() + HOUR),
@@ -151,5 +161,39 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
     const first = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
     const after = await observe(issueId, agentId, failedRunId);
     expect(after.runs.length + after.wakes.length, JSON.stringify({ first, after })).toBe(0);
+  });
+
+  it("keeps the hold for an adapter without reliable usage even with zero tokens", async () => {
+    const { issueId, agentId, failedRunId } = await seedProductionShape({ successAfter: true, adapterType: "pi_local" });
+    const first = await heartbeatService(db).reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const after = await observe(issueId, agentId, failedRunId);
+    expect(after.runs.length + after.wakes.length, JSON.stringify({ first, after })).toBe(0);
+  });
+
+  it("keeps the hold when the failed run created a comment", async () => {
+    const { issueId, agentId, failedRunId } = await seedProductionShape({ successAfter: true, withComment: true });
+    const first = await heartbeatService(db).reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const after = await observe(issueId, agentId, failedRunId);
+    expect(after.runs.length + after.wakes.length, JSON.stringify({ first, after })).toBe(0);
+  });
+
+  it("resumes at most 10 tasks of one agent in a pass, oldest stalled first", async () => {
+    const first = await seedProductionShape({ successAfter: true });
+    const base = { companyId: first.companyId, agentId: first.agentId };
+    const all = [first.issueId];
+    for (let i = 0; i < 14; i += 1) all.push((await seedProductionShape({ successAfter: true, base })).issueId);
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const wakes = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, first.agentId)))
+      .filter((wake) => wake.reason === "provider_quota_recovery");
+    expect(wakes.length, JSON.stringify({ result, wakes: wakes.length })).toBeLessThanOrEqual(10);
+    expect(wakes.length, JSON.stringify(result)).toBeGreaterThan(0);
+  });
+
+  it("leaves a quota-stalled task of a paused agent untouched (not blocked)", async () => {
+    const { issueId, agentId } = await seedProductionShape({ successAfter: true, agentStatus: "paused" });
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.status, JSON.stringify(result)).toBe("in_progress");
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(0);
   });
 });

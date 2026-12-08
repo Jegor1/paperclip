@@ -552,7 +552,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // A quota failure without a known reset must not be retried within seconds:
     // space the attempts on the quota backoff so the budget outlasts the outage.
     const providerQuotaFloor =
-      transientRecovery?.errorFamily === "provider_quota" && !transientRetryNotBefore
+      transientRecovery?.errorFamily === "provider_quota" &&
+      (!transientRetryNotBefore || transientRetryNotBefore.getTime() <= now.getTime())
         ? new Date(now.getTime() + providerQuotaBackoffMs(nextAttempt))
         : null;
     const schedule =

@@ -51,6 +51,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  ne,
   not,
   notExists,
   notInArray,
@@ -143,6 +144,7 @@ import {
 } from "../issues.js";
 import {
   applyIssueMonitorPolicyTransition,
+  buildIssueMonitorTriggeredPatch,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
 } from "../issue-execution-policy.js";
@@ -605,6 +607,7 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
+const PROVIDER_QUOTA_RESUMES_PER_AGENT_PER_PASS = 10;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 
 const PROVIDER_QUOTA_ERROR_RE =
@@ -4683,27 +4686,43 @@ export function recoveryService(
   /**
    * AGE-8770: a task whose last run failed on provider quota resumes once the
    * quota is back: the stated reset (or the quota backoff after the failure)
-   * has passed, or the same adapter completed a run after the failure. The wake
-   * is keyed to the failed run, so a repeated sweep never queues a second one,
-   * and a run that fails on quota again restarts the wait from its own failure.
+   * has passed, or the same agent completed a run that started after the
+   * failure. The wake is keyed to the failed run, so a repeated sweep never
+   * queues a second one. A newer quota failure of the same agent makes every
+   * other task of that agent wait for its backoff, and one pass resumes at most
+   * PROVIDER_QUOTA_RESUMES_PER_AGENT_PER_PASS tasks per agent.
    */
   async function resumeProviderQuotaIssueIfAvailable(input: {
     issue: RecoveryIssue;
     latestRun: NonNullable<LatestIssueRun>;
     agentId: string;
     now: Date;
-  }): Promise<"resumed" | "queued" | "waiting"> {
+    resumesThisPass: Map<string, number>;
+  }): Promise<{ kind: "resumed" | "queued" } | { kind: "waiting"; resetAt: Date | null; stated: boolean }> {
     const { issue, latestRun, agentId, now } = input;
-    if (await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) return "queued";
+    const wakeKey = `provider_quota_resume:${issue.id}:${latestRun.id}`;
+    if (await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) return { kind: "queued" };
     const [failed] = await db
       .select({ finishedAt: heartbeatRuns.finishedAt, createdAt: heartbeatRuns.createdAt })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id)));
     const failedAt = failed?.finishedAt ?? failed?.createdAt ?? null;
-    if (!failedAt) return "waiting";
+    if (!failedAt) return { kind: "waiting", resetAt: null, stated: false };
 
-    const recentRuns = await db
-      .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+    const leadingQuotaFailures = (rows: Array<{ status: string; errorCode: string | null; error: string | null }>) => {
+      let count = 0;
+      for (const run of rows) {
+        if (["queued", "running", "scheduled_retry"].includes(run.status)) continue;
+        const isQuota = run.errorCode === "provider_quota" ||
+          (run.errorCode === "adapter_failed" && PROVIDER_QUOTA_ERROR_RE.test(run.error ?? ""));
+        if (!isQuota || run.status === "succeeded") break;
+        count += 1;
+      }
+      return count;
+    };
+    const runColumns = { status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, finishedAt: heartbeatRuns.finishedAt };
+    const issueRuns = await db
+      .select(runColumns)
       .from(heartbeatRuns)
       .where(and(
         eq(heartbeatRuns.companyId, issue.companyId),
@@ -4712,11 +4731,6 @@ export function recoveryService(
       ))
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
       .limit(10);
-    let consecutiveQuotaFailures = 0;
-    for (const run of recentRuns) {
-      if (run.errorCode !== "provider_quota" || run.status === "succeeded") break;
-      consecutiveQuotaFailures += 1;
-    }
 
     const resultJson = parseObject(latestRun.resultJson);
     const statedReset = [resultJson.providerQuotaRetryNotBefore, resultJson.retryNotBefore, resultJson.transientRetryNotBefore]
@@ -4726,36 +4740,68 @@ export function recoveryService(
         [latestRun.error ?? "", JSON.stringify(resultJson)].join("\n"),
         failedAt,
       );
-    const backoffReset = new Date(failedAt.getTime() + providerQuotaBackoffMs(consecutiveQuotaFailures));
-    const resetAt = statedReset && statedReset.getTime() > failedAt.getTime() ? statedReset : backoffReset;
-    let available = resetAt.getTime() <= now.getTime();
-    if (!available) {
-      const [agent] = await db
-        .select({ adapterType: agents.adapterType })
-        .from(agents)
-        .where(and(eq(agents.companyId, issue.companyId), eq(agents.id, agentId)));
-      if (agent) {
-        const [later] = await db
-          .select({ id: heartbeatRuns.id })
-          .from(heartbeatRuns)
-          .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
-          .where(and(
-            eq(heartbeatRuns.companyId, issue.companyId),
-            eq(agents.adapterType, agent.adapterType),
-            eq(heartbeatRuns.status, "succeeded"),
-            gt(heartbeatRuns.finishedAt, failedAt),
-          ))
-          .limit(1);
-        available = Boolean(later);
+    const stated = Boolean(statedReset && statedReset.getTime() > failedAt.getTime());
+    let resetAt = stated
+      ? statedReset!
+      : new Date(failedAt.getTime() + providerQuotaBackoffMs(leadingQuotaFailures(issueRuns)));
+
+    // A newer quota failure of this agent (any task) means the quota is still
+    // out: wait for that failure's backoff instead of probing with every task.
+    const agentRuns = await db
+      .select(runColumns)
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.agentId, agentId),
+        isNotNull(heartbeatRuns.finishedAt),
+      ))
+      .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id))
+      .limit(10);
+    const newest = agentRuns[0];
+    if (
+      newest?.finishedAt &&
+      newest.finishedAt.getTime() > failedAt.getTime() &&
+      leadingQuotaFailures(agentRuns) > 0
+    ) {
+      const agentReset = new Date(newest.finishedAt.getTime() + providerQuotaBackoffMs(leadingQuotaFailures(agentRuns)));
+      if (agentReset.getTime() > now.getTime()) {
+        return { kind: "waiting", resetAt: agentReset.getTime() > resetAt.getTime() ? agentReset : resetAt, stated: false };
       }
     }
-    if (!available) return "waiting";
+
+    let available = resetAt.getTime() <= now.getTime();
+    if (!available) {
+      const [later] = await db
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.companyId, issue.companyId),
+          eq(heartbeatRuns.agentId, agentId),
+          eq(heartbeatRuns.status, "succeeded"),
+          gt(heartbeatRuns.startedAt, failedAt),
+        ))
+        .limit(1);
+      available = Boolean(later);
+    }
+    if (!available) return { kind: "waiting", resetAt, stated };
+
+    if ((input.resumesThisPass.get(agentId) ?? 0) >= PROVIDER_QUOTA_RESUMES_PER_AGENT_PER_PASS) return { kind: "queued" };
+    const [existingWake] = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId),
+        eq(agentWakeupRequests.idempotencyKey, wakeKey),
+        ne(agentWakeupRequests.status, "skipped"),
+      ))
+      .limit(1);
+    if (existingWake) return { kind: "queued" };
 
     const wake = await deps.enqueueWakeup(agentId, {
       source: "automation",
       triggerDetail: "system",
       reason: "provider_quota_recovery",
-      idempotencyKey: `provider_quota_resume:${issue.id}:${latestRun.id}`,
+      idempotencyKey: wakeKey,
       payload: withRecoveryContext(
         { issueId: issue.id, retryOfRunId: latestRun.id, retryReason: "provider_quota_recovery" },
         "normal_model",
@@ -4774,7 +4820,28 @@ export function recoveryService(
         "normal_model",
       ),
     });
-    return wake ? "resumed" : "waiting";
+    if (!wake) return { kind: "waiting", resetAt: null, stated: false };
+    input.resumesThisPass.set(agentId, (input.resumesThisPass.get(agentId) ?? 0) + 1);
+    // The pending quota monitor would replay the same failed run later.
+    const pendingMonitor = parseObject(parseObject(issue.executionPolicy).monitor);
+    if (
+      issue.monitorNextCheckAt &&
+      readNonEmptyString(pendingMonitor.serviceName) === PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
+      readNonEmptyString(pendingMonitor.externalRef) === latestRun.id
+    ) {
+      await db
+        .update(issues)
+        .set({
+          ...buildIssueMonitorTriggeredPatch({
+            issue,
+            policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
+            triggeredAt: now,
+          }),
+          updatedAt: now,
+        })
+        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+    }
+    return { kind: "resumed" };
   }
 
   function getAdapterFailureRecoveryTargetAgentId(
@@ -4838,7 +4905,9 @@ export function recoveryService(
             inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]),
           ))),
         ),
-      );
+      )
+      // Oldest stalled work first, so capped quota resumes serve it before newer tasks.
+      .orderBy(asc(issues.updatedAt), asc(issues.id));
 
     const result = {
       assignmentDispatched: 0,
@@ -4886,6 +4955,7 @@ export function recoveryService(
       }
     }
 
+    const quotaResumesThisPass = new Map<string, number>();
     for (const issue of candidates) {
       if (issue.originKind === "chat_channel") {
         if (opts?.skipExternalConversationSettlement) {
@@ -5048,6 +5118,19 @@ export function recoveryService(
         latestRun?.agentId === agentId &&
         latestRun.status === "cancelled" &&
         (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
+      ) {
+        result.skipped += 1;
+        continue;
+      }
+      // AGE-8770: a quota-stalled task of a paused agent stays as it is; the
+      // pause is the operator's decision and quota recovery resumes it later.
+      if (
+        issue.status !== "in_review" &&
+        agent?.status === "paused" &&
+        agent.companyId === issue.companyId &&
+        latestRun?.agentId === agentId &&
+        isUnsuccessfulTerminalIssueRun(latestRun) &&
+        classifyAdapterFailureForRecovery(latestRun, new Date())?.kind === "provider_quota"
       ) {
         result.skipped += 1;
         continue;
@@ -5291,6 +5374,28 @@ export function recoveryService(
           recoveryNow,
         )
       ) {
+        // AGE-8770: a pending monitor must not hold back a task whose provider
+        // is already available again (shortcut), nor wait out a stale hour.
+        if (
+          issue.status !== "in_review" &&
+          latestRun &&
+          latestRun.agentId === agentId &&
+          isUnsuccessfulTerminalIssueRun(latestRun) &&
+          classifyAdapterFailureForRecovery(latestRun, recoveryNow)?.kind === "provider_quota"
+        ) {
+          const shortcut = await resumeProviderQuotaIssueIfAvailable({
+            issue,
+            latestRun,
+            agentId,
+            now: recoveryNow,
+            resumesThisPass: quotaResumesThisPass,
+          });
+          if (shortcut.kind === "resumed") {
+            result.continuationRequeued += 1;
+            result.issueIds.push(issue.id);
+            continue;
+          }
+        }
         result.skipped += 1;
         continue;
       }
@@ -5333,20 +5438,24 @@ export function recoveryService(
             latestRun,
             agentId,
             now: recoveryNow,
+            resumesThisPass: quotaResumesThisPass,
           });
-          if (resumed === "resumed") {
+          if (resumed.kind === "resumed") {
             result.continuationRequeued += 1;
             result.issueIds.push(issue.id);
             continue;
           }
-          if (resumed === "queued") {
+          if (resumed.kind === "queued") {
             result.skipped += 1;
             continue;
           }
           const monitored = await scheduleProviderQuotaRecoveryMonitor({
             issue,
             latestRun,
-            classification: adapterFailureClassification,
+            classification:
+              resumed.resetAt && resumed.resetAt.getTime() > recoveryNow.getTime()
+                ? { ...adapterFailureClassification, retryAt: resumed.resetAt, parsedResetTime: resumed.stated }
+                : adapterFailureClassification,
           });
           if (monitored) {
             latestRun = await persistAdapterFailureRecoveryClassification(
