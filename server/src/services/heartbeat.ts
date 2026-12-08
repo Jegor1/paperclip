@@ -539,7 +539,6 @@ import { recoveryService } from "./recovery/service.js";
 import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
 import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
 import { aiConnectionRecoveryService } from "./recovery/ai-connection-recovery.js";
-import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
