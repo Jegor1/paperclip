@@ -220,10 +220,16 @@ export const skillTestAgentKeyScopeSchema = z.object({
   issueId: z.string().guid(),
 }).strict();
 
+/** Chiave di servizio del gateway caselle: solo due GET, vedi server/src/middleware/mailbox-gateway-scope.ts. */
+export const mailboxGatewayAgentKeyScopeSchema = z.object({
+  kind: z.literal("mailbox_gateway"),
+}).strict();
+
 export const agentApiKeyScopeSchema = z.union([
   standardAgentKeyScopeSchema,
   taskBridgeAgentKeyScopeSchema,
   skillTestAgentKeyScopeSchema,
+  mailboxGatewayAgentKeyScopeSchema,
 ]);
 
 export type AgentApiKeyScope = z.infer<typeof agentApiKeyScopeSchema>;

@@ -5999,6 +5999,8 @@ export function agentRoutes(
     if (!agent) {
       return;
     }
+    // Lo scope di servizio del gateway caselle si emette solo da un amministratore di istanza.
+    if (req.body.scope?.kind === "mailbox_gateway") assertInstanceAdmin(req);
     const key = await svc.createApiKey(id, req.body.name, req.body.scope, {
       responsibleUserId: req.actor.userId ?? null,
     });
