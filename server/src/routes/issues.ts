@@ -1259,6 +1259,7 @@ function buildIssueBlockerDiagnosticsResponse(input: {
     isDependencyReady: boolean;
     unresolvedBlockerIssueIds: string[];
     pendingFinalizeBlockerIssueIds: string[];
+    cancelledBlockerIssueIds?: string[];
   };
   truncated: boolean;
   maxBlockers?: number;
@@ -1289,11 +1290,16 @@ function buildIssueBlockerDiagnosticsResponse(input: {
         flags.push("cancelled_blocker_in_set");
       if (isPendingFinalize) flags.push("workspace_finalize_pending");
 
+      const isCancelled = blocker.status === "cancelled";
       return {
         ...blocker,
         isUnresolved,
         isPendingFinalize,
-        isDependencyReady: blocker.status === "done" && !isPendingFinalize,
+        // Same rule as listIssueDependencyReadinessMap: done (finalized) and
+        // cancelled both close the edge (AGE-8897, AGE-9022).
+        isDependencyReady:
+          (blocker.status === "done" && !isPendingFinalize) || isCancelled,
+        isCancelled,
         flags,
       };
     },
@@ -1307,6 +1313,9 @@ function buildIssueBlockerDiagnosticsResponse(input: {
           input.readiness.unresolvedBlockerIssueIds.length,
         pendingFinalizeBlockerCount:
           input.readiness.pendingFinalizeBlockerIssueIds.length,
+        cancelledBlockerCount: input.readiness.cancelledBlockerIssueIds
+          ? input.readiness.cancelledBlockerIssueIds.length
+          : blockers.filter((blocker) => blocker.isCancelled).length,
       }
     : null;
   const reportedOmittedUnauthorizedBlockerCount = input.truncated
@@ -1368,32 +1377,47 @@ function buildIssueBlockerDiagnosis(input: {
     )} to finish workspace finalization.`;
   }
 
-  const cancelled = input.blockers.find(
-    (blocker) => blocker.status === "cancelled",
-  );
-  if (cancelled) {
-    return `${blockerDiagnosticLabel(input.issue)} is blocked by ${blockerDiagnosticLabel(
-      cancelled,
-    )}, which is cancelled; cancelled blockers do not resolve until the blocker relation is removed or replaced.`;
-  }
-
   const unresolved = input.blockers.find((blocker) => blocker.isUnresolved);
+  const cancelled = input.blockers.filter((blocker) => blocker.isCancelled);
+  const cancelledNote =
+    cancelled.length > 0
+      ? ` ${cancelledBlockersDiagnosticPhrase(cancelled)}`
+      : "";
   if (unresolved) {
     return `${blockerDiagnosticLabel(input.issue)} is blocked by ${blockerDiagnosticLabel(
       unresolved,
-    )}, which is ${unresolved.status}.`;
+    )}, which is ${unresolved.status}.${cancelledNote}`;
   }
 
   if (input.readiness?.isDependencyReady && input.issue.status === "blocked") {
-    return `All blockers for ${blockerDiagnosticLabel(
-      input.issue,
-    )} are resolved, but the issue is still blocked; this is likely a stale blocker hold.`;
+    return cancelled.length > 0
+      ? `All blockers for ${blockerDiagnosticLabel(
+          input.issue,
+        )} are closed, but the issue is still blocked.${cancelledNote} The assignee must decide whether to proceed, set a replacement blocker, or cancel.`
+      : `All blockers for ${blockerDiagnosticLabel(
+          input.issue,
+        )} are resolved, but the issue is still blocked; this is likely a stale blocker hold.`;
   }
   if (input.readiness?.isDependencyReady) {
-    return `All blockers for ${blockerDiagnosticLabel(input.issue)} are resolved.`;
+    return cancelled.length > 0
+      ? `All blockers for ${blockerDiagnosticLabel(input.issue)} are closed.${cancelledNote}`
+      : `All blockers for ${blockerDiagnosticLabel(input.issue)} are resolved.`;
   }
 
   return null;
+}
+
+/**
+ * A cancelled blocker closes its edge but did not complete its work
+ * (AGE-8897, AGE-9022): diagnostics never call it "resolved" as if done.
+ */
+function cancelledBlockersDiagnosticPhrase(
+  cancelled: IssueBlockerDiagnosticIssueSummary[],
+) {
+  const labels = cancelled.map((blocker) => blockerDiagnosticLabel(blocker)).join(", ");
+  return cancelled.length === 1
+    ? `${labels} was cancelled: it no longer holds the dependency, but its work was not completed.`
+    : `${labels} were cancelled: they no longer hold the dependency, but their work was not completed.`;
 }
 
 const ISSUE_WAKE_DIAGNOSTIC_KNOWN_SOURCES = new Set([
@@ -1407,6 +1431,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_execution_deferred",
   "chat_task_completed",
   "issue_assigned",
+  "issue_blocker_cancelled",
   "issue_blockers_resolved",
   "issue_commented",
   "issue_comment_mentioned",
@@ -1655,14 +1680,13 @@ function buildIssueWakeDiagnosis(input: {
     )} is waiting for ${blockerDiagnosticLabel(pendingFinalize)} to finish workspace finalization, so issue_blockers_resolved has not fired.`;
   }
 
-  const cancelled = blockerDiagnostics.blockers.find(
-    (blocker) => blocker.status === "cancelled",
+  const cancelled = blockerDiagnostics.blockers.filter(
+    (blocker) => blocker.isCancelled,
   );
-  if (cancelled) {
-    return `No wake row exists for ${blockerDiagnosticLabel(input.issue)} in the bounded window. ${blockerDiagnosticLabel(
-      input.issue,
-    )} is blocked by ${blockerDiagnosticLabel(cancelled)}, which is cancelled; cancelled blockers do not fire issue_blockers_resolved.`;
-  }
+  const cancelledNote =
+    cancelled.length > 0
+      ? ` ${cancelledBlockersDiagnosticPhrase(cancelled)}`
+      : "";
 
   const unresolved = blockerDiagnostics.blockers.find(
     (blocker) => blocker.isUnresolved,
@@ -1670,10 +1694,15 @@ function buildIssueWakeDiagnosis(input: {
   if (unresolved) {
     return `No wake row exists for ${blockerDiagnosticLabel(input.issue)} in the bounded window. ${blockerDiagnosticLabel(
       input.issue,
-    )} is blocked by ${blockerDiagnosticLabel(unresolved)}, which is ${unresolved.status}, so issue_blockers_resolved has not fired.`;
+    )} is blocked by ${blockerDiagnosticLabel(unresolved)}, which is ${unresolved.status}, so issue_blockers_resolved has not fired.${cancelledNote}`;
   }
 
   if (blockerDiagnostics.readiness?.isDependencyReady) {
+    if (cancelled.length > 0) {
+      return `No wake row exists for ${blockerDiagnosticLabel(
+        input.issue,
+      )} in the bounded window. All visible blockers are closed, but the issue is still blocked.${cancelledNote} The issue_blocker_cancelled and issue_blockers_resolved wakes carry blockerOutcome "cancelled" or "mixed"; an older wake may be outside the lookback window.`;
+    }
     return `No wake row exists for ${blockerDiagnosticLabel(
       input.issue,
     )} in the bounded window. All visible blockers are resolved, but the issue is still blocked; this is likely a stale blocker hold or an older wake outside the lookback window.`;
@@ -1874,6 +1903,7 @@ function buildIssueSubtreeDiagnosticsResponse(input: {
       isDependencyReady: boolean;
       unresolvedBlockerIssueIds: string[];
       pendingFinalizeBlockerIssueIds: string[];
+      cancelledBlockerIssueIds?: string[];
     }
   >;
   wakeRequestsByIssueId: Map<string, IssueSubtreeDiagnosticWakeRequestRow[]>;
@@ -1910,6 +1940,7 @@ function buildIssueSubtreeDiagnosticsResponse(input: {
         isDependencyReady: true,
         unresolvedBlockerIssueIds: [],
         pendingFinalizeBlockerIssueIds: [],
+        cancelledBlockerIssueIds: [],
       },
       truncated: input.truncatedBlockerIssueIds.has(node.id),
       maxBlockers: input.caps.maxBlockersPerNode,

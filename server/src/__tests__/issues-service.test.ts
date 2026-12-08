@@ -4853,6 +4853,9 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
       blockerIssueIds: [blockerId],
       unresolvedBlockerIssueIds: [],
       unresolvedBlockerCount: 0,
+      cancelledBlockerIssueIds: [blockerId],
+      // Closed, but the work was not done: never reported as "all done".
+      allBlockersDone: false,
       isDependencyReady: true,
     });
   });

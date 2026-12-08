@@ -2197,6 +2197,12 @@ export type IssueDependencyReadiness = {
   unresolvedBlockerCount: number;
   /** Blockers whose status is `done` but whose execution workspace has not yet finalized. */
   pendingFinalizeBlockerIssueIds: string[];
+  /**
+   * Blockers closed by cancellation. They no longer hold the dependency, but
+   * their work was not completed: wakes and diagnostics must say so (AGE-9022).
+   */
+  cancelledBlockerIssueIds: string[];
+  /** True only when every blocker is `done` (and finalized); a cancelled blocker clears it. */
   allBlockersDone: boolean;
   isDependencyReady: boolean;
 };
@@ -2496,6 +2502,7 @@ function createIssueDependencyReadiness(
     unresolvedBlockerIssueIds: [],
     unresolvedBlockerCount: 0,
     pendingFinalizeBlockerIssueIds: [],
+    cancelledBlockerIssueIds: [],
     allBlockersDone: true,
     isDependencyReady: true,
   };
@@ -2827,7 +2834,11 @@ export async function listIssueDependencyReadinessMap(
     current.blockerIssueIds.push(row.blockerIssueId);
     // Both terminal outcomes close the blocker. A cancelled blocker does not
     // claim the requested work succeeded, but it no longer keeps the edge open.
-    if (row.blockerStatus !== "done" && row.blockerStatus !== "cancelled") {
+    if (row.blockerStatus === "cancelled") {
+      // Closed, so readiness is not held; but the work was not done.
+      current.cancelledBlockerIssueIds.push(row.blockerIssueId);
+      current.allBlockersDone = false;
+    } else if (row.blockerStatus !== "done") {
       current.unresolvedBlockerIssueIds.push(row.blockerIssueId);
       current.unresolvedBlockerCount += 1;
       current.allBlockersDone = false;

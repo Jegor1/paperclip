@@ -1871,6 +1871,58 @@ describe("issue comment reopen routes", () => {
     );
   });
 
+  it("rejects cancelling a blocked issue by an agent that is not the assignee", async () => {
+    const issue = makeIssue("blocked");
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.getDependencyReadiness.mockResolvedValue({
+      issueId: issue.id,
+      blockerIssueIds: ["33333333-3333-4333-8333-333333333333"],
+      unresolvedBlockerIssueIds: ["33333333-3333-4333-8333-333333333333"],
+      unresolvedBlockerCount: 1,
+      pendingFinalizeBlockerIssueIds: [],
+      cancelledBlockerIssueIds: [],
+      allBlockersDone: false,
+      isDependencyReady: false,
+    });
+    mockIssueService.update.mockImplementation(async (_id, patch) => ({ ...issue, ...patch }));
+
+    const res = await request(
+      await installActor(createApp(), agentActor("44444444-4444-4444-8444-444444444444")),
+    )
+      .patch(`/api/issues/${issue.id}`)
+      .send({
+        status: "cancelled",
+        comment: "Annullato perché: questa richiesta è superata e il lavoro residuo ha un responsabile separato.",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects cancelling a blocked issue without the «Annullato perché:» reason", async () => {
+    const issue = makeIssue("blocked");
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.getDependencyReadiness.mockResolvedValue({
+      issueId: issue.id,
+      blockerIssueIds: ["33333333-3333-4333-8333-333333333333"],
+      unresolvedBlockerIssueIds: ["33333333-3333-4333-8333-333333333333"],
+      unresolvedBlockerCount: 1,
+      pendingFinalizeBlockerIssueIds: [],
+      cancelledBlockerIssueIds: [],
+      allBlockersDone: false,
+      isDependencyReady: false,
+    });
+    mockIssueService.update.mockImplementation(async (_id, patch) => ({ ...issue, ...patch }));
+
+    const res = await request(await installActor(createApp(), agentActor()))
+      .patch(`/api/issues/${issue.id}`)
+      .send({ status: "cancelled", comment: "Non serve più." });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ code: "annullamento_senza_motivo" });
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
   it("does not implicitly reopen closed issues via POST comments when no agent is assigned", async () => {
     mockIssueService.getById.mockResolvedValue({
       ...makeIssue("done"),

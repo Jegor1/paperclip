@@ -1,4 +1,5 @@
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
+import { classifyIssueBlockerOutcome } from "../issue-blocker-outcome.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
@@ -6635,6 +6636,18 @@ export function recoveryService(
               resolvedBlockerIssueId,
               blockerIssueIds: readiness.blockerIssueIds,
               backstop: payloadBackstop,
+              // AGE-9022: a cancelled blocker closed the edge without doing
+              // its work; the admission gate adds reasons to the run context.
+              ...(readiness.cancelledBlockerIssueIds?.length
+                ? {
+                    blockerOutcome: classifyIssueBlockerOutcome({
+                      blockerIssueIds: readiness.blockerIssueIds,
+                      cancelledBlockerIssueIds: readiness.cancelledBlockerIssueIds,
+                      unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
+                    }),
+                    cancelledBlockerIssueIds: readiness.cancelledBlockerIssueIds,
+                  }
+                : {}),
             },
             idempotencyKey,
             requestedByActorType: "system",

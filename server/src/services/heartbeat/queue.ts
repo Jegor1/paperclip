@@ -161,7 +161,19 @@ import {
 } from "../execution-workspace-policy.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { allowsIssueInteractionWake, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
-import { allowsIssueBlockerCancelledWake } from "../issue-blocker-cancelled-wakeups.js";
+import {
+  allowsIssueBlockerCancelledWake,
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+} from "../issue-blocker-cancelled-wakeups.js";
+import {
+  buildIssueBlockerOutcomeContext,
+  listCancelledBlockerSummaries,
+} from "../issue-blocker-outcome.js";
+
+const CANCELLED_BLOCKER_OUTCOME_WAKE_REASONS = new Set<string>([
+  ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+]);
 import { withAgentStartLock } from "../agent-start-lock.js";
 import {
   evaluateAgentInvokability,
@@ -1170,7 +1182,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         !(await allowsIssueBlockerCancelledWake(db, {
           companyId: run.companyId,
           contextSnapshot: context,
-          unresolvedBlockerIssueIds: readiness?.unresolvedBlockerIssueIds ?? [],
+          blockerIssueIds: readiness?.blockerIssueIds ?? [],
         }))
       ) {
         await cancelQueuedRunForBlockedDependencies(
@@ -3876,7 +3888,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               (await allowsIssueBlockerCancelledWake(tx as unknown as Db, {
                 companyId: issue.companyId,
                 contextSnapshot: enrichedContextSnapshot,
-                unresolvedBlockerIssueIds: dependencyReadiness.unresolvedBlockerIssueIds,
+                blockerIssueIds: dependencyReadiness.blockerIssueIds,
               })));
 
           if (blockedInteractionWake) {
@@ -3892,6 +3904,31 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 issue.id,
                 dependencyReadiness.unresolvedBlockerIssueIds,
               );
+          }
+
+          // Esito dei blocchi (AGE-9022): a cancelled blocker closes its edge
+          // but did not complete its work. Whatever path emitted the wake
+          // (route, status committer, finalize, backstop or the immediate
+          // «blocco annullato» wake), the dependent's run context says so.
+          if (
+            dependencyReadiness &&
+            dependencyReadiness.cancelledBlockerIssueIds.length > 0 &&
+            CANCELLED_BLOCKER_OUTCOME_WAKE_REASONS.has(
+              String(enrichedContextSnapshot.wakeReason ?? reason ?? ""),
+            )
+          ) {
+            Object.assign(
+              enrichedContextSnapshot,
+              buildIssueBlockerOutcomeContext({
+                blockerIssueIds: dependencyReadiness.blockerIssueIds,
+                unresolvedBlockerIssueIds: dependencyReadiness.unresolvedBlockerIssueIds,
+                cancelledBlockerSummaries: await listCancelledBlockerSummaries(
+                  tx,
+                  issue.companyId,
+                  dependencyReadiness.cancelledBlockerIssueIds,
+                ),
+              }),
+            );
           }
 
           if (
