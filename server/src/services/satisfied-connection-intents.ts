@@ -158,6 +158,10 @@ export async function retireAiConnectionIntentsAfterSuccessfulRun(db: Db, runId:
       const { issueThreadInteractionService } = await import("./issue-thread-interactions.js");
       const interaction = await issueThreadInteractionService(txDb).getById(row.id);
       if (interaction) await enqueueTerminalIssueInteractionChatPublications(txDb, interaction);
+      await tx.update(issues).set({ updatedAt: now }).where(and(
+        eq(issues.id, intent.issueId), eq(issues.companyId, run.companyId)));
+      // A successful run only expires the old request. It is not a human
+      // response, so the accepted/rejected connection delivery must not run.
       await logActivity(txDb, { companyId: run.companyId, actorType: "system", actorId: "connection-reconciliation",
         action: "issue.thread_interaction_resolved", entityType: "issue", entityId: intent.issueId,
         details: { interactionId: intent.id, interactionKind: "connection_intent", status: "expired",
@@ -174,11 +178,13 @@ export async function retireAiConnectionIntentsAfterSuccessfulRun(db: Db, runId:
 export function satisfiedConnectionIntentService(db: Db) {
   let afterId: string | null = null;
   let afterAiId: string | null = null;
-  let nextAiSweepAt = 0;
+  let historicalAiPending = false;
   return {
+    hasHistoricalAiPending: () => historicalAiPending,
     async sweepPending() {
-      if (Date.now() >= nextAiSweepAt) {
-        nextAiSweepAt = Date.now() + 60_000;
+      // Scan one historical page per worker pass. The delivery coordinator
+      // schedules another pass only while the cursor has more rows.
+      {
         const aiCandidates = await db.select({ id: issueThreadInteractions.id, companyId: issueThreadInteractions.companyId,
           createdAt: issueThreadInteractions.createdAt, payload: issueThreadInteractions.payload })
           .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.kind, "connection_intent"),
@@ -186,6 +192,7 @@ export function satisfiedConnectionIntentService(db: Db) {
             ...(afterAiId ? [gt(issueThreadInteractions.id, afterAiId)] : [])))
           .orderBy(asc(issueThreadInteractions.id)).limit(50);
         afterAiId = aiCandidates.length === 50 ? aiCandidates[49]!.id : null;
+        historicalAiPending = afterAiId !== null;
         const groups = new Map<string, { companyId: string; agentId: string; provider: string; oldest: Date }>();
         for (const candidate of aiCandidates) {
           const payload = connectionIntentPayloadSchema.safeParse(candidate.payload);

@@ -1588,7 +1588,7 @@ describeEmbeddedPostgres("attention service", () => {
     expect(items[0]).toMatchObject({ sourceKind: "blocker_attention", whyNow: "Approve the exception" });
   });
 
-  it("keeps agent-owned recovery and terminal blockers in the agent's task path", async () => {
+  it("keeps escalated recovery and unowned blockers visible while routing actionable agent blockers", async () => {
     const { companyId, workerId } = await seedCompany("ATA");
     const recoverySourceId = await insertIssue({ companyId, identifier: "ATA-1", title: "Agent recovery",
       status: "blocked", assigneeAgentId: workerId });
@@ -1607,11 +1607,9 @@ describeEmbeddedPostgres("attention service", () => {
       fingerprint: "agent-responsible", evidence: {}, nextAction: "Choose recovery disposition" });
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
-    expect(feed.items.find(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === recoverySourceId)).toBeUndefined();
+    expect(feed.items.find(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === recoverySourceId)).toBeDefined();
     expect(feed.items.find(item => item.sourceKind === "blocker_attention" && item.subject.id === terminalId)).toBeUndefined();
-    expect(feed.items.find(item => item.sourceKind === "blocker_attention" && item.subject.id === backlogId)).toBeUndefined();
-    const agentIssues = await db.select({ id: issues.id }).from(issues).where(eq(issues.assigneeAgentId, workerId));
-    expect(agentIssues.map(issue => issue.id)).toEqual(expect.arrayContaining([recoverySourceId, terminalId, backlogBlockedId]));
+    expect(feed.items.find(item => item.sourceKind === "blocker_attention" && item.subject.id === backlogId)).toBeDefined();
   });
 
   it("keeps board attention when the assigned agent is unavailable or the verdict is human-only", async () => {
@@ -1623,7 +1621,12 @@ describeEmbeddedPostgres("attention service", () => {
       status: "in_review", assigneeAgentId: errorAgentId, reviewPolicy: "human_only" });
     const blockedId = await insertIssue({ companyId, identifier: "ATH-3", title: "Waiting",
       status: "blocked" });
+    const pausedTerminalId = await insertIssue({ companyId, identifier: "ATH-4", title: "Paused owner blocker",
+      status: "todo", assigneeAgentId: workerId });
+    const pausedBlockedId = await insertIssue({ companyId, identifier: "ATH-5", title: "Waiting for paused owner",
+      status: "blocked" });
     await db.insert(issueRelations).values({ companyId, issueId: humanReviewId, relatedIssueId: blockedId, type: "blocks" });
+    await db.insert(issueRelations).values({ companyId, issueId: pausedTerminalId, relatedIssueId: pausedBlockedId, type: "blocks" });
     await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: pausedSourceId,
       kind: "missing_disposition", status: "escalated", ownerType: "board", cause: "missing_disposition",
       fingerprint: "paused-owner", evidence: {}, nextAction: "Choose recovery disposition" });
@@ -1631,6 +1634,7 @@ describeEmbeddedPostgres("attention service", () => {
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
     expect(feed.items.some(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === pausedSourceId)).toBe(true);
     expect(feed.items.some(item => item.sourceKind === "blocker_attention" && item.subject.id === humanReviewId)).toBe(true);
+    expect(feed.items.some(item => item.sourceKind === "blocker_attention" && item.subject.id === pausedTerminalId)).toBe(true);
   });
 
   it("keeps legacy blocker attention visible for pre-rollout blocked issues", async () => {

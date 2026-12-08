@@ -1535,17 +1535,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         ),
         issueImageMap(db, companyId, recoveryRows.map((row) => row.sourceIssueId), readCondition),
       ]);
-      const recoveryAgentRows = recoveryRows.some(row => recoveryIssueMap.get(row.sourceIssueId)?.assigneeAgentId)
-        ? await companyAgents() : [];
-
       for (const recovery of recoveryRows) {
         const sourceIssue = recoveryIssueMap.get(recovery.sourceIssueId) ?? null;
         if (!sourceIssue) continue;
-        // The assigned agent already receives the source task and its active
-        // recovery action in inbox-lite. Keep the board for missing or idle
-        // owners, and for actions addressed to a specific human.
-        if (recovery.ownerType === "board" && !sourceIssue.assigneeUserId
-          && hasInvokableOwner(sourceIssue.assigneeAgentId, recoveryAgentRows)) continue;
+        // A board-owned recovery is an escalation. Assignment of the source
+        // issue alone does not wake its agent or transfer recovery ownership.
         const recoveryIssue = recovery.recoveryIssueId ? recoveryIssueMap.get(recovery.recoveryIssueId) ?? null : null;
         const dedupKey = `recovery:${recovery.kind}:${recovery.sourceIssueId}:${recovery.cause}:${recovery.fingerprint}`;
         add(createItem({
@@ -1675,13 +1669,16 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
 
-      // A named agent on either end leaves this dependency in its assigned
-      // task chain; the blocked-task sweep can route an idle or unavailable
-      // terminal owner. Human-only verdicts still need board attention.
+      // Only a terminal blocker that is actionable in the agent inbox has an
+      // agent path. The blocked side's assignee cannot own an unassigned
+      // terminal issue, and backlog/blocked terminal issues are not ready work.
+      const terminalAgentRows = [...terminalCandidates.values()].some(candidate => candidate.terminalSummary.assigneeAgentId)
+        ? await companyAgents() : [];
       const boardTerminalCandidates = [...terminalCandidates].filter(([, candidate]) =>
         candidate.terminalSummary.reviewPolicy === "human_only"
         || !!candidate.terminalSummary.assigneeUserId
-        || !(candidate.terminalSummary.assigneeAgentId || candidate.issueSummary?.assigneeAgentId));
+        || !["todo", "in_progress"].includes(candidate.terminalSummary.status)
+        || !hasInvokableOwner(candidate.terminalSummary.assigneeAgentId, terminalAgentRows));
       const blockedWorkCounts = await blockedWorkCountMap(db, companyId, boardTerminalCandidates.map(([id]) => id));
       for (const [terminalIssueId, candidate] of boardTerminalCandidates) {
         const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;

@@ -77,11 +77,20 @@ describePostgres("already available connection requests", () => {
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
       status: "succeeded", runtimeMode: "legacy", createdAt: new Date("2026-06-01"), finishedAt: new Date("2026-06-01"), usageJson: { provider: "anthropic" } }).returning();
 
-    expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(1);
+    const reviewNotified = vi.fn();
+    const chatNotified = vi.fn();
+    const stopReview = subscribeDeliveryWork(db, DELIVERY_QUEUES.nativeReviewResponse, reviewNotified);
+    const stopChat = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatTerminalConfirmations, chatNotified);
+    try {
+      expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(1);
+      expect(reviewNotified).toHaveBeenCalledOnce();
+      expect(chatNotified).toHaveBeenCalledOnce();
+    } finally { stopReview(); stopChat(); }
     expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(0);
     const states = await db.select().from(issueThreadInteractions);
     expect(states.find(row => row.id === f.intent.id)).toMatchObject({ status: "expired", result: { outcome: "expired" }, resolvedByUserId: null });
     for (const id of [otherProvider.id, otherOwner.id, later.id]) expect(states.find(row => row.id === id)?.status).toBe("pending");
+    expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.intent.id))).toHaveLength(0);
   });
 
   it("does not retire AI requests from failed runs or unknown providers", async () => {
