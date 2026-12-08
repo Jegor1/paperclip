@@ -2890,7 +2890,8 @@ class AutoApprovalIssueMissingError extends Error {
 // name (page_size, statuses, created_after…) used to get the default 500 rows
 // of every status back silently, and then filtered them in the model context.
 const ISSUE_LIST_QUERY_KEYS = new Set([
-  "afterId", "assigneeAgentId", "assigneeUserId", "attention", "createdFromIssueId", "descendantOf",
+  "afterId", "ids", "parentIds", "oneChildPerParent", "includeAgentCreatedTasks", "includeParticipatedTasks",
+  "assigneeAgentId", "assigneeUserId", "attention", "createdFromIssueId", "descendantOf",
   "excludeRoutineExecutions", "executionWorkspaceId", "fields", "hasPlanDocument", "inboxArchivedByUserId",
   "includeBlockedBy", "includeBlockedInboxAttention", "includeLiveDescendantSummary", "includePluginOperations",
   "includeRoutineExecutions", "labelId", "limit", "offset", "originId", "originKind", "originKindPrefix",
