@@ -2146,6 +2146,78 @@ describeEmbeddedPostgres("authorization service", () => {
     expect(denied.explanation).toContain("does not cover the requested scope");
   });
 
+  it("requires bounded operation grants and rechecks scope and revocation for delegated administration", async () => {
+    const company = await createCompany(db, "DelegatedAdministration");
+    const actor = await createAgent(db, company.id);
+    const target = await createAgent(db, company.id);
+    const other = await createAgent(db, company.id);
+    const issueId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "agent",
+      principalId: actor.id, status: "active", membershipRole: "member" });
+    const cases = [
+      { key: "agents:manage_keys", grantScope: { targetAgentIds: [target.id], operation: "create" },
+        request: { targetAgentId: target.id, operation: "create" }, wrong: { targetAgentId: other.id, operation: "create" } },
+      { key: "tasks:break_delegation_cycle", grantScope: { issueIds: [issueId], targetAgentIds: [target.id], operation: "break_delegation_cycle" },
+        request: { issueId, targetAgentId: target.id, operation: "break_delegation_cycle" },
+        wrong: { issueId: randomUUID(), targetAgentId: target.id, operation: "break_delegation_cycle" } },
+      { key: "tasks:request_user_follow_up", grantScope: { issueIds: [issueId], userIds: [userId], operation: "request_user_follow_up" },
+        request: { issueId, userId, operation: "request_user_follow_up" },
+        wrong: { issueId, userId: `user-${randomUUID()}`, operation: "request_user_follow_up" } },
+    ] as const;
+    for (const entry of cases) {
+      const decide = (scope: Record<string, unknown>) => authorizationService(db).decidePrincipalGrant({
+        companyId: company.id, principalType: "agent", principalId: actor.id,
+        action: entry.key, permissionKey: entry.key, scope,
+      });
+      expect(await decide(entry.request)).toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+      await db.insert(principalPermissionGrants).values({ companyId: company.id, principalType: "agent",
+        principalId: actor.id, permissionKey: entry.key, scope: entry.grantScope });
+      expect(await decide(entry.request)).toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+      expect(await decide(entry.wrong)).toMatchObject({ allowed: false, reason: "deny_scope" });
+      await db.update(principalPermissionGrants).set({ scope: null }).where(and(
+        eq(principalPermissionGrants.principalId, actor.id), eq(principalPermissionGrants.permissionKey, entry.key)));
+      expect(await decide(entry.request)).toMatchObject({ allowed: false, reason: "deny_scope" });
+      await db.delete(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.principalId, actor.id), eq(principalPermissionGrants.permissionKey, entry.key)));
+      expect(await decide(entry.request)).toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+    }
+  });
+
+  it("keeps key delegation behind low-trust and responsible-user ceilings", async () => {
+    const company = await createCompany(db, "KeyDelegationCeilings");
+    const project = await createProject(db, company.id, "Bounded");
+    const target = await createAgent(db, company.id);
+    const ordinary = await createAgent(db, company.id);
+    const lowTrust = await createAgent(db, company.id, { permissions: {
+      trustPreset: LOW_TRUST_REVIEW_PRESET,
+      authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET,
+        projectIds: [project.id], allowedAgentIds: [target.id] } },
+    } });
+    for (const actor of [ordinary, lowTrust]) await grantAgentPermission(db, company.id, actor.id,
+      "agents:manage_keys", { targetAgentIds: [target.id], operation: "create" });
+    const scope = { targetAgentId: target.id, operation: "create" };
+    const resource = { type: "agent" as const, companyId: company.id, agentId: target.id };
+    const authz = authorizationService(db);
+    expect(await authz.decide({ actor: { type: "agent", agentId: ordinary.id, companyId: company.id,
+      source: "agent_key" }, action: "agents:manage_keys", resource, scope }))
+      .toMatchObject({ allowed: false, code: "RESPONSIBLE_USER_UNAVAILABLE" });
+
+    const userId = await createUser(db);
+    await grantUserPermission(db, company.id, userId, "agents:configure");
+    const actor = { type: "agent" as const, agentId: ordinary.id, companyId: company.id,
+      onBehalfOfUserId: userId, source: "agent_key" as const };
+    expect(await authz.decide({ actor, action: "agents:manage_keys", resource, scope }))
+      .toMatchObject({ allowed: false, code: "RESPONSIBLE_USER_UNAUTHORIZED" });
+    await db.insert(principalPermissionGrants).values({ companyId: company.id, principalType: "user",
+      principalId: userId, permissionKey: "agents:create", scope: null });
+    expect(await authz.decide({ actor, action: "agents:manage_keys", resource, scope }))
+      .toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
+    expect(await authz.decide({ actor: { ...actor, agentId: lowTrust.id },
+      action: "agents:manage_keys", resource, scope }))
+      .toMatchObject({ allowed: false, reason: "deny_low_trust_boundary" });
+  });
+
   it("treats unknown grant scope metadata as unconstrained", async () => {
     const company = await createCompany(db, "UnknownScopeMetadata");
     const actorAgent = await createAgent(db, company.id);

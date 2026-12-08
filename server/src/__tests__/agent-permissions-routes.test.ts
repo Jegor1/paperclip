@@ -42,6 +42,10 @@ const baseAgent = {
 
 const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
+  listKeys: vi.fn(),
+  createApiKey: vi.fn(),
+  getKeyById: vi.fn(),
+  revokeKey: vi.fn(),
   getConfigRevision: vi.fn(),
   listConfigRevisions: vi.fn(),
   list: vi.fn(),
@@ -900,6 +904,34 @@ describe("agent permission routes", () => {
       .send({ name: "backdoor" }));
 
     expect(res.status).toBe(403);
+  });
+
+  it.each([["Sicurezza", "security-agent"], ["Direzione", "direction-agent"]])(
+    "requires a fresh scoped key-management grant for %s", async (_role, actorId) => {
+      const actor = { type: "agent", agentId: actorId, companyId, source: "agent_key",
+        runId: "run-1", onBehalfOfUserId: "owner-user",
+        onBehalfOfMemberships: [{ companyId, status: "active", membershipRole: "owner" }] };
+      const app = await createApp(actor);
+      const send = () => requestApp(app, baseUrl => request(baseUrl)
+        .post(`/api/agents/${agentId}/keys`).send({ name: "delegated-key" }));
+      mockAccessService.decide.mockResolvedValueOnce({ allowed: false, reason: "deny_missing_grant", explanation: "Missing grant" });
+      expect((await send()).status).toBe(403);
+      expect(mockAgentService.createApiKey).not.toHaveBeenCalled();
+
+      mockAccessService.decide.mockResolvedValueOnce({ allowed: true, reason: "allow_explicit_grant", explanation: "Allowed" });
+      mockAgentService.createApiKey.mockResolvedValue({ id: "key-1", name: "delegated-key", scope: { kind: "standard" }, responsibleUserId: "owner-user" });
+      expect((await send()).status).toBe(201);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "agents:manage_keys", scope: expect.objectContaining({ targetAgentId: agentId }),
+      }));
+      expect(mockAgentService.createApiKey).toHaveBeenCalledWith(agentId, "delegated-key", { kind: "standard" },
+        { responsibleUserId: "owner-user" });
+      expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        actorType: "agent", actorId, action: "agent.key_created",
+      }));
+      mockAccessService.decide.mockResolvedValueOnce({ allowed: false, reason: "deny_scope", explanation: "Wrong target" });
+      expect((await send()).status).toBe(403);
+      expect(mockAgentService.createApiKey).toHaveBeenCalledTimes(1);
   });
 
   it("blocks wakeups for authenticated company members without agent admin permission", async () => {

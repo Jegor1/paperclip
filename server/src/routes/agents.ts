@@ -1683,6 +1683,22 @@ export function agentRoutes(
     return agent;
   }
 
+  async function assertAgentKeyManagementAccess(req: Request, agent: { id: string; companyId: string }, operation: "list" | "create" | "revoke") {
+    if (req.actor.type !== "agent") {
+      assertBoard(req);
+      return null;
+    }
+    if (req.actor.agentId === agent.id) throw forbidden("Agents cannot manage their own persistent API keys");
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "agents:manage_keys",
+      resource: { type: "agent", companyId: agent.companyId, agentId: agent.id },
+      scope: { targetAgentId: agent.id, operation },
+    });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    return { action: decision.action, reason: decision.reason };
+  }
+
   async function actorCanReadConfigurationsForCompany(req: Request, companyId: string) {
     // Mirrors assertCanReadConfigurations but returns a boolean instead of
     // throwing. Board actors only need company access; agent actors must pass
@@ -5994,31 +6010,30 @@ export function agentRoutes(
   });
 
   router.get("/agents/:id/keys", async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
     const agent = await getAccessibleAgent(req, res, id);
     if (!agent) {
       return;
     }
+    await assertAgentKeyManagementAccess(req, agent, "list");
     const keys = await svc.listKeys(id);
     res.json(keys);
   });
 
   router.post("/agents/:id/keys", validate(createAgentKeySchema), async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
     const agent = await getAccessibleAgent(req, res, id);
     if (!agent) {
       return;
     }
+    const permissionDecision = await assertAgentKeyManagementAccess(req, agent, "create");
     const key = await svc.createApiKey(id, req.body.name, req.body.scope, {
-      responsibleUserId: req.actor.userId ?? null,
+      responsibleUserId: req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : req.actor.userId ?? null,
     });
 
     await logActivity(db, {
       companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
+      ...getActorInfo(req),
       action: "agent.key_created",
       entityType: "agent",
       entityId: agent.id,
@@ -6027,6 +6042,7 @@ export function agentRoutes(
         name: key.name,
         scope: key.scope,
         responsibleUserId: key.responsibleUserId,
+        ...(permissionDecision ? { permissionDecision } : {}),
       },
     });
 
@@ -6034,13 +6050,13 @@ export function agentRoutes(
   });
 
   router.delete("/agents/:id/keys/:keyId", async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
     const keyId = req.params.keyId as string;
     const agent = await getAccessibleAgent(req, res, id);
     if (!agent) {
       return;
     }
+    const permissionDecision = await assertAgentKeyManagementAccess(req, agent, "revoke");
 
     const key = await svc.getKeyById(keyId);
     if (!key || key.agentId !== agent.id) {
@@ -6056,12 +6072,11 @@ export function agentRoutes(
 
     await logActivity(db, {
       companyId: agent.companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
+      ...getActorInfo(req),
       action: "agent.key_revoked",
       entityType: "agent",
       entityId: agent.id,
-      details: { keyId: key.id, name: key.name },
+      details: { keyId: key.id, name: key.name, ...(permissionDecision ? { permissionDecision } : {}) },
     });
 
     res.json({ ok: true });

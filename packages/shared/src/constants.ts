@@ -1006,6 +1006,7 @@ export type JoinRequestStatus = (typeof JOIN_REQUEST_STATUSES)[number];
 export const PERMISSION_KEYS = [
   "agents:create",
   "agents:configure",
+  "agents:manage_keys",
   "agents:suggest-changes",
   "skills:create",
   "skills:suggest-changes",
@@ -1024,6 +1025,8 @@ export const PERMISSION_KEYS = [
   "tasks:assign",
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
+  "tasks:break_delegation_cycle",
+  "tasks:request_user_follow_up",
   "joins:approve",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
