@@ -3608,17 +3608,17 @@
       "breakpoints": true
     },
     {
-      "idx": 334,
+      "idx": 517,
       "version": "7",
-      "when": 1793370164505,
-      "tag": "0334_run_lookup_indexes",
+      "when": 1796435141127,
+      "tag": "0517_run_lookup_indexes",
       "breakpoints": true
     },
     {
-      "idx": 335,
+      "idx": 518,
       "version": "7",
-      "when": 1793370224505,
-      "tag": "0335_issue_verifica_separata",
+      "when": 1796435141128,
+      "tag": "0518_issue_verifica_separata",
       "breakpoints": true
     }
   ]
