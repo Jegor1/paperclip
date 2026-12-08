@@ -6060,6 +6060,73 @@ rl.on("line", (line) => {
     ]);
   });
 
+  it("executes an allowed plugin tool for a projectless task and rejects foreign projects and excluded tools", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const [issue] = await db.insert(issues).values({
+      companyId: company.id,
+      projectId: null,
+      title: `Projectless issue ${randomUUID()}`,
+      status: "in_progress",
+      assigneeAgentId: agent.id,
+    }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: issue!.id, projectId: null },
+    }).returning();
+    const [foreignProject] = await db.insert(projects).values({
+      companyId: company.id,
+      name: `Foreign project ${randomUUID()}`,
+    }).returning();
+    const executeTool = vi.fn(async (tool: string) => ({
+      pluginId: "demo-plugin",
+      toolName: tool.split(":")[1],
+      result: { content: "plugin ok" },
+    }));
+    const dispatcher: PluginToolDispatcher = {
+      initialize: async () => {},
+      teardown: () => {},
+      listToolsForAgent: () => ["read_status", "restricted"].map((name) => ({
+        name: `demo-plugin:${name}`,
+        displayName: name,
+        description: name,
+        parametersSchema: { type: "object" },
+        pluginId: "demo-plugin",
+      })),
+      getTool: () => null,
+      executeTool,
+      registerPluginTools: () => {},
+      unregisterPluginTools: () => {},
+      toolCount: () => 2,
+      getRegistry: () => { throw new Error("not used"); },
+    };
+    await allowToolsForAgent(db, company.id, agent.id, ["demo-plugin:read_status"]);
+    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+    const actor = { type: "agent" as const, companyId: company.id, agentId: agent.id, runId: run!.id };
+    const runContext = { companyId: company.id, agentId: agent.id, runId: run!.id, projectId: null };
+
+    await expect(gateway.executePluginTool({
+      actor, tool: "demo-plugin:read_status", parameters: {}, runContext,
+    })).resolves.toMatchObject({ result: { content: "plugin ok" } });
+    expect(executeTool).toHaveBeenCalledWith("demo-plugin:read_status", {}, runContext);
+    expect((await db.select().from(toolInvocations)).at(-1)).toMatchObject({
+      issueId: issue!.id,
+      status: "succeeded",
+    });
+
+    await expect(gateway.executePluginTool({
+      actor, tool: "demo-plugin:read_status", parameters: {},
+      runContext: { ...runContext, projectId: foreignProject!.id },
+    })).rejects.toMatchObject({ status: 403, reasonCode: "run_context_mismatch" });
+    await expect(gateway.executePluginTool({
+      actor, tool: "demo-plugin:restricted", parameters: {}, runContext,
+    })).rejects.toMatchObject({ status: 403, reasonCode: "deny_default" });
+    expect(executeTool).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects caller-supplied issue context outside the run company", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);

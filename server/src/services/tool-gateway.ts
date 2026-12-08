@@ -1858,7 +1858,7 @@ export function createToolGatewayService(
           "run_context_mismatch",
         );
       }
-      if (projectId && issue.projectId && projectId !== issue.projectId) {
+      if (projectId && projectId !== issue.projectId) {
         throw new ToolGatewayHttpError(
           403,
           "Project context does not match issue context",
@@ -11452,7 +11452,7 @@ export function createToolGatewayService(
         agentId: input.runContext.agentId,
         runId: input.runContext.runId,
         issueId: context.issueId,
-        projectId: input.runContext.projectId ?? context.projectId,
+        projectId: context.projectId,
         createdAt: new Date(),
         expiresAt: new Date(Date.now() + DEFAULT_SESSION_TTL_MS),
       };
@@ -11572,7 +11572,7 @@ export function createToolGatewayService(
         const result = await pluginToolDispatcher.executeTool(
           input.tool,
           requestedParameters,
-          input.runContext,
+          { ...input.runContext, projectId: context.projectId },
         );
         const resultValidation = await validateToolContent({
           value: result,
