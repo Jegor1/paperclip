@@ -1,0 +1,4 @@
+- [x] T1 Ricostruire il percorso e i confini con AGE-8748, AGE-8750, AGE-7221.
+- [ ] T2 Test rossi per sweep, terminalizzazione e motivi di skip.
+- [ ] T3 Implementazione e test verdi.
+- [ ] T4 PR verso develop, revisione Opus, rilascio e verifica in produzione.
