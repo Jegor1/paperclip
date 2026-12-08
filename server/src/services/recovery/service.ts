@@ -4741,7 +4741,7 @@ export function recoveryService(
         failedAt,
       );
     const stated = Boolean(statedReset && statedReset.getTime() > failedAt.getTime());
-    let resetAt = stated
+    const resetAt = stated
       ? statedReset!
       : new Date(failedAt.getTime() + providerQuotaBackoffMs(leadingQuotaFailures(issueRuns)));
 
@@ -4769,33 +4769,80 @@ export function recoveryService(
       }
     }
 
-    let available = resetAt.getTime() <= now.getTime();
-    if (!available) {
-      const [later] = await db
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(and(
-          eq(heartbeatRuns.companyId, issue.companyId),
-          eq(heartbeatRuns.agentId, agentId),
-          eq(heartbeatRuns.status, "succeeded"),
-          gt(heartbeatRuns.startedAt, failedAt),
-        ))
-        .limit(1);
-      available = Boolean(later);
-    }
+    const [provenBySuccess] = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.agentId, agentId),
+        eq(heartbeatRuns.status, "succeeded"),
+        gt(heartbeatRuns.startedAt, failedAt),
+      ))
+      .limit(1);
+    const available = resetAt.getTime() <= now.getTime() || Boolean(provenBySuccess);
     if (!available) return { kind: "waiting", resetAt, stated };
 
-    if ((input.resumesThisPass.get(agentId) ?? 0) >= PROVIDER_QUOTA_RESUMES_PER_AGENT_PER_PASS) return { kind: "queued" };
+    // Canary: one resume in flight per agent while its quota is only presumed
+    // back (reset time passed). After a successful run that started post-failure
+    // the provider is proven, and up to the per-pass cap may be in flight.
+    const [inFlight] = await db.execute<{ n: number }>(sql`select (
+      (select count(*) from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = ${issue.companyId} and ${agentWakeupRequests.agentId} = ${agentId}
+          and ${agentWakeupRequests.idempotencyKey} like 'provider_quota_resume:%'
+          and (${agentWakeupRequests.status} in ('queued', 'claimed', 'deferred_issue_execution')
+            or (${agentWakeupRequests.status} <> 'skipped'
+              and ${agentWakeupRequests.createdAt} > ${new Date(now.getTime() - providerQuotaBackoffMs(99)).toISOString()}::timestamptz)))
+      + (select count(*) from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${issue.companyId} and ${heartbeatRuns.agentId} = ${agentId}
+          and ${heartbeatRuns.status} in ('queued', 'running')
+          and ${heartbeatRuns.contextSnapshot} ->> 'source' = 'issue.provider_quota_resume')
+    )::int as n`);
+    // Unproven: any resume of this agent within the last backoff window counts,
+    // so a canary that finished without a success does not open the gate.
+    const providerProven = Boolean(provenBySuccess);
+    const limit = providerProven ? PROVIDER_QUOTA_RESUMES_PER_AGENT_PER_PASS : 1;
+    if (Number(inFlight?.n ?? 0) + (input.resumesThisPass.get(agentId) ?? 0) >= limit) return { kind: "queued" };
     const [existingWake] = await db
       .select({ id: agentWakeupRequests.id })
       .from(agentWakeupRequests)
       .where(and(
         eq(agentWakeupRequests.companyId, issue.companyId),
         eq(agentWakeupRequests.idempotencyKey, wakeKey),
-        ne(agentWakeupRequests.status, "skipped"),
+        or(
+          inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+          isNotNull(agentWakeupRequests.runId),
+        ),
       ))
       .limit(1);
     if (existingWake) return { kind: "queued" };
+
+    // Consume the pending quota monitor first, conditionally: if it changed or
+    // already fired, another path owns this task and no wake is queued.
+    const pendingMonitor = parseObject(parseObject(issue.executionPolicy).monitor);
+    if (
+      issue.monitorNextCheckAt &&
+      readNonEmptyString(pendingMonitor.serviceName) === PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
+      readNonEmptyString(pendingMonitor.externalRef) === latestRun.id
+    ) {
+      const consumed = await db
+        .update(issues)
+        .set({
+          ...buildIssueMonitorTriggeredPatch({
+            issue,
+            policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
+            triggeredAt: now,
+          }),
+          updatedAt: now,
+        })
+        .where(and(
+          eq(issues.companyId, issue.companyId),
+          eq(issues.id, issue.id),
+          eq(issues.monitorNextCheckAt, issue.monitorNextCheckAt),
+          sql`${issues.executionPolicy} -> 'monitor' ->> 'externalRef' = ${latestRun.id}`,
+        ))
+        .returning({ id: issues.id });
+      if (consumed.length === 0) return { kind: "queued" };
+    }
 
     const wake = await deps.enqueueWakeup(agentId, {
       source: "automation",
@@ -4822,25 +4869,6 @@ export function recoveryService(
     });
     if (!wake) return { kind: "waiting", resetAt: null, stated: false };
     input.resumesThisPass.set(agentId, (input.resumesThisPass.get(agentId) ?? 0) + 1);
-    // The pending quota monitor would replay the same failed run later.
-    const pendingMonitor = parseObject(parseObject(issue.executionPolicy).monitor);
-    if (
-      issue.monitorNextCheckAt &&
-      readNonEmptyString(pendingMonitor.serviceName) === PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
-      readNonEmptyString(pendingMonitor.externalRef) === latestRun.id
-    ) {
-      await db
-        .update(issues)
-        .set({
-          ...buildIssueMonitorTriggeredPatch({
-            issue,
-            policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
-            triggeredAt: now,
-          }),
-          updatedAt: now,
-        })
-        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
-    }
     return { kind: "resumed" };
   }
 

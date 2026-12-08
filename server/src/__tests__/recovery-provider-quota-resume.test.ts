@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -49,7 +49,7 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
   // last run failed/provider_quota with 3/3 retries burnt in under a minute.
   async function seedProductionShape(opts: {
     successAfter: boolean; failedAgoMs?: number; outputTokens?: number; adapterType?: string;
-    withComment?: boolean; agentStatus?: string; base?: { companyId: string; agentId: string };
+    withComment?: boolean; toolEvent?: boolean; agentStatus?: string; base?: { companyId: string; agentId: string };
   }) {
     const companyId = opts.base?.companyId ?? randomUUID();
     const agentId = opts.base?.agentId ?? randomUUID();
@@ -87,6 +87,16 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
       },
       contextSnapshot: { issueId }, issueId, scopeKind: "issue",
     });
+    // Events of every one of the 79 production quota runs (finalization bookkeeping only).
+    const bookkeeping: Array<[string, number]> = [["adapter.invoke", 1], ["instruction_save", 1], ["lifecycle", 5],
+      ["run.phase.timing", 9], ["run.presentation.resolved", 1], ["run.startup.step", 4]];
+    if (opts.toolEvent) bookkeeping.push(["tool.execution.started", 1]);
+    let seq = 1;
+    for (const [eventType, count] of bookkeeping) {
+      for (let n = 0; n < count; n += 1) {
+        await db.insert(heartbeatRunEvents).values({ companyId, runId: failedRunId, agentId, seq: seq++, eventType, stream: "system" });
+      }
+    }
     if (opts.withComment) {
       await db.insert(issueComments).values({
         id: randomUUID(), companyId, issueId, body: "Ho iniziato", createdByRunId: failedRunId,
@@ -195,5 +205,24 @@ describeEmbeddedPostgres("AGE-8770 provider quota resume", () => {
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue?.status, JSON.stringify(result)).toBe("in_progress");
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(0);
+  });
+
+  it("keeps the hold when the identical production run also has one tool call event", async () => {
+    const { issueId, agentId, failedRunId } = await seedProductionShape({ successAfter: true, toolEvent: true });
+    const first = await heartbeatService(db).reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const after = await observe(issueId, agentId, failedRunId);
+    expect(after.runs.length + after.wakes.length, JSON.stringify({ first, after })).toBe(0);
+  });
+
+  it("canary: 15 tasks of one agent, two passes without the run finishing, one wake in total", async () => {
+    const first = await seedProductionShape({ successAfter: false, failedAgoMs: 3 * HOUR });
+    const base = { companyId: first.companyId, agentId: first.agentId };
+    for (let i = 0; i < 14; i += 1) await seedProductionShape({ successAfter: false, failedAgoMs: 3 * HOUR, base });
+    const heartbeat = heartbeatService(db);
+    const one = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const two = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const wakes = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, first.agentId)))
+      .filter((wake) => wake.reason === "provider_quota_recovery");
+    expect(wakes.length, JSON.stringify({ one, two })).toBe(1);
   });
 });

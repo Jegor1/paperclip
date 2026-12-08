@@ -1,4 +1,4 @@
-import { and, eq, isNull, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   agents,
   documentRevisions,
@@ -9,7 +9,33 @@ import {
   workspaceOperations,
   type Db,
 } from "@paperclipai/db";
-import { LIVENESS_BOOKKEEPING_EVENT_TYPES } from "./heartbeat/liveness-bookkeeping.js";
+
+/**
+ * Events that prove the run acted. Finalization writes bookkeeping events on
+ * every run (adapter.invoke, instruction_save, lifecycle, run.phase.timing,
+ * run.presentation.resolved, run.startup.step, duplex transport), so the proof
+ * is a positive list, never "anything outside the bookkeeping list".
+ */
+export const PROVIDER_ACTION_EVENT_TYPES = [
+  "tool.execution.started",
+  "tool.execution.progressed",
+  "tool.execution.completed",
+  "item.completed",
+  "item.delta",
+  "delegation.started",
+  "delegation.updated",
+  "delegation.completed",
+  "workspace.change.updated",
+  "workspace.diff.recorded",
+  "workspace.file.referenced",
+  "artifact.generated",
+  "research.completed",
+  "call_completed",
+  "call_failed",
+  "approval_requested",
+  "semantic_tool.input",
+  "runtime_request.created",
+];
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
@@ -31,7 +57,7 @@ function rawUsageIsZero(usageJson: unknown): boolean {
  * AGE-8770: a quota refusal that did nothing. Only codex_local and claude_local
  * report reliable zero usage; the run must also have produced no events beyond
  * bookkeeping, comments, documents, work products or workspace operations
- * (same evidence as the run liveness classifier).
+ * (same evidence as the run liveness classifier, with a positive event list).
  */
 export async function providerQuotaRunDidNoWork(db: Db, run: Run): Promise<boolean> {
   if (run.errorCode !== "provider_quota" || !rawUsageIsZero(run.usageJson)) return false;
@@ -43,7 +69,7 @@ export async function providerQuotaRunDidNoWork(db: Db, run: Run): Promise<boole
   const [row] = await db.execute<{ activity: number }>(sql`select (
     (select count(*) from ${heartbeatRunEvents}
       where ${heartbeatRunEvents.companyId} = ${run.companyId} and ${heartbeatRunEvents.runId} = ${run.id}
-        and ${notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES)})
+        and ${inArray(heartbeatRunEvents.eventType, PROVIDER_ACTION_EVENT_TYPES)})
     + (select count(*) from ${issueComments}
       where ${issueComments.companyId} = ${run.companyId} and ${issueComments.createdByRunId} = ${run.id}
         and ${isNull(issueComments.deletedAt)})
