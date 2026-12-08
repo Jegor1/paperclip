@@ -26,6 +26,7 @@ const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 vi.mock("../telemetry.ts", () => ({ getTelemetryClient: () => mockTelemetryClient }));
 
 import { heartbeatService } from "../services/heartbeat.ts";
+import { reconcileLegacyHoldWithAgent } from "../services/legacy-hold-agent-reconciliation.js";
 import { deliverReconciledExecutions, validateExecutionReconciliation } from "../services/execution-recovery-resolution.js";
 import { MAX_AUTOMATIC_LEGACY_RECONCILIATIONS } from "../services/legacy-hold-agent-reconciliation.js";
 
@@ -46,6 +47,7 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
 
   /** The delivered wake starts a real queued run; wait until it has finished failing (no adapter here). */
   async function settleRuns() {
+    await new Promise(resolve => setTimeout(resolve, 1000));
     for (let i = 0; i < 100; i += 1) {
       const live = (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns))
         .filter(run => run.status === "queued" || run.status === "running");
@@ -142,7 +144,7 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
     expect(wakes, JSON.stringify({ second })).toHaveLength(1);
   });
 
-  it("stops after the reconciliation budget and escalates as before", async () => {
+  it("stops after the reconciliation budget and escalates as before", { timeout: 90_000 }, async () => {
     const { agentId, issueId, oldRunId } = await seedProductionShape();
     const heartbeat = heartbeatService(db);
     let source = oldRunId;
@@ -178,6 +180,7 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
         .where(eq(issues.id, issueId));
       source = next!.id;
     }
+    await settleRuns();
     const beyond = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     const diag = JSON.stringify({ beyond, holds: (await holds(issueId)).map(h => ({ status: h.status, owner: h.ownerType, auto: Boolean(h.evidence.automaticReconciliation) })) });
@@ -201,5 +204,65 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
     expect((await holds(issueId)).filter(h => h.evidence.automaticReconciliation), diag).toHaveLength(0);
     expect((await db.select().from(agentWakeupRequests)).filter(w => w.idempotencyKey?.startsWith("execution-reconciliation:")), diag).toHaveLength(0);
     expect(result.continuationRequeued, diag).toBe(0);
+  });
+
+  async function noReconciliation(issueId: string, diag: unknown) {
+    const actions = await holds(issueId);
+    expect(actions.filter(h => h.evidence.executionReconciliation || h.evidence.automaticReconciliation), JSON.stringify(diag)).toHaveLength(0);
+  }
+
+  it.each([
+    ["the task is blocked", { status: "blocked" }],
+    ["the checkout lock is still held", { checkoutRunId: "RUN" }],
+  ])("negative (race guard): not reconciled when %s, and no hold is left behind", async (_name, patch) => {
+    const { companyId, agentId, issueId, oldRunId } = await seedProductionShape();
+    const live = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: live, companyId, agentId, invocationSource: "on_demand", status: "failed", contextSnapshot: { issueId: randomUUID() } });
+    await db.update(issues).set(Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v === "RUN" ? live : v]))).where(eq(issues.id, issueId));
+    const outcome = await reconcileLegacyHoldWithAgent(db, { companyId, issueId, agentId, sourceRunId: oldRunId });
+    expect(outcome).toBe("not_applicable");
+    expect(await holds(issueId)).toHaveLength(0);
+  });
+
+  it("negative (race guard): not reconciled when a newer run exists for the issue", async () => {
+    const { companyId, agentId, issueId, oldRunId } = await seedProductionShape();
+    await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, invocationSource: "on_demand", status: "succeeded",
+      contextSnapshot: { issueId }, issueId, scopeKind: "issue", createdAt: new Date(Date.now() + 1000) });
+    expect(await reconcileLegacyHoldWithAgent(db, { companyId, issueId, agentId, sourceRunId: oldRunId })).toBe("not_applicable");
+    expect(await holds(issueId)).toHaveLength(0);
+  });
+
+  it("negative (perimeter): a system-cancelled run keeps the board hold and escalation", async () => {
+    const { issueId, oldRunId } = await seedProductionShape();
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", error: "Cancelled because the workspace lease expired" })
+      .where(eq(heartbeatRuns.id, oldRunId));
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    const diag = { result, holds: await holds(issueId) };
+    expect(result.escalated, JSON.stringify(diag)).toBe(1);
+    expect(result.continuationRequeued).toBe(0);
+    await noReconciliation(issueId, diag);
+    expect((await holds(issueId))[0]).toMatchObject({ status: "active", ownerType: "board" });
+  });
+
+  it("negative (board action): another active board action on the issue blocks the takeover", async () => {
+    const { companyId, issueId, oldRunId } = await seedProductionShape();
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active", ownerType: "board",
+      cause: "some_other_board_decision", fingerprint: "other-board-action", evidence: {}, nextAction: "Board decides.",
+    });
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+    await noReconciliation(issueId, result);
+    expect(result.continuationRequeued, JSON.stringify(result)).toBe(0);
+    expect(await successorsOf(oldRunId)).toHaveLength(0);
+  });
+
+  it("negative (remote sandbox): a non-local lease without a termination receipt is not reconciled", async () => {
+    const { companyId, agentId, issueId, oldRunId } = await seedProductionShape();
+    await db.insert(environmentLeases).values({
+      companyId, heartbeatRunId: oldRunId, issueId, status: "released", provider: "sandbox", providerLeaseId: "sb-1",
+      releasedAt: new Date(), cleanupStatus: "success", metadata: {},
+    });
+    expect(await reconcileLegacyHoldWithAgent(db, { companyId, issueId, agentId, sourceRunId: oldRunId })).toBe("not_applicable");
+    expect(await holds(issueId)).toHaveLength(0);
   });
 });

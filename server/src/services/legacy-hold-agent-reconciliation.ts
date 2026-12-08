@@ -1,5 +1,5 @@
-import { and, desc, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, type ExecutionReconciliation } from "@paperclipai/shared";
 import {
   LEGACY_RECOVERY_CAUSE,
@@ -12,11 +12,16 @@ import { markExecutionReconciliation, validateExecutionReconciliation } from "./
 import { hasUnrestoredRemoteWorkspace } from "./legacy-workspace-restore-recovery.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { persistActivity } from "./activity-log.js";
+import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 
 /** AGE-8770: an interrupted legacy run is reconciled by the assigned agent, not the board. */
 export const AUTOMATIC_LEGACY_RECONCILIATION_POLICY = "agent_verify_v1";
 export const MAX_AUTOMATIC_LEGACY_RECONCILIATIONS = 2;
-export const AUTOMATIC_RECONCILIATION_ACTOR = "system:agent-reconciliation";
+export const AUTOMATIC_RECONCILIATION_ACTOR = "execution-recovery";
+/** Only a restart can prove the provider died without an outcome; other failures keep the board hold. */
+const RESTART_INTERRUPTION_CODES = ["orphaned_running_run", "server_shutdown_interrupted"];
+
+class NotApplicable extends Error {}
 
 export type LegacyHoldAgentReconciliationOutcome =
   /** This call turned the hold into an agent continuation (wake delivered by the continuation worker). */
@@ -47,20 +52,21 @@ async function latestHold(db: Db, companyId: string, issueId: string, runId: str
   return row ?? null;
 }
 
-/** 1 for a first interruption, n+1 when this run is the successor of an automatic reconciliation n. */
+/** Automatic reconciliations of this issue since its last succeeded run, plus one. */
 async function automaticAttempt(db: Db, source: Run, issueId: string): Promise<number> {
-  const previousRunId = source.retryOfRunId ??
-    (typeof source.contextSnapshot?.previousRunId === "string" ? source.contextSnapshot.previousRunId : null);
-  if (!previousRunId) return 1;
-  const [previous] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+  const [lastSuccess] = await db.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.agentId, source.agentId),
+    eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+  )).orderBy(desc(heartbeatRuns.finishedAt)).limit(1);
+  const done = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, source.companyId),
     eq(issueRecoveryActions.sourceIssueId, issueId),
     eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
-    eq(issueRecoveryActions.fingerprint, `legacy-execution:${previousRunId}`),
+    eq(issueRecoveryActions.returnOwnerAgentId, source.agentId),
     sql`${issueRecoveryActions.evidence}->'automaticReconciliation'->>'policy' = ${AUTOMATIC_LEGACY_RECONCILIATION_POLICY}`,
-  )).limit(1);
-  const attempt = Number((previous?.evidence.automaticReconciliation as { attempt?: unknown } | undefined)?.attempt);
-  return previous ? (Number.isFinite(attempt) ? attempt : 1) + 1 : 1;
+    ...(lastSuccess?.finishedAt ? [gt(issueRecoveryActions.createdAt, lastSuccess.finishedAt)] : []),
+  ));
+  return done.length + 1;
 }
 
 /**
@@ -80,28 +86,21 @@ export async function reconcileLegacyHoldWithAgent(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, input.sourceRunId),
   ));
   if (!source || source.agentId !== agentId || source.runtimeMode !== "legacy" ||
-      !["failed", "timed_out", "interrupted", "cancelled"].includes(source.status)) return "not_applicable";
+      source.status !== "interrupted" || !RESTART_INTERRUPTION_CODES.includes(String(source.errorCode))) return "not_applicable";
   // File repair and unrestored sandboxes need the board; a fresh turn cannot prove them.
   if (hasWorkspaceRestoreFailure(source.resultJson) || hasRequiredWorkspaceRecovery(source.resultJson) ||
       !legacyExecutionNeedsReconciliation(source) || await hasUnrestoredRemoteWorkspace(db, source) ||
       !(await legacyExecutionNeedsReconciliationWithEvidence(db, source))) return "not_applicable";
+  const leases = await db.select().from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, source.id)));
+  if (leases.some(lease => lease.provider !== "local" && !hasRemoteTerminationReceipt(lease))) return "not_applicable";
 
-  let hold = await latestHold(db, companyId, issueId, source.id);
-  if (hold?.evidence.executionReconciliation) {
-    return hold.evidence.automaticReconciliation ? "already_reconciled" : "not_applicable";
+  const early = await latestHold(db, companyId, issueId, source.id);
+  if (early?.evidence.executionReconciliation) {
+    return early.evidence.automaticReconciliation ? "already_reconciled" : "not_applicable";
   }
   const attempt = await automaticAttempt(db, source, issueId);
   if (attempt > MAX_AUTOMATIC_LEGACY_RECONCILIATIONS) return "not_applicable";
-
-  if (!hold) {
-    const terminalized = await terminalizeLegacyExecution({ db, run: source, status: source.status, fromStatuses: [source.status] });
-    if (!terminalized) return "not_applicable";
-    hold = await latestHold(db, companyId, issueId, source.id);
-  }
-  const settledByPolicy = (hold?.evidence.automaticRecovery as { replay?: unknown } | undefined)?.replay === "blocked";
-  if (!hold || !hold.returnOwnerAgentId || hold.returnOwnerAgentId !== agentId ||
-      hold.evidence.runId !== source.id ||
-      !(["active", "escalated"].includes(hold.status) || (hold.status === "resolved" && settledByPolicy))) return "not_applicable";
 
   const decision: ExecutionReconciliation = {
     runId: source.id,
@@ -112,47 +111,70 @@ export async function reconcileLegacyHoldWithAgent(
       `${source.errorCode ? ` (${source.errorCode})` : ""}; its action outcomes are unverified. ` +
       "The agent must check recorded work before acting and must not repeat completed external actions.",
   };
-  try {
-    await validateExecutionReconciliation({
-      db, companyId, issueId, agentId, sourceRunId: source.id, decision,
-    });
-  } catch {
-    return "not_applicable";
-  }
-
   const now = new Date();
   const note = automaticReconciliationInstruction(source.id);
-  return db.transaction(async (tx) => {
-    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-    const [action] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)).for("update");
-    if (!task || !action || action.evidence.executionReconciliation || task.assigneeAgentId !== agentId ||
-        ["done", "cancelled"].includes(task.status) ||
-        !(["active", "escalated"].includes(action.status) || (action.status === "resolved" &&
-          (action.evidence.automaticRecovery as { replay?: unknown } | undefined)?.replay === "blocked"))) return "not_applicable" as const;
-    await markExecutionReconciliation(tx as unknown as Db, action, decision, AUTOMATIC_RECONCILIATION_ACTOR);
-    await tx.update(issueRecoveryActions).set({
-      status: "resolved",
-      outcome: "restored",
-      resolvedAt: now,
-      updatedAt: now,
-      nextAction: note,
-      resolutionNote: note,
-      wakePolicy: null,
-      monitorPolicy: null,
-      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
-        failureSummary: `Run ${source.id} was interrupted by a restart (${source.errorCode ?? source.status}).`,
-        automaticReconciliation: {
-          policy: AUTOMATIC_LEGACY_RECONCILIATION_POLICY, runId: source.id, agentId, attempt,
-          maxAttempts: MAX_AUTOMATIC_LEGACY_RECONCILIATIONS, recordedAt: now.toISOString(),
-        },
-      })}::jsonb`,
-    }).where(eq(issueRecoveryActions.id, action.id));
-    await persistActivity(tx as unknown as Db, {
-      companyId, actorType: "system", actorId: "execution-recovery",
-      action: "issue.execution_reconciliation_delegated", entityType: "issue", entityId: issueId,
-      agentId, runId: source.id,
-      details: { recoveryActionId: action.id, attempt, maxAttempts: MAX_AUTOMATIC_LEGACY_RECONCILIATIONS, policy: AUTOMATIC_LEGACY_RECONCILIATION_POLICY },
+  try {
+    // One transaction from the issue lock to the decision: no other resolver
+    // (settleUnrecoverableExecutions, a board action) can interleave. If any
+    // check fails the hold created here is rolled back and the caller keeps
+    // the board-owned behaviour.
+    return await db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+      if (!task || task.assigneeAgentId !== agentId || !["todo", "in_progress"].includes(task.status) ||
+          task.executionRunId || task.checkoutRunId) throw new NotApplicable();
+      const [latest] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
+      )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      if (latest?.id !== source.id) throw new NotApplicable();
+
+      let hold = await latestHold(txDb, companyId, issueId, source.id);
+      if (!hold) {
+        const terminalized = await terminalizeLegacyExecution({ db: txDb, run: source, status: source.status, fromStatuses: [source.status] });
+        if (!terminalized) throw new NotApplicable();
+        hold = await latestHold(txDb, companyId, issueId, source.id);
+      }
+      if (hold) hold = (await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)).for("update"))[0] ?? null;
+      const settledByPolicy = (hold?.evidence.automaticRecovery as { replay?: unknown } | undefined)?.replay === "blocked";
+      const budget = hold?.evidence.recoveryBudget as { state?: unknown } | undefined;
+      if (!hold || hold.evidence.executionReconciliation || !hold.returnOwnerAgentId || hold.returnOwnerAgentId !== agentId ||
+          hold.evidence.runId !== source.id || budget?.state === "exhausted" ||
+          !(["active", "escalated"].includes(hold.status) || (hold.status === "resolved" && settledByPolicy))) throw new NotApplicable();
+
+      try {
+        await validateExecutionReconciliation({ db: txDb, companyId, issueId, agentId, sourceRunId: source.id, decision });
+      } catch {
+        throw new NotApplicable();
+      }
+      await markExecutionReconciliation(txDb, hold, decision, AUTOMATIC_RECONCILIATION_ACTOR);
+      await tx.update(issueRecoveryActions).set({
+        status: "resolved",
+        outcome: "restored",
+        resolvedAt: now,
+        updatedAt: now,
+        nextAction: note,
+        resolutionNote: note,
+        wakePolicy: null,
+        monitorPolicy: null,
+        evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+          failureSummary: `Run ${source.id} was interrupted by a restart (${source.errorCode ?? source.status}).`,
+          automaticReconciliation: {
+            policy: AUTOMATIC_LEGACY_RECONCILIATION_POLICY, runId: source.id, agentId, attempt,
+            maxAttempts: MAX_AUTOMATIC_LEGACY_RECONCILIATIONS, recordedAt: now.toISOString(),
+          },
+        })}::jsonb`,
+      }).where(eq(issueRecoveryActions.id, hold.id));
+      await persistActivity(txDb, {
+        companyId, actorType: "system", actorId: AUTOMATIC_RECONCILIATION_ACTOR,
+        action: "issue.execution_reconciliation_delegated", entityType: "issue", entityId: issueId,
+        agentId, runId: source.id,
+        details: { recoveryActionId: hold.id, attempt, maxAttempts: MAX_AUTOMATIC_LEGACY_RECONCILIATIONS, policy: AUTOMATIC_LEGACY_RECONCILIATION_POLICY },
+      });
+      return "reconciled" as const;
     });
-    return "reconciled" as const;
-  });
+  } catch (error) {
+    if (error instanceof NotApplicable) return "not_applicable";
+    throw error;
+  }
 }

@@ -2627,14 +2627,18 @@ export async function buildPaperclipWakePayload(input: {
   const recoveryEvidence = parseObject(recoveryAction?.evidence);
   // A restored task resumes its deliverable, not the completed repair. A
   // referenced settled/missing action must not fall back to a stale cause.
-  // AGE-8770: the agent that reconciles its own interrupted run needs the
-  // instruction recorded on the (already resolved) hold in its wake.
-  const agentReconciliationTurn =
-    input.contextSnapshot.source === "execution.reconciled" &&
-    Boolean(recoveryEvidence.automaticReconciliation);
   const recoveryStillActive = recoveryAction
-    ? ["active", "escalated"].includes(recoveryAction.status) || agentReconciliationTurn
+    ? ["active", "escalated"].includes(recoveryAction.status)
     : !recoveryActionId && Boolean(recoveryCause);
+  // AGE-8770: the assignee reconciling its own interrupted run gets a dedicated
+  // instruction, not the recovery-owner contract (which would tell it not to work).
+  const automaticReconciliation = parseObject(recoveryEvidence.automaticReconciliation);
+  const agentReconciliation =
+    input.contextSnapshot.source === "execution.reconciled" &&
+    typeof automaticReconciliation.runId === "string" &&
+    readNonEmptyString(recoveryAction?.nextAction)
+      ? { runId: automaticReconciliation.runId, instruction: recoveryAction!.nextAction }
+      : null;
   const originalAssigneeId =
     recoveryAction?.returnOwnerAgentId ??
     recoveryAction?.previousOwnerAgentId ??
@@ -2681,6 +2685,7 @@ export async function buildPaperclipWakePayload(input: {
       ? await resolveGitHubReviewInstructions({ db: input.db, companyId: input.companyId, agentId: input.agentId, issueId,
           commentIds: externalChatProvider === "github" ? commentIds : [] })
       : [],
+    agentReconciliation,
     recovery:
       recoveryStillActive
         ? {

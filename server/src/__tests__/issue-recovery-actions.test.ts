@@ -1131,16 +1131,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const result = await recovery.reconcileStrandedAssignedIssues();
 
     expect(result.operatorCancelExempted).toBe(0);
-    // AGE-8770: the assigned agent reconciles the held run; the continuation
-    // worker (not this sweep) delivers the single fresh turn.
-    expect(result.escalated).toBe(0);
-    expect(result.continuationRequeued).toBe(1);
+    expect(result.escalated).toBe(1);
     expect(enqueueWakeup).not.toHaveBeenCalled();
     expect(await db.select().from(issueRecoveryActions)).toEqual([expect.objectContaining({
       cause: "legacy_execution_requires_reconciliation", ownerType: "board", returnOwnerAgentId: coderId,
-      status: "resolved", outcome: "restored",
-      evidence: expect.objectContaining({ continuationDelivery: "pending",
-        automaticReconciliation: expect.objectContaining({ policy: "agent_verify_v1", attempt: 1 }) }),
     })]);
   });
 
@@ -1224,21 +1218,48 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       expect(enqueueWakeup).not.toHaveBeenCalled();
     });
 
-    it("never replays a provider run with an unknown outcome held without replay", async () => {
+    it("AGE-8770 hands a settled no-replay hold to its agent: verify first, never replay the old run", async () => {
       const { companyId, coderId, sourceIssueId } = await seedCompany();
       const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
       await seedResolvedHold(companyId, sourceIssueId, runId, {
         runId,
         automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown" },
       });
+      await db.update(issueRecoveryActions).set({ returnOwnerAgentId: coderId });
       const enqueueWakeup = vi.fn(async () => null);
       const recovery = recoveryService(db, { enqueueWakeup });
 
       const result = await recovery.reconcileStrandedAssignedIssues();
 
+      // The old run is never replayed by the sweep: no enqueue here, and the hold
+      // becomes the single durable record of an agent-owned fresh turn.
       expect(result.escalated).toBe(0);
+      expect(result.continuationRequeued).toBe(1);
       expect(enqueueWakeup).not.toHaveBeenCalled();
-      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+      const [hold] = await db.select().from(issueRecoveryActions);
+      expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
+      expect(hold!.evidence).toMatchObject({
+        continuationDelivery: "pending",
+        executionReconciliation: expect.objectContaining({ runId, actionOutcome: "mixed", providerStopped: true }),
+        automaticReconciliation: expect.objectContaining({ policy: "agent_verify_v1", attempt: 1 }),
+      });
+      expect(hold!.evidence.automaticRecovery).toBeUndefined();
+    });
+
+    it("keeps a settled no-replay hold with an exhausted recovery budget held", async () => {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
+      await db.insert(issueRecoveryActions).values({
+        companyId, sourceIssueId, kind: "active_run_watchdog", status: "escalated", ownerType: "board",
+        returnOwnerAgentId: coderId, cause: "legacy_execution_requires_reconciliation",
+        fingerprint: `legacy-execution:${runId}`,
+        evidence: { runId, recoveryBudget: { state: "exhausted" } }, nextAction: "Hold recorded.", attemptCount: 1,
+      });
+      const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+      const result = await recovery.reconcileStrandedAssignedIssues();
+      expect(result.continuationRequeued).toBe(0);
+      const [hold] = await db.select().from(issueRecoveryActions);
+      expect(hold!.evidence.executionReconciliation).toBeUndefined();
     });
 
     it("leaves an issue with an open blocker untouched", async () => {

@@ -5019,6 +5019,24 @@ export function recoveryService(
         continue;
       }
 
+      // A board-owned recovery action is already the durable, human-owned
+      // continuation path. Generic stranded-work recovery must not race that
+      // authority by launching another provider turn (most importantly after
+      // bounded native-session recovery has reached terminal exhaustion).
+      const activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
+        issue.companyId,
+        issue.id,
+      );
+      // The one board action the agent may take over is the legacy hold of the run itself.
+      const isOwnLegacyHold =
+        activeRecoveryAction?.cause === LEGACY_RECOVERY_CAUSE &&
+        latestRun != null &&
+        activeRecoveryAction.fingerprint === `legacy-execution:${latestRun.id}`;
+      if (activeRecoveryAction?.ownerType === "board" && !isOwnLegacyHold) {
+        result.skipped += 1;
+        continue;
+      }
+
       // AGE-8770: an interrupted legacy run is reconciled by its assigned agent,
       // not parked until the board does it. The agent verifies recorded work and
       // continues in a fresh turn; the hold is closed here so later passes do not
@@ -5055,15 +5073,6 @@ export function recoveryService(
           continue;
         }
       }
-
-      // A board-owned recovery action is already the durable, human-owned
-      // continuation path. Generic stranded-work recovery must not race that
-      // authority by launching another provider turn (most importantly after
-      // bounded native-session recovery has reached terminal exhaustion).
-      const activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
-        issue.companyId,
-        issue.id,
-      );
       if (activeRecoveryAction?.ownerType === "board") {
         result.skipped += 1;
         continue;
