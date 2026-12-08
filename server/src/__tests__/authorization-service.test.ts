@@ -2186,12 +2186,13 @@ describeEmbeddedPostgres("authorization service", () => {
 
   it("keeps key delegation behind low-trust and responsible-user ceilings", async () => {
     const company = await createCompany(db, "KeyDelegationCeilings");
+    const project = await createProject(db, company.id, "Bounded");
     const target = await createAgent(db, company.id);
     const ordinary = await createAgent(db, company.id);
     const lowTrust = await createAgent(db, company.id, { permissions: {
       trustPreset: LOW_TRUST_REVIEW_PRESET,
       authorizationPolicy: { trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET,
-        projectIds: [], allowedAgentIds: [target.id] } },
+        projectIds: [project.id], allowedAgentIds: [target.id] } },
     } });
     for (const actor of [ordinary, lowTrust]) await grantAgentPermission(db, company.id, actor.id,
       "agents:manage_keys", { targetAgentIds: [target.id], operation: "create" });
