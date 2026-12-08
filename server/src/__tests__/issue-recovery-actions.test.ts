@@ -1163,7 +1163,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
     const recovery = recoveryService(db, {
       enqueueWakeup,
-      scheduleRecoveryRetry: async () => null,
+      scheduleRecoveryRetry: async () => ({ outcome: "not_scheduled", errorCode: "issue_execution_lock_changed" }),
       transientRetryBudgetSpent: () => false,
     });
 
@@ -1172,12 +1172,41 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(enqueueWakeup).toHaveBeenCalledOnce();
     expect(enqueueWakeup).toHaveBeenCalledWith(coderId, expect.objectContaining({
       reason: "issue_continuation_needed",
-      contextSnapshot: expect.objectContaining({ retryOfRunId: predecessorId }),
+      contextSnapshot: expect.objectContaining({
+        retryOfRunId: predecessorId,
+        executionRetryAccounting: expect.objectContaining({ failureRetries: 1 }),
+      }),
     }));
     expect(await db.select().from(heartbeatRuns)).toHaveLength(2);
 
     await recovery.reconcileStrandedAssignedIssues();
     expect(enqueueWakeup).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    undefined,
+    "chat_completion_outbox_owns_retry",
+    "issue_continuation_waiting_on_review",
+    "issue_waiting_for_response",
+    "agent_not_invokable",
+  ])("AGE-8770 keeps an interrupted run held when retry rejects it (%s)", async (errorCode) => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(), companyId, agentId: coderId,
+      invocationSource: "on_demand", runtimeMode: "legacy",
+      status: "interrupted", errorCode: "orphaned_running_run",
+      finishedAt: new Date(), contextSnapshot: { issueId: sourceIssueId },
+      resultJson: { conversationContinuation: "continue_conversation_v1" },
+    });
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, {
+      enqueueWakeup,
+      scheduleRecoveryRetry: async () => ({ outcome: "not_scheduled", errorCode }),
+      transientRetryBudgetSpent: () => false,
+    });
+    const result = await recovery.reconcileStrandedAssignedIssues();
+    expect(result.continuationRequeued).toBe(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
   describe("AGE-7221 orphaned legacy run with a settled hold", () => {

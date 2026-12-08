@@ -28,7 +28,7 @@ import {
 } from "./orphan-deferred-promotion.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
-import { executionRetryAccounting } from "../execution-recovery-attempt.js";
+import { accountingForScheduledRetry, executionFailureRetryCount, executionRetryAccounting } from "../execution-recovery-attempt.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -990,9 +990,12 @@ export function recoveryService(
   db: Db,
   deps: {
     enqueueWakeup: RecoveryWakeup;
-    scheduleRecoveryRetry?: (
-      runId: string,
-    ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
+    scheduleRecoveryRetry?: (runId: string) => Promise<
+      | { outcome: "scheduled"; run: typeof heartbeatRuns.$inferSelect }
+      | { outcome: "retry_exhausted" }
+      | { outcome: "not_scheduled"; errorCode?: string }
+      | null
+    >;
     /** Settle retained explicit retry claims through the queue-first release policy. */
     settleExplicitContinuationRetry?: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
     /**
@@ -2134,6 +2137,7 @@ export function recoveryService(
      */
     outcome?: { retryExhausted?: boolean };
   }) {
+    let interruptedFallbackAccounting: ReturnType<typeof executionRetryAccounting> | null = null;
     if (input.retryOfRunId) {
       const [predecessor] = await db
         .select(legacyReconciliationRunFields)
@@ -2163,19 +2167,21 @@ export function recoveryService(
         }
         if (deps.scheduleRecoveryRetry) {
           const retry = await deps.scheduleRecoveryRetry(predecessor.id);
-          if (retry) return retry;
+          if (retry?.outcome === "scheduled") return retry.run;
           // A spent budget is the one "no retry" the sweeper must not wait
           // out: nothing else will ever queue a successor for this run, so
           // it reports the exhaustion instead of leaving the issue with no
           // live path (2026-09-25: three deploy restarts in a row spent the
           // budget and the issue sat in_progress with no run, unescalated).
-          if (input.outcome && deps.transientRetryBudgetSpent?.(predecessor)) {
+          if (input.outcome && (retry?.outcome === "retry_exhausted" || deps.transientRetryBudgetSpent?.(predecessor))) {
             input.outcome.retryExhausted = true;
           }
           if (
             predecessor.status !== "interrupted" ||
             input.reason !== "issue_continuation_needed" ||
-            deps.transientRetryBudgetSpent?.(predecessor)
+            deps.transientRetryBudgetSpent?.(predecessor) ||
+            retry?.outcome !== "not_scheduled" ||
+            retry.errorCode !== "issue_execution_lock_changed"
           ) return null;
           // A stopped process has no retry successor. Admit a fresh task turn
           // through the ordinary wake path; never replay the old provider run.
@@ -2183,6 +2189,9 @@ export function recoveryService(
         } else if (predecessor.status !== "interrupted" || input.reason !== "issue_continuation_needed") {
           return null;
         }
+        interruptedFallbackAccounting = accountingForScheduledRetry(
+          predecessor, "transient_failure", executionFailureRetryCount(predecessor) + 1,
+        );
       }
     }
     if (
@@ -2230,6 +2239,7 @@ export function recoveryService(
           issueId: input.issueId,
           ...(input.retryOfRunId ? { retryOfRunId: input.retryOfRunId } : {}),
           ...(input.extraContext ?? {}),
+          ...(interruptedFallbackAccounting ? { executionRetryAccounting: interruptedFallbackAccounting } : {}),
         },
         "normal_model",
       ),
@@ -2244,6 +2254,7 @@ export function recoveryService(
           source: input.source,
           ...(input.retryOfRunId ? { retryOfRunId: input.retryOfRunId } : {}),
           ...(input.extraContext ?? {}),
+          ...(interruptedFallbackAccounting ? { executionRetryAccounting: interruptedFallbackAccounting } : {}),
         },
         "normal_model",
       ),
@@ -6673,7 +6684,7 @@ export function recoveryService(
   // still claims to be live but can no longer reach a terminal status on its
   // own, so a stuck "running" run can no longer block the sweep. Idempotent and
   // safe: clears at most one row's worth of lock columns per candidate.
-  async function sweepStaleIssueLocks() {
+  async function sweepStaleIssueLocks(opts?: { issueCreatedAtGte?: Date | null }) {
     const result = {
       cleared: 0,
       issueIds: [] as string[],
@@ -6689,9 +6700,10 @@ export function recoveryService(
         executionRunId: issues.executionRunId,
       })
       .from(issues)
-      .where(
+      .where(and(
         sql`(${issues.checkoutRunId} is not null or ${issues.executionRunId} is not null)`,
-      );
+        opts?.issueCreatedAtGte ? gte(issues.createdAt, opts.issueCreatedAtGte) : undefined,
+      ));
 
     const referencedRunIds = [
       ...new Set(
@@ -6848,7 +6860,21 @@ export function recoveryService(
         result.issueIds.includes(issue.id))
       .map(issue => issue.id);
     if (interruptedIssueIds.length > 0) {
-      await reconcileStrandedAssignedIssues({ issueIds: [...new Set(interruptedIssueIds)] });
+      try {
+        const nested = await reconcileStrandedAssignedIssues({
+          issueIds: [...new Set(interruptedIssueIds)],
+          issueCreatedAtGte: opts?.issueCreatedAtGte,
+          skipExternalConversationSettlement: true,
+        });
+        logger.info({
+          issueIds: interruptedIssueIds,
+          skipped: nested.skipped,
+          skippedByReason: nested.skippedByReason,
+          continuationRequeued: nested.continuationRequeued,
+        }, "stale-lock continuation recovery sweep");
+      } catch (error) {
+        logger.error({ err: error, issueIds: interruptedIssueIds }, "stale-lock continuation recovery sweep failed");
+      }
     }
 
     if (result.cleared > 0 || result.terminalizedRunIds.length > 0) {
