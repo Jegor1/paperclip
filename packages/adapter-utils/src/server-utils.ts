@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
+import { dedicatedAgentBaseEnvironment, dedicatedAgentLaunchEnabled, prepareAgentProcessLaunch } from "./agent-process-launch.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
   type LocalProcessSandboxOptions,
@@ -4735,7 +4736,9 @@ export async function runChildProcess(
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
   return new Promise<RunProcessResult>((resolve, reject) => {
     const rawMerged: NodeJS.ProcessEnv = {
-      ...sanitizeInheritedPaperclipEnv(process.env),
+      ...(dedicatedAgentLaunchEnabled()
+        ? dedicatedAgentBaseEnvironment(process.env)
+        : sanitizeInheritedPaperclipEnv(process.env)),
       ...opts.env,
     };
 
@@ -4768,9 +4771,12 @@ export async function runChildProcess(
         for (const [key, value] of Object.entries(childEnv)) {
           if (value === undefined) delete childEnv[key];
         }
-        const child = spawn(target.command, target.args, {
+        const launch = opts.remoteExecution
+          ? { command: target.command, args: target.args, env: childEnv }
+          : prepareAgentProcessLaunch(target.command, target.args, childEnv);
+        const child = spawn(launch.command, launch.args, {
           cwd: target.cwd ?? opts.cwd,
-          env: childEnv,
+          env: launch.env,
           detached: process.platform !== "win32",
           shell: false,
           stdio: [opts.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],

@@ -2,6 +2,7 @@ import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody } from "@papercli
 import { enqueueFastResponse, supersedeFastResponse } from "../services/fast-responses.js";
 import { Router } from "express";
 import { spawn } from "node:child_process";
+import { dedicatedAgentBaseEnvironment, dedicatedAgentLaunchEnabled, prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -252,14 +253,15 @@ export function boardChatRoutes(
       liveBoardChats -= 1;
     };
 
-    const proc = spawn("claude", args, {
+    const launch = prepareAgentProcessLaunch("claude", args, {
+      ...(dedicatedAgentLaunchEnabled() ? dedicatedAgentBaseEnvironment(process.env) : process.env),
+      PAPERCLIP_API_URL: apiUrl,
+      PAPERCLIP_COMPANY_ID: companyId,
+    });
+    const proc = spawn(launch.command, launch.args, {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: "/tmp",
-      env: {
-        ...process.env,
-        PAPERCLIP_API_URL: apiUrl,
-        PAPERCLIP_COMPANY_ID: companyId,
-      },
+      env: launch.env,
     });
 
     let fullResponse = "";

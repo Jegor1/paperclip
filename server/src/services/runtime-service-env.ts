@@ -1,4 +1,7 @@
+import { dedicatedAgentBaseEnvironment, dedicatedAgentLaunchEnabled } from "@paperclipai/adapter-utils/agent-process-launch";
+
 export function sanitizeRuntimeServiceBaseEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (dedicatedAgentLaunchEnabled()) return dedicatedAgentBaseEnvironment(baseEnv);
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   for (const key of Object.keys(env)) {
     if (key.startsWith("PAPERCLIP_")) {

@@ -1,11 +1,13 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
 
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
+import { dedicatedAgentBaseEnvironment, dedicatedAgentLaunchEnabled, prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { Db } from "@paperclipai/db";
 import { agentSessionGoalActions, agentTaskSessions } from "@paperclipai/db";
@@ -22,6 +24,7 @@ import { runnerPrpCoordinator } from "./runner-prp-coordinator.js";
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
 const RUNNER_VERSION = "paperclip-runner-v1";
+const execFileAsync = promisify(execFile);
 
 interface NativeGoalControl {
   sessionId: string;
@@ -358,7 +361,11 @@ export async function executeNativeCodexRunner(input: {
   const runtimeRoot = input.runtimeRoot
     ? resolve(input.runtimeRoot)
     : resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner");
-  const runnerStateDirectory = resolve(runtimeRoot, "runner", input.runId);
+  const dedicatedAgent = dedicatedAgentLaunchEnabled();
+  const agentRuntimeRoot = dedicatedAgent
+    ? resolve(process.env.PAPERCLIP_AGENT_RUNTIME_ROOT || "/home/agenzia/.paperclip/agent-runtime/default")
+    : runtimeRoot;
+  const runnerStateDirectory = resolve(agentRuntimeRoot, "runner", input.runId);
   const goalControl = await readNativeGoalControl({
     db: input.db,
     companyId: input.companyId,
@@ -368,8 +375,15 @@ export async function executeNativeCodexRunner(input: {
   });
   privateDirectory(runtimeRoot);
   privateDirectory(resolve(runtimeRoot, "control-plane"));
-  privateDirectory(resolve(runtimeRoot, "runner"));
-  privateDirectory(runnerStateDirectory);
+  if (dedicatedAgent) {
+    const createState = prepareAgentProcessLaunch(
+      "/usr/bin/install", ["-d", "-m", "700", runnerStateDirectory], dedicatedAgentBaseEnvironment(),
+    );
+    await execFileAsync(createState.command, createState.args, { env: createState.env });
+  } else {
+    privateDirectory(resolve(runtimeRoot, "runner"));
+    privateDirectory(runnerStateDirectory);
+  }
 
   const prepared = await runnerPrpCoordinator(input.db, {
     stateRoot: resolve(runtimeRoot, "control-plane"),
@@ -421,7 +435,7 @@ export async function executeNativeCodexRunner(input: {
     prepared.queueCommand("turn.start", { text: input.prompt }, `turn_${input.runId}`);
   }
 
-  const child = spawn(binary, buildNativeRunnerArguments({
+  const runnerArgs = buildNativeRunnerArguments({
     connectUrl: prepared.connectUrl,
     stateDirectory: runnerStateDirectory,
     runnerInstanceId: input.runnerInstanceId,
@@ -432,14 +446,17 @@ export async function executeNativeCodexRunner(input: {
     itemId: input.itemId,
     runnerDigest,
     maxRuntimeMs: input.timeoutMs,
-  }), {
+  });
+  const runnerEnv = {
+    ...(dedicatedAgent ? dedicatedAgentBaseEnvironment(process.env) : process.env),
+    ...input.environment,
+    PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: prepared.bootstrapTicket,
+  };
+  const runnerLaunch = prepareAgentProcessLaunch(binary, runnerArgs, runnerEnv);
+  const child = spawn(runnerLaunch.command, runnerLaunch.args, {
     cwd: input.cwd,
     detached: process.platform !== "win32",
-    env: {
-      ...process.env,
-      ...input.environment,
-      PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: prepared.bootstrapTicket,
-    },
+    env: runnerLaunch.env,
     stdio: ["ignore", "pipe", "pipe"],
   });
   const exit = waitForExit(child);
