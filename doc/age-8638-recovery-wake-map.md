@@ -21,6 +21,13 @@ Gli SHA-256 identificano i file JavaScript installati censiti nella PR #63 e ric
 | `server/src/services/recovery/service.ts` | `67c37652ca8cca4c1ebc1711984cc04b4a8a1893de6674b33c6f06be2035f628` | `d9911470d8` | scarto: coordinatore generico già in `develop`; i nuovi hook sono in `index.ts` e `heartbeat.ts` |
 | `server/src/services/recovery/stranded-notice.ts` | `6489e9dffc133b463cdecc6881179c112795c9f02a1366c6db2c2b261f0d7e0a` | `c3b802eb44` | portato in questa PR |
 
+| `server/src/index.ts` | `923d362563060e4efdb8429ea29a831949b136c37b08b31191e67438bc1eb068` | `48fbe3737e` | portato in questa PR: pianificazione dei recuperi |
+| `server/src/routes/issues.ts` | `c514c2edcdef044b65e64cb0d697dc88af861559aa165ff8a07099cdb77f5b20` | `70c06ec93d` | portato in questa PR: route e recupero dei blocchi |
+| `server/src/services/issue-catena.ts` | `f305d79f99f3da4f3ebea6a542d67f2cc20193e23d84c996cedfcefa8f2c4df2` | `70c06ec93d` | portato in questa PR: catena dei blocchi |
+| `server/src/services/issues.ts` | `380ba286ab7ff23fd081823d3ff9ba55e9ef9c9fca7e7b8c3a7505c5d7e2a6e4` | `d78e31a330` | portato in questa PR: wake post-commit |
+| `server/src/services/native-runtime/status-decision-committer.ts` | `954eba3b6f7cc45d7c30764d2280a252f83c1c11d5f745d595d47691c4f3a437` | `70c06ec93d` | portato in questa PR: commit dello stato |
+| `server/src/modules/run-dispatch/index.ts` | `bb1740c4318b3b1b0b1c95780b6dc2f13299f556f0e02389d736958ce0ea19cc` | `45a566c80f` | scarto: guardia di dispatch già in `develop`; la nuova eccezione è in `heartbeat/queue.ts` |
+
 ## Integrazione
 
 I tre moduli nuovi e le loro chiamate da `server/src/index.ts`, `server/src/services/heartbeat.ts`, `server/src/services/issues.ts`, `server/src/services/heartbeat/queue.ts` e `server/src/services/heartbeat/run-preparation.ts` provengono dai commit sorgente dei branch `fix/age-6911-recupero-interno-v3` e `age-7846-wake-blocco-annullato`. I commit sono stati portati dopo il prompt compatto della PR #65. Le patch di `recovery-gaps.ts`, `recovery-guards.ts` e `recovery-proof.ts` completano il recupero interno di AGE-6911.
