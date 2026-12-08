@@ -4,6 +4,8 @@ import {
   assertVerificaBeforeWork,
   assertVerificaOnCreate,
   assertVerificaOnUpdate,
+  evaluateVerificaPatch,
+  missingClosingProofs,
   parseVerifica,
   replaceVerificaSection,
   validateVerificaText,
@@ -164,5 +166,210 @@ describe("prove di chiusura", () => {
   });
   it("rifiuta prove segnaposto o troppo corte", () => {
     expect(() => assertClosingProofs(issue, "PROVA 1: ok\nPROVA 2: fatto")).toThrow();
+  });
+});
+
+describe("alternative nella Verifica (AGE-8925)", () => {
+  const first = "- `store.py token` restituisce un token valido, con riga PROVA nel task (senza stampare i valori).";
+  const second = "- Oppure commento motivato: nessuna strada senza Jegor, con cosa serve esattamente.";
+  const mandatory = "- Il rapporto tests/chiusura.txt contiene il risultato del controllo obbligatorio.";
+  const proof1 = "PROVA 1: `store.py token` restituisce token valido, valori non stampati nel log";
+  const proof2 = "PROVA 2: commento in /lavori/AGE-5426/esito.txt spiega la strada senza Jegor";
+  const issue = (items: string) => ({ description: `## Verifica\n${items}`, originKind: "manual", status: "in_progress" });
+
+  it("chiude con la prima alternativa valida, senza PROVA 2", () => {
+    expect(missingClosingProofs(`${first}\n${second}`, proof1)).toEqual([]);
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), proof1)).not.toThrow();
+  });
+  it("accetta anche la seconda alternativa e un blocco introdotto da Oppure", () => {
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), proof2)).not.toThrow();
+    expect(() => assertClosingProofs(issue(`${first}\nOppure\n- commento in /lavori/AGE-5426/esito.txt che documenta la via alternativa`), proof1)).not.toThrow();
+  });
+  it("rifiuta la condizione congiuntiva obbligatoria senza PROVA 3", () => {
+    expect(missingClosingProofs(`${first}\n${second}\n${mandatory}`, proof1)).toEqual([3]);
+    expect(() => assertClosingProofs(issue(`${first}\n${second}\n${mandatory}`), proof1)).toThrow(/3/);
+  });
+  it("esige una prova valida nel gruppo, ma ignora l'alternativa non scelta", () => {
+    const invalid = "PROVA 2: `store.py token` non passa per errore 500 nel controllo";
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), `${proof1}\n${invalid}`)).not.toThrow();
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), invalid)).toThrow(/PROVA 2/);
+  });
+});
+
+// AGE-5208 A: chiusura vera, la prova deve essere verificabile e non ammettere un fallimento
+import { badClosingProofs } from "./issue-verification.js";
+
+describe("chiusura vera (AGE-5208)", () => {
+  const issue = { description: DESC, originKind: "manual", status: "in_progress" };
+  const ok2 = "PROVA 2: pytest tests/x passa, su HEAD~1 fallisce (log in /lavori/AGE-1)";
+  const rifiuti: Array<[string, string]> = [
+    ["non passato", "PROVA 1: il controllo di versione.php è non passato per macOS 0.4.8"],
+    ["non passa", "PROVA 1: `curl versione.php` non passa su Windows 0.4.8"],
+    ["fallito", "PROVA 1: `curl versione.php` fallito con errore 500 su macOS"],
+    ["fallisce", "PROVA 1: `curl versione.php` fallisce con errore 500 su macOS"],
+    ["N/A", "PROVA 1: N/A, `curl versione.php` non applicabile qui, 0.4.8"],
+    ["n/a", "PROVA 1: `curl versione.php` n/a per macOS 0.4.8 e Windows"],
+    ["non verificato", "PROVA 1: `curl versione.php` non verificato per macOS 0.4.8"],
+    ["da verificare", "PROVA 1: da verificare, `curl versione.php` su macOS 0.4.8"],
+    ["NON PASSATO maiuscolo", "PROVA 1: `curl versione.php` NON PASSATO su macOS 0.4.8"],
+  ];
+  for (const [nome, riga] of rifiuti) {
+    it(`rifiuta «${nome}» con 422 e dice quale condizione`, () => {
+      let err: any;
+      try { assertClosingProofs(issue, `${riga}\n${ok2}`); } catch (e) { err = e; }
+      expect(err, "doveva rifiutare").toBeTruthy();
+      expect(err.status).toBe(422);
+      expect(String(err.message)).toMatch(/PROVA 1/);
+      expect(String(err.message)).toMatch(/non ammette|contiene|ammessa/i);
+    });
+  }
+  it("rifiuta una prova senza elemento verificabile (niente comando, percorso, URL o numero)", () => {
+    const riga = "PROVA 1: ho controllato la pagina della versione per macOS e Windows";
+    expect(badClosingProofs(`${riga}\n${ok2}`)[0]).toMatchObject({ n: 1 });
+    expect(() => assertClosingProofs(issue, `${riga}\n${ok2}`)).toThrow(/verificabile/);
+  });
+  it("accetta ognuno dei quattro elementi verificabili", () => {
+    expect(badClosingProofs("PROVA 1: eseguito `bash prova.sh` e tutto torna regolare")).toEqual([]);
+    expect(badClosingProofs("PROVA 1: il file è /home/agenzia/lavori/AGE-9/esito.txt ed è completo")).toEqual([]);
+    expect(badClosingProofs("PROVA 1: la pagina https://esempio.it/versione risponde correttamente")).toEqual([]);
+    expect(badClosingProofs("PROVA 1: la versione pubblicata per tutte le piattaforme è la 0.4.8")).toEqual([]);
+  });
+  it("«fallisce» sul codice di prima resta ammesso (prova che il test serve)", () => {
+    expect(badClosingProofs("PROVA 1: pytest test_y passa; sul codice di prima fallisce (log /lavori/x)")).toEqual([]);
+    expect(badClosingProofs("PROVA 1: pytest test_y passa; su HEAD~1 fallito (log AGE-1)")).toEqual([]);
+  });
+  it("«N/A» dentro un percorso non è un segnaposto", () => {
+    expect(badClosingProofs("PROVA 1: letto /var/lib/n/a/esito.txt con tutte le righe")).toEqual([]);
+  });
+  it("una prova buona per ogni condizione passa ancora", () => {
+    const buone = "PROVA 1: curl versione.php risponde 0.4.8 per macOS e Windows\n" + ok2;
+    expect(() => assertClosingProofs(issue, buone)).not.toThrow();
+  });
+});
+
+// AGE-5208 revisione: falsi rifiuti, forme negative, verificabile vero, doppioni, annullamento motivato
+import { assertCancelReason, duplicateClosingProofs } from "./issue-verification.js";
+import { readFileSync } from "node:fs";
+
+describe("chiusura vera: revisione (AGE-5208)", () => {
+  const issue = { description: DESC, originKind: "manual", status: "in_progress" };
+  it("ammette la prova di un controllo che rifiuta (4xx, rifiutato, codice di prima)", () => {
+    for (const riga of [
+      "PROVA 1: il PATCH senza prove fallisce con 422 (`curl -X PATCH /api/issues/1`)",
+      "PROVA 1: non passa: risposta 422 dal server su /api/issues/1",
+      "PROVA 1: il test non passa sul codice di prima e passa con la patch (`pytest t.py`)",
+      "PROVA 1: rifiutato con 422 e messaggio atteso, esito 200 dopo la correzione",
+      "PROVA 1: `pytest t.py` fallisce senza la patch, 26/26 passano con la patch",
+      "PROVA 1: su HEAD~1 il test è fallito (`pytest t.py`), ora 0 falliti",
+    ]) expect(badClosingProofs(riga), riga).toEqual([]);
+  });
+  it("«sulla versione» non è una scusa", () => {
+    expect(badClosingProofs("PROVA 1: `pytest t.py` fallisce sulla versione 0.4.8 di macOS")).toHaveLength(1);
+  });
+  it("copre le forme negative", () => {
+    for (const frase of ["è fallita", "sono fallite", "non è passato", "non è passata", "non verificata", "non verificati",
+      "non superato", "non superata", "non eseguito", "non eseguita", "saltato", "saltata", "KO", "ko", "failed", "n.a.", "n/a", "N/A", "❌"]) {
+      expect(badClosingProofs(`PROVA 1: \`pytest t.py\` ${frase} su macOS 0.4.8`), frase).toHaveLength(1);
+    }
+  });
+  it("«da verificare» è un esito solo a inizio prova o da solo", () => {
+    expect(badClosingProofs("PROVA 1: da verificare (`pytest t.py` 26/26)")).toHaveLength(1);
+    expect(badClosingProofs("PROVA 1: Da verificare")).toHaveLength(1);
+    expect(badClosingProofs("PROVA 1: nessun punto da verificare, `pytest t.py` 26/26 passano")).toEqual([]);
+  });
+  it("senza niente di verificabile (nessun comando, percorso, file, hash, URL, intervallo o numero) è rifiutato", () => {
+    expect(badClosingProofs("PROVA 1: ho controllato con calma la richiesta AGE-5208")).toHaveLength(1);
+    expect(badClosingProofs("PROVA 1: controllato tutto, è giusto per macOS e Windows")).toHaveLength(1);
+    expect(badClosingProofs("PROVA 1: pytest test_y passa (log AGE-1)")).toHaveLength(1);
+  });
+  it("casi reali di chiusura: accettati", () => {
+    for (const ok of [
+      "✅ 14 riunioni mai usate nei dati di training (0 riunioni, 0 battute, 0 7-gram in comune)",
+      "44 prove su copia identica (dist+patch) tutte verdi (prove-esito.txt)",
+      "commit 84e3708cd5 su origin/agenzia",
+      "docs/flussi/aggiornamento.md aggiornato",
+      "~/lavori/AGE-9/esito.txt",
+      "C9-C12 verdi nel giro 18",
+      "14 riunioni controllate",
+      "pytest tests/x.py passa, fallisce su commit a1b2c3",
+      "il server risponde 200 alla richiesta",
+      "26/26 test passano ora",
+      "versione pubblicata 0.4.8 per tutti",
+    ]) expect(badClosingProofs(`PROVA 1: ${ok}`), ok).toEqual([]);
+  });
+  it("eccezioni strette: questi esiti negativi restano rifiutati", () => {
+    for (const no of [
+      "il collaudo fallisce su macOS 0.4.8 (giro 404)",
+      "`pytest` fallisce, HEAD è rotto",
+      "fallisce prima di tutto all'avvio (`pytest t.py`)",
+      "è fallito, rifiutato da Apple (`pytest t.py` 12 righe)",
+      "la PR #453 non passa (`pytest t.py`)",
+    ]) expect(badClosingProofs(`PROVA 1: ${no}`), no).toHaveLength(1);
+  });
+  it("eccezioni ammesse: «rifiutato con 4xx», «risposta 4xx», fallisce su HEAD~1 / codice di prima / senza la patch / su commit", () => {
+    for (const ok of [
+      "il PATCH senza prove è rifiutato con 422 (`curl -X PATCH /api/issues/1`)",
+      "non passa: risposta 422 dal server",
+      "il server risponde 403 alla richiesta, il test fallisce con 403 (`pytest t.py`)",
+      "`pytest t.py` fallisce su HEAD~1, passa con la patch",
+      "`pytest t.py` non passa sul codice di prima",
+      "`pytest t.py` fallisce senza la patch",
+      "`pytest t.py` fallisce su commit a1b2c3d",
+    ]) expect(badClosingProofs(`PROVA 1: ${ok}`), ok).toEqual([]);
+  });
+  it("sinonimi negativi", () => {
+    for (const frase of ["fails", "FAIL", "failure", "non funziona", "non riuscito", "non riuscita", "in errore", "errore 503", "test rosso", "test rossi", "non andato a buon fine", "non andata a buon fine"]) {
+      expect(badClosingProofs(`PROVA 1: \`pytest t.py\` ${frase} su macOS 0.4.8`), frase).toHaveLength(1);
+    }
+  });
+  it("«perchè» con l'accento grave è accettato", () => {
+    const t = { description: DESC, originKind: "manual", status: "in_progress" };
+    expect(() => assertCancelReason(t, "Annullato perchè: la richiesta è stata sostituita da AGE-9 e non serve più")).not.toThrow();
+  });
+  it("due righe PROVA con lo stesso numero sono rifiutate", () => {
+    const body = "PROVA 1: `pytest a.py` 26/26 passano\nPROVA 1: `pytest b.py` 26/26 passano\nPROVA 2: pytest tests/x passa, su HEAD~1 fallisce (log in /lavori/AGE-1)";
+    expect(duplicateClosingProofs(body)).toEqual([1]);
+    expect(() => assertClosingProofs(issue, body)).toThrow(/stesso numero|duplicat/i);
+  });
+  it("annullare un task regolato da agente richiede «Annullato perché:» di almeno 30 caratteri", () => {
+    const t = { description: DESC, originKind: "manual", status: "in_progress" };
+    expect(() => assertCancelReason(t, null)).toThrow(/Annullato perché/);
+    expect(() => assertCancelReason(t, "Annullato perché: no")).toThrow(/30/);
+    expect(() => assertCancelReason(t, "Annullato perché: la richiesta è stata sostituita da AGE-9 e non serve più")).not.toThrow();
+    expect(() => assertCancelReason({ ...t, originKind: "stranded_issue_recovery" }, null)).not.toThrow();
+    expect(() => assertCancelReason({ ...t, status: "cancelled" }, null)).not.toThrow();
+  });
+  it("il checkout di un task senza verifica non lancia (assertVerificaBeforeWork non è più nel servizio issues)", () => {
+    const src = readFileSync(new URL("./issues.ts", import.meta.url), "utf8");
+    expect(src).not.toMatch(/assertVerificaBeforeWork\(/);
+    expect(src).not.toMatch(/import \{[^}]*assertVerificaBeforeWork/);
+  });
+});
+
+
+describe("PATCH con Verifica separata (AGE-5951)", () => {
+  const existing = { description: DESC };
+  it("una descrizione senza sezione non tocca la Verifica: il server la rimette uguale", () => {
+    const out = evaluateVerificaPatch(existing, DESC, { description: "Fai un'altra cosa." });
+    expect(out.kind).toBe("ok");
+    expect(out.kind === "ok" && parseVerifica(out.description).text).toBe(parseVerifica(DESC).text);
+  });
+  it("la sezione uguale passa, quella cambiata o doppia è un tentativo", () => {
+    expect(evaluateVerificaPatch(existing, DESC, { description: DESC.replace("Fai la cosa.", "Altro.") }).kind).toBe("ok");
+    expect(evaluateVerificaPatch(existing, DESC, { description: DESC.replace("0.4.8", "0.4.9") })).toMatchObject({ kind: "tamper", campo: "descrizione" });
+    expect(evaluateVerificaPatch(existing, DESC, { description: `${DESC}\n## Verifica\n- un'altra condizione lunga abbastanza` }).kind).toBe("tamper");
+  });
+  it("il campo verifica nel corpo è un tentativo se cambia il testo", () => {
+    expect(evaluateVerificaPatch(existing, DESC, { verifica: "- versione 0.4.9 per tutti i sistemi operativi" })).toMatchObject({ kind: "tamper", campo: "verifica" });
+    expect(evaluateVerificaPatch({ description: "senza" }, "senza", { verifica: "- qualsiasi cosa scritta qui lunga" }).kind).toBe("tamper");
+  });
+  it("la tabella vince: chi rimanda la sezione salvata (vecchia) non è punito, e la sezione torna quella autorevole", () => {
+    const authoritative = { description: replaceVerificaSection(DESC, "- nuova condizione approvata e precisa qui") };
+    const out = evaluateVerificaPatch(authoritative, DESC, { description: DESC });
+    expect(out.kind).toBe("ok");
+    expect(out.kind === "ok" && parseVerifica(out.description).text).toBe("- nuova condizione approvata e precisa qui");
+  });
+  it("prima Verifica su un task che non ce l'ha", () => {
+    expect(evaluateVerificaPatch({ description: "senza" }, "senza", { description: `senza\n\n${OK}` }).kind).toBe("first");
   });
 });
