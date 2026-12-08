@@ -28,7 +28,7 @@ import {
 } from "./orphan-deferred-promotion.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
-import { executionRetryAccounting } from "../execution-recovery-attempt.js";
+import { accountingForScheduledRetry, executionFailureRetryCount, executionRetryAccounting } from "../execution-recovery-attempt.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -990,9 +990,12 @@ export function recoveryService(
   db: Db,
   deps: {
     enqueueWakeup: RecoveryWakeup;
-    scheduleRecoveryRetry?: (
-      runId: string,
-    ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
+    scheduleRecoveryRetry?: (runId: string) => Promise<
+      | { outcome: "scheduled"; run: typeof heartbeatRuns.$inferSelect }
+      | { outcome: "retry_exhausted" }
+      | { outcome: "not_scheduled"; errorCode?: string }
+      | null
+    >;
     /** Settle retained explicit retry claims through the queue-first release policy. */
     settleExplicitContinuationRetry?: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
     /**
@@ -2134,6 +2137,7 @@ export function recoveryService(
      */
     outcome?: { retryExhausted?: boolean };
   }) {
+    let interruptedFallbackAccounting: ReturnType<typeof executionRetryAccounting> | null = null;
     if (input.retryOfRunId) {
       const [predecessor] = await db
         .select(legacyReconciliationRunFields)
@@ -2163,18 +2167,31 @@ export function recoveryService(
         }
         if (deps.scheduleRecoveryRetry) {
           const retry = await deps.scheduleRecoveryRetry(predecessor.id);
-          if (retry) return retry;
+          if (retry?.outcome === "scheduled") return retry.run;
           // A spent budget is the one "no retry" the sweeper must not wait
           // out: nothing else will ever queue a successor for this run, so
           // it reports the exhaustion instead of leaving the issue with no
           // live path (2026-09-25: three deploy restarts in a row spent the
           // budget and the issue sat in_progress with no run, unescalated).
-          if (input.outcome && deps.transientRetryBudgetSpent?.(predecessor)) {
+          if (input.outcome && (retry?.outcome === "retry_exhausted" || deps.transientRetryBudgetSpent?.(predecessor))) {
             input.outcome.retryExhausted = true;
           }
+          if (
+            predecessor.status !== "interrupted" ||
+            input.reason !== "issue_continuation_needed" ||
+            deps.transientRetryBudgetSpent?.(predecessor) ||
+            retry?.outcome !== "not_scheduled" ||
+            retry.errorCode !== "issue_execution_lock_changed"
+          ) return null;
+          // A stopped process has no retry successor. Admit a fresh task turn
+          // through the ordinary wake path; never replay the old provider run.
+          // The reconciliation check above retains uncertain legacy outcomes.
+        } else if (predecessor.status !== "interrupted" || input.reason !== "issue_continuation_needed") {
           return null;
         }
-        return null;
+        interruptedFallbackAccounting = accountingForScheduledRetry(
+          predecessor, "transient_failure", executionFailureRetryCount(predecessor) + 1,
+        );
       }
     }
     if (
@@ -2222,6 +2239,7 @@ export function recoveryService(
           issueId: input.issueId,
           ...(input.retryOfRunId ? { retryOfRunId: input.retryOfRunId } : {}),
           ...(input.extraContext ?? {}),
+          ...(interruptedFallbackAccounting ? { executionRetryAccounting: interruptedFallbackAccounting } : {}),
         },
         "normal_model",
       ),
@@ -2236,6 +2254,7 @@ export function recoveryService(
           source: input.source,
           ...(input.retryOfRunId ? { retryOfRunId: input.retryOfRunId } : {}),
           ...(input.extraContext ?? {}),
+          ...(interruptedFallbackAccounting ? { executionRetryAccounting: interruptedFallbackAccounting } : {}),
         },
         "normal_model",
       ),
@@ -4716,6 +4735,7 @@ export function recoveryService(
   async function reconcileStrandedAssignedIssues(opts?: {
     issueCreatedAtGte?: Date | null;
     skipExternalConversationSettlement?: boolean;
+    issueIds?: string[];
   }) {
     const candidates = await db
       .select(recoveryIssueFields)
@@ -4731,6 +4751,7 @@ export function recoveryService(
           opts?.issueCreatedAtGte
             ? gte(issues.createdAt, opts.issueCreatedAtGte)
             : undefined,
+          opts?.issueIds ? inArray(issues.id, opts.issueIds) : undefined,
           isNull(issues.hiddenAt),
           not(unadmittedChatWakeupCondition(issues.id, issues.companyId)),
           notExists(db.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
@@ -4761,7 +4782,12 @@ export function recoveryService(
       operatorCancelExempted: 0,
       onboardingFirstTaskExempted: 0,
       skipped: 0,
+      skippedByReason: {} as Record<string, number>,
       issueIds: [] as string[],
+    };
+    const recordSkip = (reason: string, count = 1) => {
+      result.skipped += count;
+      result.skippedByReason[reason] = (result.skippedByReason[reason] ?? 0) + count;
     };
 
     const candidateIssueIds = candidates.map((issue) => issue.id);
@@ -4794,7 +4820,7 @@ export function recoveryService(
 
 
           if (await pendingExternalConversationSettlement(db, issue.companyId, issue.id)) {
-            result.skipped += 1;
+            recordSkip("external_conversation_settlement_pending");
             continue;
           }
         } else {
@@ -4802,7 +4828,7 @@ export function recoveryService(
         }
         const [current] = await db.select({ externalConversationState: externalConversationStateSql() })
           .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
-        if (current?.externalConversationState === "waiting") { result.skipped += 1; continue; }
+        if (current?.externalConversationState === "waiting") { recordSkip("external_conversation_waiting"); continue; }
       }
       if (issue.conversationAgentId) {
         const lastRun = await getLatestIssueRun(issue.companyId, issue.id);
@@ -4812,15 +4838,15 @@ export function recoveryService(
             if (current) Object.assign(issue, current);
           }
         }
-        if (!(await instanceSettingsService(db).getExperimental()).enableAgentChat) { result.skipped += 1; continue; }
+        if (!(await instanceSettingsService(db).getExperimental()).enableAgentChat) { recordSkip("agent_chat_disabled"); continue; }
         {
           if (await deliverConversationComments(db, issue, deps.enqueueWakeup) === "deferred") {
-            result.skipped += 1;
+            recordSkip("conversation_delivery_deferred");
             continue;
           }
         }
       }
-      if (isWaitingConversation(issue)) { result.skipped += 1; continue; }
+      if (isWaitingConversation(issue)) { recordSkip("conversation_waiting"); continue; }
       const executionState = issue.status === "in_review"
         ? parseIssueExecutionState(issue.executionState)
         : null;
@@ -4837,7 +4863,7 @@ export function recoveryService(
           ? participantAgentId
           : issue.assigneeAgentId;
       if (!agentId) {
-        result.skipped += 1;
+        recordSkip("assignee_missing");
         continue;
       }
 
@@ -4848,7 +4874,7 @@ export function recoveryService(
       if (
         unfinishedGoalBindings.has(`${issue.companyId}:${issue.id}:${agentId}`)
       ) {
-        result.skipped += 1;
+        recordSkip("session_goal_owns_task");
         continue;
       }
 
@@ -4877,7 +4903,7 @@ export function recoveryService(
         latestRun?.status === "succeeded" &&
         parseObject(latestRun.resultJson).finalizationReasonCode === "conversation_turn_finished"
       ) {
-        result.skipped += 1;
+        recordSkip("conversation_turn_finished");
         continue;
       }
       // An active reconciliation hold owns the next step (AGE-8750). Any wake
@@ -4919,14 +4945,14 @@ export function recoveryService(
           } else if (outcome === "escalated") {
             result.escalated += 1;
             result.issueIds.push(issue.id);
-          } else result.skipped += 1;
+          } else recordSkip("conversation_repair_not_applied");
           continue;
         }
       }
 
       const agent = await getAgent(agentId);
       if (agent?.companyId === issue.companyId && isAgentAwaitingSetup(agent)) {
-        result.skipped += 1;
+        recordSkip("agent_awaiting_setup");
         continue;
       }
       const agentInvokable =
@@ -4938,7 +4964,7 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         (await hasCurrentNativePassiveWait(issue, latestRun))
       ) {
-        result.skipped += 1;
+        recordSkip("native_passive_wait");
         continue;
       }
       // A person paused this agent (or stopped its run) on purpose. Escalating its
@@ -4951,7 +4977,7 @@ export function recoveryService(
         latestRun.status === "cancelled" &&
         (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
       ) {
-        result.skipped += 1;
+        recordSkip("operator_or_agent_paused");
         continue;
       }
       if (issue.status !== "in_review" && !agentInvokable) {
@@ -4964,7 +4990,7 @@ export function recoveryService(
             sourceRunId: latestRun.id,
           })).kind !== "clear"
         ) {
-          result.skipped += 1;
+          recordSkip("chat_control_stop");
           continue;
         }
         if (isOperatorCancelledRun(latestRun, agentId)) {
@@ -4981,7 +5007,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
         } else {
           const updated = await escalateStrandedAssignedIssue({
@@ -4996,7 +5022,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
         }
         continue;
@@ -5009,12 +5035,12 @@ export function recoveryService(
           issue.status === "in_review" ? agentId : null,
         )
       ) {
-        result.skipped += 1;
+        recordSkip("live_execution_path");
         continue;
       }
 
       if (await hasPendingWakeInteraction(issue.companyId, issue.id)) {
-        result.skipped += 1;
+        recordSkip("pending_interaction");
         continue;
       }
 
@@ -5027,7 +5053,7 @@ export function recoveryService(
         issue.id,
       );
       if (activeRecoveryAction?.ownerType === "board") {
-        result.skipped += 1;
+        recordSkip("board_recovery_action");
         continue;
       }
 
@@ -5039,7 +5065,7 @@ export function recoveryService(
           treeControlSvc,
         )
       ) {
-        result.skipped += 1;
+        recordSkip("blocked_dependency");
         continue;
       }
 
@@ -5066,7 +5092,7 @@ export function recoveryService(
           })
         ).kind !== "clear"
       ) {
-        result.skipped += 1;
+        recordSkip("chat_control_stop");
         continue;
       }
       if (isOperatorCancelledRun(executionRecoverySource, agentId)) {
@@ -5095,7 +5121,7 @@ export function recoveryService(
           // re-notify its status without creating a path, and the uncertain
           // provider outcome must never be replayed from here.
           if (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id)) {
-            result.skipped += 1;
+            recordSkip("legacy_execution_hold");
             continue;
           }
           const terminalized = await terminalizeLegacyExecution({
@@ -5111,7 +5137,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("legacy_hold_write_not_applied");
           }
           continue;
         }
@@ -5127,7 +5153,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
         } else {
           const updated = await escalateStrandedAssignedIssue({
@@ -5146,7 +5172,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
         }
         continue;
@@ -5170,7 +5196,7 @@ export function recoveryService(
           result.escalated += 1;
           result.issueIds.push(issue.id);
         } else {
-          result.skipped += 1;
+          recordSkip("recovery_write_not_applied");
         }
         continue;
       }
@@ -5178,7 +5204,7 @@ export function recoveryService(
         latestRun?.status === "succeeded" &&
         (await hasPersistedDurableWaitPath(issue, latestRun))
       ) {
-        result.skipped += 1;
+        recordSkip("durable_wait_path");
         continue;
       }
       const recoveryNow = new Date();
@@ -5193,7 +5219,7 @@ export function recoveryService(
           recoveryNow,
         )
       ) {
-        result.skipped += 1;
+        recordSkip("provider_quota_monitor_active");
         continue;
       }
       if (
@@ -5209,7 +5235,7 @@ export function recoveryService(
           result.escalated += 1;
           result.issueIds.push(issue.id);
         } else {
-          result.skipped += 1;
+          recordSkip("recovery_write_not_applied");
         }
         continue;
       }
@@ -5223,7 +5249,7 @@ export function recoveryService(
       if (latestRun && adapterFailureClassification) {
         const targetAgentId = getAdapterFailureRecoveryTargetAgentId(issue);
         if (!targetAgentId || latestRun.agentId !== targetAgentId) {
-          result.skipped += 1;
+          recordSkip("adapter_failure_target_changed");
           continue;
         }
 
@@ -5243,7 +5269,7 @@ export function recoveryService(
             result.issueIds.push(issue.id);
             continue;
           }
-          result.skipped += 1;
+          recordSkip("provider_quota_monitor_not_scheduled");
           continue;
         } else {
           const updated = await escalateStrandedAssignedIssue({
@@ -5264,7 +5290,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
           continue;
         }
@@ -5302,17 +5328,17 @@ export function recoveryService(
 
         if (!successfulRunSinceResolution) {
           if (!agentInvokable) {
-            result.skipped += 1;
+            recordSkip("agent_not_invokable");
             continue;
           }
 
           if (await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) {
-            result.skipped += 1;
+            recordSkip("queued_wake_exists");
             continue;
           }
 
           if (await isInvocationBudgetBlocked(issue, agentId)) {
-            result.skipped += 1;
+            recordSkip("invocation_budget_blocked");
             continue;
           }
 
@@ -5347,7 +5373,7 @@ export function recoveryService(
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
             }
             continue;
           }
@@ -5376,7 +5402,7 @@ export function recoveryService(
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
             }
             continue;
           }
@@ -5407,7 +5433,7 @@ export function recoveryService(
             result.continuationRequeued += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("wake_not_admitted");
           }
           continue;
         }
@@ -5415,7 +5441,7 @@ export function recoveryService(
 
       if (issue.status === "in_review") {
         if (!participantAgentId || !pendingExecutionState) {
-          result.skipped += 1;
+          recordSkip("review_participant_missing");
           continue;
         }
         const participantLatestRun = participantLatestRunForRecovery;
@@ -5436,10 +5462,10 @@ export function recoveryService(
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
             }
           } else {
-            result.skipped += 1;
+            recordSkip("review_run_not_terminal");
           }
           continue;
         }
@@ -5468,7 +5494,7 @@ export function recoveryService(
             result.providerQuotaMonitored += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("provider_quota_monitor_not_scheduled");
           }
           continue;
         }
@@ -5495,7 +5521,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
           continue;
         }
@@ -5512,7 +5538,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
           continue;
         }
@@ -5534,7 +5560,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
           continue;
         }
@@ -5546,12 +5572,12 @@ export function recoveryService(
             participantAgentId,
           )
         ) {
-          result.skipped += 1;
+          recordSkip("queued_wake_exists");
           continue;
         }
 
         if (await isInvocationBudgetBlocked(issue, participantAgentId)) {
-          result.skipped += 1;
+          recordSkip("invocation_budget_blocked");
           continue;
         }
 
@@ -5596,10 +5622,10 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
         } else {
-          result.skipped += 1;
+          recordSkip("review_wake_not_admitted");
         }
         continue;
       }
@@ -5624,7 +5650,7 @@ export function recoveryService(
           continue;
         }
         if (orphanPromotion?.kind === "waiting") {
-          result.skipped += 1;
+          recordSkip("orphan_deferred_wake_waiting");
           continue;
         }
         if (orphanPromotion?.kind === "exhausted") {
@@ -5657,7 +5683,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
           continue;
         }
@@ -5675,12 +5701,12 @@ export function recoveryService(
           }
 
           if (await hasQueuedIssueWake(issue.companyId, issue.id)) {
-            result.skipped += 1;
+            recordSkip("queued_wake_exists");
             continue;
           }
 
           if (await isInvocationBudgetBlocked(issue, agentId)) {
-            result.skipped += 1;
+            recordSkip("invocation_budget_blocked");
             continue;
           }
 
@@ -5692,7 +5718,7 @@ export function recoveryService(
             result.assignmentDispatched += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("wake_not_admitted");
           }
           continue;
         }
@@ -5701,7 +5727,7 @@ export function recoveryService(
           latestRun.status === "succeeded" &&
           !(await wasTodoHandedBackDuringOrAfterLatestRun(issue, latestRun))
         ) {
-          result.skipped += 1;
+          recordSkip("todo_success_not_handed_back");
           continue;
         }
 
@@ -5723,13 +5749,13 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
           continue;
         }
 
         if (await isInvocationBudgetBlocked(issue, agentId)) {
-          result.skipped += 1;
+          recordSkip("invocation_budget_blocked");
           continue;
         }
 
@@ -5772,16 +5798,16 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
         } else {
-          result.skipped += 1;
+          recordSkip("assignment_wake_not_admitted");
         }
         continue;
       }
 
       if (!latestRun && !issue.checkoutRunId && !issue.executionRunId) {
-        result.skipped += 1;
+        recordSkip("no_predecessor_or_lock");
         continue;
       }
       if (readDispositionRepairAttempt(latestRun)) {
@@ -5794,18 +5820,18 @@ export function recoveryService(
           result.escalated += 1;
           result.issueIds.push(issue.id);
         } else {
-          result.skipped += 1;
+          recordSkip("recovery_write_not_applied");
         }
         continue;
       }
       const handoffEvidence = isExhaustedSuccessfulRunHandoff(latestRun);
       if (handoffEvidence) {
         if (isPluginManagedIssueLifecycle(issue)) {
-          result.skipped += 1;
+          recordSkip("plugin_managed_lifecycle");
           continue;
         }
         if (!handoffEvidence.exhausted) {
-          result.skipped += 1;
+          recordSkip("handoff_attempt_pending");
           continue;
         }
 
@@ -5824,7 +5850,7 @@ export function recoveryService(
         // returns null for them and they escalate exactly as before.
         if (latestRun?.status === "interrupted") {
           if (await isInvocationBudgetBlocked(issue, agentId)) {
-            result.skipped += 1;
+            recordSkip("invocation_budget_blocked");
             continue;
           }
           const retried = await enqueueStrandedIssueRecovery({
@@ -5853,7 +5879,7 @@ export function recoveryService(
           result.successfulRunHandoffEscalated += 1;
           result.issueIds.push(issue.id);
         } else {
-          result.skipped += 1;
+          recordSkip("recovery_write_not_applied");
         }
         continue;
       }
@@ -5867,13 +5893,13 @@ export function recoveryService(
         const workspace = parseObject(parseObject(successfulRun.contextSnapshot).paperclipWorkspace);
         if (workspace.mode === "shared_workspace" && (await healthyOpenChildIssues(issue, true)).length > 0) {
           result.productiveContinuationObserved += 1;
-          result.skipped += 1;
+          recordSkip("shared_workspace_child_active");
           continue;
         }
 
         if (!isProductiveContinuationRun(successfulRun)) {
           result.successfulContinuationObserved += 1;
-          result.skipped += 1;
+          recordSkip("successful_run_not_productive");
           continue;
         }
 
@@ -5901,7 +5927,7 @@ export function recoveryService(
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
             }
             continue;
           }
@@ -5909,7 +5935,7 @@ export function recoveryService(
         }
 
         if (await isInvocationBudgetBlocked(issue, agentId)) {
-          result.skipped += 1;
+          recordSkip("invocation_budget_blocked");
           continue;
         }
 
@@ -5925,7 +5951,7 @@ export function recoveryService(
           result.continuationRequeued += 1;
           result.issueIds.push(issue.id);
         } else {
-          result.skipped += 1;
+          recordSkip("wake_not_admitted");
         }
         continue;
       }
@@ -5951,7 +5977,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
           continue;
         }
@@ -5974,7 +6000,7 @@ export function recoveryService(
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
-            result.skipped += 1;
+            recordSkip("recovery_write_not_applied");
           }
           continue;
         }
@@ -6007,7 +6033,7 @@ export function recoveryService(
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
             }
             continue;
           }
@@ -6018,7 +6044,7 @@ export function recoveryService(
               classification.baseBackoffMs *
               Math.pow(2, Math.max(0, consecutive - 1));
             if (elapsed < requiredDelay) {
-              result.skipped += 1;
+              recordSkip("retry_backoff_active");
               continue;
             }
           }
@@ -6026,7 +6052,7 @@ export function recoveryService(
       }
 
       if (await isInvocationBudgetBlocked(issue, agentId)) {
-        result.skipped += 1;
+        recordSkip("invocation_budget_blocked");
         continue;
       }
 
@@ -6070,23 +6096,25 @@ export function recoveryService(
           result.escalated += 1;
           result.issueIds.push(issue.id);
         } else {
-          result.skipped += 1;
+          recordSkip("recovery_write_not_applied");
         }
       } else {
-        result.skipped += 1;
+        recordSkip("continuation_wake_not_admitted");
       }
     }
 
-    const orphanBlockerRecovery = await reconcileUnassignedBlockingIssues();
-    result.orphanBlockersAssigned = orphanBlockerRecovery.assigned;
-    result.skipped += orphanBlockerRecovery.skipped;
-    result.issueIds.push(...orphanBlockerRecovery.issueIds);
+    if (!opts?.issueIds) {
+      const orphanBlockerRecovery = await reconcileUnassignedBlockingIssues();
+      result.orphanBlockersAssigned = orphanBlockerRecovery.assigned;
+      recordSkip("orphan_blocker_recovery", orphanBlockerRecovery.skipped);
+      result.issueIds.push(...orphanBlockerRecovery.issueIds);
 
-    const activeRecovery = await reconcileActiveRecoveryActions();
-    result.continuationRequeued += activeRecovery.requeued;
-    result.escalated += activeRecovery.escalated;
-    result.skipped += activeRecovery.skipped;
-    result.issueIds.push(...activeRecovery.issueIds);
+      const activeRecovery = await reconcileActiveRecoveryActions();
+      result.continuationRequeued += activeRecovery.requeued;
+      result.escalated += activeRecovery.escalated;
+      recordSkip("active_recovery_action", activeRecovery.skipped);
+      result.issueIds.push(...activeRecovery.issueIds);
+    }
     result.issueIds = [...new Set(result.issueIds)];
 
     return result;
@@ -6656,7 +6684,7 @@ export function recoveryService(
   // still claims to be live but can no longer reach a terminal status on its
   // own, so a stuck "running" run can no longer block the sweep. Idempotent and
   // safe: clears at most one row's worth of lock columns per candidate.
-  async function sweepStaleIssueLocks() {
+  async function sweepStaleIssueLocks(opts?: { issueCreatedAtGte?: Date | null }) {
     const result = {
       cleared: 0,
       issueIds: [] as string[],
@@ -6672,9 +6700,10 @@ export function recoveryService(
         executionRunId: issues.executionRunId,
       })
       .from(issues)
-      .where(
+      .where(and(
         sql`(${issues.checkoutRunId} is not null or ${issues.executionRunId} is not null)`,
-      );
+        opts?.issueCreatedAtGte ? gte(issues.createdAt, opts.issueCreatedAtGte) : undefined,
+      ));
 
     const referencedRunIds = [
       ...new Set(
@@ -6821,6 +6850,31 @@ export function recoveryService(
           referencedRunStatuses: Object.fromEntries(runStatusById),
         },
       });
+    }
+
+    // The pre-pass may have just interrupted a run. Reconcile its task after
+    // the stale lock is cleared, so this same sweep can admit a continuation.
+    const interruptedIssueIds = candidates
+      .filter(issue => issue.status === "in_progress" &&
+        [issue.checkoutRunId, issue.executionRunId].some(id => id && result.terminalizedRunIds.includes(id)) &&
+        result.issueIds.includes(issue.id))
+      .map(issue => issue.id);
+    if (interruptedIssueIds.length > 0) {
+      try {
+        const nested = await reconcileStrandedAssignedIssues({
+          issueIds: [...new Set(interruptedIssueIds)],
+          issueCreatedAtGte: opts?.issueCreatedAtGte,
+          skipExternalConversationSettlement: true,
+        });
+        logger.info({
+          issueIds: interruptedIssueIds,
+          skipped: nested.skipped,
+          skippedByReason: nested.skippedByReason,
+          continuationRequeued: nested.continuationRequeued,
+        }, "stale-lock continuation recovery sweep");
+      } catch (error) {
+        logger.error({ err: error, issueIds: interruptedIssueIds }, "stale-lock continuation recovery sweep failed");
+      }
     }
 
     if (result.cleared > 0 || result.terminalizedRunIds.length > 0) {
