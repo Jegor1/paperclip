@@ -4698,7 +4698,7 @@ export function recoveryService(
     agentId: string;
     now: Date;
     resumesThisPass: Map<string, number>;
-  }): Promise<{ kind: "resumed" | "queued" } | { kind: "waiting"; resetAt: Date | null; stated: boolean }> {
+  }): Promise<{ kind: "resumed" } | { kind: "queued" } | { kind: "waiting"; resetAt: Date | null; stated: boolean }> {
     const { issue, latestRun, agentId, now } = input;
     const wakeKey = `provider_quota_resume:${issue.id}:${latestRun.id}`;
     if (await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) return { kind: "queued" };
