@@ -14207,6 +14207,7 @@ export function issueRoutes(
         req.actor.type === "agent" &&
         typeof updateFields.status === "string" &&
         updateFields.status !== existing.status &&
+        updateFields.status !== "cancelled" &&
         (isBlocked || (isClosed && !isClosedIssueStatus(updateFields.status)));
       if (
         resumeRequested !== true &&
@@ -14289,6 +14290,7 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       const effectiveMoveToTodoRequested =
+        updateFields.status !== "cancelled" &&
         !assigneeSelfCommentOnTerminal &&
         !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
