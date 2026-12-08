@@ -78,6 +78,10 @@ export function legacyExecutionNeedsReconciliation(
   // that the bootstrap evidence proves never started. Keep unknown outcomes held.
   if ((run.errorCode === "workspace_git_scan_timeout" || run.errorCode === "workspace_git_scan_saturated") &&
       evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
+  // A quota refusal that provably happened before any provider work is
+  // availability, not an action outcome: the retry count must not turn it into
+  // a permanent reconciliation hold (AGE-8770). Unknown evidence stays held.
+  if (run.errorCode === "provider_quota" && evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
   if (executionFailureRetryCount(run) >= 2) return true;
   return !(
     evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false

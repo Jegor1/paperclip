@@ -16,6 +16,7 @@ import {
   executionRetryAttemptCount,
   accountingForScheduledRetry,
 } from "../execution-recovery-attempt.js";
+import { providerQuotaBackoffMs } from "../provider-quota-backoff.js";
 import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "../workspace-git-operation-scheduler.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { randomUUID } from "node:crypto";
@@ -548,8 +549,20 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
     }
 
+    // A quota failure without a known reset must not be retried within seconds:
+    // space the attempts on the quota backoff so the budget outlasts the outage.
+    const providerQuotaFloor =
+      transientRecovery?.errorFamily === "provider_quota" && !transientRetryNotBefore
+        ? new Date(now.getTime() + providerQuotaBackoffMs(nextAttempt))
+        : null;
     const schedule =
-      transientRetryNotBefore &&
+      providerQuotaFloor && providerQuotaFloor.getTime() > baseSchedule.dueAt.getTime()
+        ? {
+            ...baseSchedule,
+            dueAt: providerQuotaFloor,
+            delayMs: Math.max(0, providerQuotaFloor.getTime() - now.getTime()),
+          }
+        : transientRetryNotBefore &&
       transientRetryNotBefore.getTime() > baseSchedule.dueAt.getTime()
         ? {
             ...baseSchedule,
