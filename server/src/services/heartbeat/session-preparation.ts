@@ -4,6 +4,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclip
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { parseObject } from "../../adapters/utils.js";
 import { capSessionHandoffForCompactWake } from "../session-handoff-cap.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import {
