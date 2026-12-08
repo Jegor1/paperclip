@@ -392,7 +392,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
       and(
         not(conversationRecoveryActionPredicate()!),
         sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
-        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
         or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), and(
           eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativePhase, "terminal_failure"),
@@ -427,7 +427,7 @@ export function obsoleteExecutionConversationHold() {
     conversationRecoveryActionPredicate(),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
     or(
-      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
       sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
     ),
   );
