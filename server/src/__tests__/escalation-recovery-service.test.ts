@@ -44,12 +44,12 @@ describeEmbeddedPostgres("escalationRecoveryService", () => {
 
   async function seed(opts: {
     kind?: EscalationKind; blockedAgo?: number; companyId?: string; agentId?: string; agentStatus?: string;
-    cause?: string; ownerType?: "board" | "agent"; comment?: boolean;
+    cause?: string; ownerType?: "board" | "agent"; comment?: boolean; issueId?: string;
   } = {}) {
     const kind = opts.kind ?? "assignee_not_invokable";
     const companyId = opts.companyId ?? randomUUID();
     const agentId = opts.agentId ?? randomUUID();
-    const issueId = randomUUID();
+    const issueId = opts.issueId ?? randomUUID();
     const prefix = `ES${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`;
     if (!opts.companyId) await db.insert(companies).values({ id: companyId, name: "Esc Co", issuePrefix: prefix, requireBoardApprovalForNewAgents: false });
     if (!opts.agentId) await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: (opts.agentStatus ?? "idle") as never, adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
@@ -199,6 +199,16 @@ describeEmbeddedPostgres("escalationRecoveryService", () => {
       r.issueIds.forEach((id) => seen.add(id));
     }
     expect(seen.size).toBe(4);
+  });
+
+  it("keeps company scans and the global scan on separate cursors", async () => {
+    const a = await seed({ issueId: "ffffffff-ffff-4fff-8fff-ffffffffffff", blockedAgo: 0 });
+    const b = await seed({ issueId: "00000000-0000-4000-8000-000000000001", blockedAgo: 0 });
+    const { svc } = build();
+
+    expect((await svc.reconcile({ now, env: {}, companyId: a.companyId, checkLimit: 1 })).checked).toBe(1);
+    expect((await svc.reconcile({ now, env: {}, companyId: b.companyId, checkLimit: 1 })).checked).toBe(1);
+    expect((await svc.reconcile({ now, env: {}, checkLimit: 1 })).checked).toBe(1);
   });
 
   it("US3: dry run counts per kind, agent and adapter without waking anyone", async () => {

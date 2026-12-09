@@ -101,7 +101,8 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
   const issuesSvc = issueService(db);
   const treeControl = issueTreeControlService(db);
   const log: Log = deps.logger ?? defaultLogger;
-  let cursor: string | null = null;
+  // A scoped scan must not advance another company's scan (or the global scan).
+  const cursors = new Map<string | null, string>();
   const refusedUntil = new Map<string, number>();
 
   async function lastSystemComment(issueId: string) {
@@ -213,6 +214,8 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
     now?: Date; limit?: number; checkLimit?: number; dryRun?: boolean; env?: Record<string, string | undefined>;
     companyId?: string;
   } = {}) {
+    const scope = opts.companyId ?? null;
+    const cursor = cursors.get(scope) ?? null;
     const config = readEscalationRecoveryConfig(opts.env ?? process.env);
     const now = opts.now ?? new Date();
     const limit = opts.limit ?? config.limit;
@@ -362,7 +365,9 @@ export function escalationRecoveryService(db: Db, deps: { enqueueWakeup: Wakeup;
       }
     }
 
-    cursor = stoppedEarly ? lastProcessedId : rows.length >= checkLimit ? rows[rows.length - 1]!.id : null;
+    const nextCursor = stoppedEarly ? lastProcessedId : rows.length >= checkLimit ? rows[rows.length - 1]!.id : null;
+    if (nextCursor) cursors.set(scope, nextCursor);
+    else cursors.delete(scope);
     result.refusedTracked = refusedUntil.size;
 
     if (dryRun) {
