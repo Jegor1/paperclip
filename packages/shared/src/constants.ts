@@ -1024,6 +1024,7 @@ export const PERMISSION_KEYS = [
   "tasks:break_delegation_cycle",
   "tasks:request_user_follow_up",
   "pipelines:write",
+  "issue:reroute_escalated_review",
   "joins:approve",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];

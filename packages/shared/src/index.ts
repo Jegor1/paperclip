@@ -2000,6 +2000,7 @@ export {
   issueBlockedInboxStateSchema,
   updateIssueSchema,
   stalledReviewDecisionSchema,
+  rerouteEscalatedReviewSchema,
   issueExecutionPolicySchema,
   issueExecutionMonitorPolicySchema,
   issueExecutionStateSchema,
