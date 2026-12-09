@@ -8,6 +8,7 @@ import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
 import { assertCancelReason, assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
+import { extractCancellationReason } from "../services/issue-blocker-outcome.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -15159,6 +15160,22 @@ export function issueRoutes(
       }
       for (const publication of postCommitActivityPublications)
         publishActivity(publication);
+      // The cancellation comment is saved below, after this flush: hand its
+      // «Annullato perché:» reason to the dependents' wake (AGE-9022).
+      const requestCancellationReason =
+        typeof req.body.comment === "string"
+          ? extractCancellationReason(req.body.comment)
+          : null;
+      if (requestCancellationReason) {
+        for (const action of postCommitIssueActions) {
+          if (
+            action.type === "wake_cancelled_blocker_dependents" &&
+            action.blockerIssueId === issue.id
+          ) {
+            action.cancellationReason = requestCancellationReason;
+          }
+        }
+      }
       await flushIssuePostCommitActions(postCommitIssueActions);
 
       if (enteringBlocked) {

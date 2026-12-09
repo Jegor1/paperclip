@@ -220,6 +220,8 @@ export async function wakeCancelledBlockerDependents(
     blockerIssueId: string;
     requestedByActorType: "agent" | "user" | "system";
     requestedByActorId: string | null;
+    /** «Annullato perché:» reason of the cancelling request, if it carried one. */
+    cancellationReason?: string | null;
     listDependents: (blockerIssueId: string) => Promise<
       Array<{ id: string; assigneeAgentId: string; blockerCancelledAt?: Date | string | null }>
     >;
@@ -265,6 +267,9 @@ export async function wakeCancelledBlockerDependents(
             taskId: wake.dependentIssueId,
             wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
             source: "issue.blocker_cancelled",
+            ...(input.cancellationReason
+              ? { cancelledBlockerReason: input.cancellationReason }
+              : {}),
           },
         });
         delivered.push(wake);

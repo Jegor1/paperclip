@@ -3917,16 +3917,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               String(enrichedContextSnapshot.wakeReason ?? reason ?? ""),
             )
           ) {
+            const cancelledBlockerSummaries = await listCancelledBlockerSummaries(
+              tx,
+              issue.companyId,
+              dependencyReadiness.cancelledBlockerIssueIds,
+            );
+            // The cancelling request's comment may not be saved yet when its
+            // own «blocco annullato» wake is admitted: use the reason it carried.
+            const carriedReason = enrichedContextSnapshot.cancelledBlockerReason;
+            const carriedBlockerId = enrichedContextSnapshot.cancelledBlockerIssueId;
+            if (typeof carriedReason === "string" && carriedReason.length > 0) {
+              for (const summary of cancelledBlockerSummaries) {
+                if (summary.id === carriedBlockerId && !summary.cancellationReason) {
+                  summary.cancellationReason = carriedReason;
+                }
+              }
+            }
             Object.assign(
               enrichedContextSnapshot,
               buildIssueBlockerOutcomeContext({
                 blockerIssueIds: dependencyReadiness.blockerIssueIds,
                 unresolvedBlockerIssueIds: dependencyReadiness.unresolvedBlockerIssueIds,
-                cancelledBlockerSummaries: await listCancelledBlockerSummaries(
-                  tx,
-                  issue.companyId,
-                  dependencyReadiness.cancelledBlockerIssueIds,
-                ),
+                cancelledBlockerSummaries,
               }),
             );
           }

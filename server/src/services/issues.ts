@@ -304,6 +304,12 @@ export type IssuePostCommitAction =
       blockerIssueId: string;
       requestedByActorType: "agent" | "user" | "system";
       requestedByActorId: string | null;
+      /**
+       * «Annullato perché:» reason from the request that cancelled the blocker.
+       * The route saves that comment after the post-commit wake, so the reason
+       * travels with the wake instead of being read back too early (AGE-9022).
+       */
+      cancellationReason?: string | null;
     };
 
 /** Execute side effects that must never run before the issue transaction commits. */
@@ -9453,11 +9459,15 @@ export function issueService(db: Db) {
 
     listWakeableBlockedDependents: async (blockerIssueId: string) => {
       const blockerIssue = await db
-        .select({ id: issues.id, companyId: issues.companyId })
+        .select({ id: issues.id, companyId: issues.companyId, status: issues.status })
         .from(issues)
         .where(eq(issues.id, blockerIssueId))
         .then((rows) => rows[0] ?? null);
       if (!blockerIssue) return [];
+      // A cancelled blocker never sends the «blockers resolved» wake: its
+      // dependents get the explicit «blocco annullato» wake instead, so the
+      // cancelled work is not presented as completed (AGE-7104, AGE-9022).
+      if (blockerIssue.status === "cancelled") return [];
 
       const candidates = await db
         .select({
