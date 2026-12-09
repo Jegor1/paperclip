@@ -5,7 +5,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { hasRequiredWorkspaceRecovery, preserveWorkspaceRestoreRecoveryMetadata, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { hasUnrestoredRemoteWorkspace, preserveLegacyWorkspaceRestoreSources, type LegacyWorkspaceRestoreSource } from "./legacy-workspace-restore-recovery.js";
 import { isPreDispatchReviewWaitVerified } from "./pre-dispatch-review-wait.js";
-import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
+import { isPreDispatchCancellationVerified, isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { claimedAdapterType, hasConversationContinuationPolicy } from "./conversation-continuation.js";
@@ -65,6 +65,9 @@ export function legacyExecutionNeedsReconciliation(
       && evidence.providerStopped === true && evidence.sessionPreserved === true
       && evidence.actionOutcomes === "settled"
       && (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state === "acknowledged") return false;
+  // AGE-8749: a graceful server stop aborted the provider, which acknowledged
+  // without a forced kill and reported every action outcome settled.
+  if (isCleanShutdownInterruption(run)) return false;
   // Waiting for a subscription or workspace precedes provider execution. It is
   // a resource wait, not a failed provider attempt or permission to replay work.
   if (run.status === "cancelled" && (run.errorCode === "ai_connection_busy" || run.errorCode === "ai_connection_pool_exhausted") &&
@@ -92,14 +95,71 @@ export function legacyExecutionNeedsReconciliation(
   );
 }
 
+const SERVER_SHUTDOWN_INTERRUPTED = "server_shutdown_interrupted";
+
+function hasSettledStopProof(resultJson: Run["resultJson"] | null | undefined): boolean {
+  const evidence = resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  const cancellation = resultJson?.executionCancellation as Record<string, unknown> | undefined;
+  return evidence?.kind === "interrupted" && evidence.providerStopped === true
+    && evidence.sessionPreserved === true && evidence.actionOutcomes === "settled"
+    && cancellation?.state === "acknowledged" && cancellation.forced !== true;
+}
+
+function isCleanShutdownInterruption(run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  return run.runtimeMode !== "native" && run.status === "interrupted"
+    && run.errorCode === SERVER_SHUTDOWN_INTERRUPTED && hasSettledStopProof(run.resultJson);
+}
+
+/** The stop proof only covers provider actions. Resources and coordinator work
+ * owned by the run must be settled too, or their outcome is still unknown. */
+async function hasUnsettledRunResources(db: Db, run: Run): Promise<boolean> {
+  const [state] = await db.execute<{ pending: boolean }>(sql`SELECT
+    ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL
+    OR EXISTS (SELECT 1 FROM ${environmentLeases}
+      WHERE ${environmentLeases.companyId} = ${run.companyId} AND ${environmentLeases.heartbeatRunId} = ${run.id}
+        AND (${environmentLeases.releasedAt} IS NULL OR ${environmentLeases.status} IN ('active', 'pending_cleanup')
+          OR ${environmentLeases.cleanupStatus} = 'failed'
+          OR COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'false'))
+    OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
+      WHERE ${nativeRunFinalizations.companyId} = ${run.companyId} AND ${nativeRunFinalizations.runId} = ${run.id}) AS pending
+    FROM ${heartbeatRuns} WHERE ${heartbeatRuns.companyId} = ${run.companyId} AND ${heartbeatRuns.id} = ${run.id} LIMIT 1`);
+  return state?.pending !== false;
+}
+
 /** Admission-wait receipts are only exempt after retained execution evidence agrees.
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
+  if (await hasUnrestoredRemoteWorkspace(db, run)) return true;
+  if (isCleanShutdownInterruption(run)) return hasUnsettledRunResources(db, run);
   const quotaRefusalWithoutWork = run.errorCode === "provider_quota" && legacyExecutionNeedsReconciliation(run)
     && await providerQuotaRunDidNoWork(db, run);
-  return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run, { quotaRefusalWithoutWork }) && !(await isPreDispatchReviewWaitVerified(db, run))
-      && !(await isPreDispatchExecutionWaitVerified(db, run)));
+  return legacyExecutionNeedsReconciliation(run, { quotaRefusalWithoutWork })
+    && !(await isPreDispatchReviewWaitVerified(db, run))
+    && !(await isPreDispatchExecutionWaitVerified(db, run))
+    && !(await isPreDispatchCancellationVerified(db, run));
+}
+
+/** AGE-8749: shutdown wins the status CAS before the adapter returns, so the
+ * normal completion write is skipped. Persist only the adapter's stop proof
+ * onto the run that the graceful shutdown interrupted; any other state is left alone. */
+export async function recordShutdownInterruptionProof(
+  db: Db,
+  runId: string,
+  adapterResult: { executionRecovery?: unknown; resultJson?: Record<string, unknown> | null },
+): Promise<Run | null> {
+  const proof = {
+    executionRecovery: adapterResult.executionRecovery ?? adapterResult.resultJson?.executionRecovery,
+    executionCancellation: adapterResult.resultJson?.executionCancellation,
+  } as unknown as Run["resultJson"];
+  if (!hasSettledStopProof(proof)) return null;
+  const [updated] = await db.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(proof)}::jsonb`,
+    updatedAt: new Date(),
+  }).where(and(
+    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "interrupted"),
+    eq(heartbeatRuns.errorCode, SERVER_SHUTDOWN_INTERRUPTED), eq(heartbeatRuns.runtimeMode, "legacy"),
+  )).returning();
+  return updated ?? null;
 }
 
 /** Persist the failed legacy run, owned lock release and operator decision together. */

@@ -14,7 +14,7 @@ import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancell
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
-import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import { legacyExecutionNeedsReconciliationWithEvidence, recordShutdownInterruptionProof } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
@@ -699,6 +699,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           )
           .returning()
           .then((rows) => rows[0] ?? null);
+      }
+      if (!persistedRun && persistedRunWrite.run?.status === "interrupted") {
+        // AGE-8749: graceful shutdown won the CAS. Keep only the adapter's
+        // stop proof so shutdown recovery can tell a clean stop from an
+        // unknown outcome. The shutdown path still owns the run's finalization.
+        await recordShutdownInterruptionProof(db, run.id, {
+          executionRecovery: adapterResult.executionRecovery,
+          resultJson: parseObject(adapterResult.resultJson),
+        }).catch((err) => {
+          logger.warn({ err, runId: run.id }, "Shutdown stop proof was not recorded; the run stays held");
+        });
       }
       if (!persistedRun) {
         await measureRunPhase("completion.cost", () => accountRunCost(db, run.id, budgetHooks)).catch((err) => {
