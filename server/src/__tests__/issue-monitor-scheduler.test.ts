@@ -476,7 +476,11 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     await heartbeatService(db).tickTimers(new Date("2026-04-11T12:31:00.000Z"));
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
     expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
-    expect(await db.select().from(issueRecoveryActions)).toMatchObject([{ ownerType: "board", evidence: { runId: sourceRunId } }]);
+    // AGE-8770: spent attempts that provably never started provider work are no
+    // longer a board hold; the monitor does not replay them itself and the
+    // stranded sweep resumes the task (recovery-provider-quota-resume.test.ts).
+    if (kind === "exhausted") expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+    else expect(await db.select().from(issueRecoveryActions)).toMatchObject([{ ownerType: "board", evidence: { runId: sourceRunId } }]);
   });
 
   it("wakes a cross-agent review participant for provider quota monitors", async () => {

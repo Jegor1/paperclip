@@ -1173,24 +1173,30 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       });
     }
 
-    it("creates one durable board action on the first pass and does not rewrite or recount on the second", async () => {
+    it("hands the run to its agent on the first pass and does not rewrite or recount on the second", async () => {
       const { companyId, coderId, sourceIssueId } = await seedCompany();
       const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
       const enqueueWakeup = vi.fn(async () => null);
       const recovery = recoveryService(db, { enqueueWakeup });
 
       const first = await recovery.reconcileStrandedAssignedIssues();
-      expect(first.escalated).toBe(1);
+      expect(first.escalated).toBe(0);
+      expect(first.continuationRequeued).toBe(1);
       const actions = await db.select().from(issueRecoveryActions);
-      expect(actions).toEqual([expect.objectContaining({ ownerType: "board", fingerprint: `legacy-execution:${runId}` })]);
+      expect(actions).toEqual([expect.objectContaining({ ownerType: "board", fingerprint: `legacy-execution:${runId}`,
+        status: "resolved", outcome: "restored" })]);
       const [runAfterFirst] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
 
       const second = await recovery.reconcileStrandedAssignedIssues();
       expect(second.escalated).toBe(0);
+      expect(second.continuationRequeued).toBe(0);
       expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
       const [runAfterSecond] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(runAfterSecond?.executionStatusDeliveryId).toBe(runAfterFirst?.executionStatusDeliveryId);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      // The sweep itself delivers the single reconciliation wake (the worker stays the fallback).
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(enqueueWakeup).toHaveBeenCalledWith(coderId, expect.objectContaining({
+        idempotencyKey: expect.stringMatching(/^execution-reconciliation:/), reason: "issue_recovery_action_restored" }));
     });
 
     it("does not count escalation nor rewrite the run when the hold is already resolved with a reconciliation decision", async () => {
@@ -1215,21 +1221,51 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       expect(enqueueWakeup).not.toHaveBeenCalled();
     });
 
-    it("never replays a provider run with an unknown outcome held without replay", async () => {
+    it("AGE-8770 hands a settled no-replay hold to its agent: verify first, never replay the old run", async () => {
       const { companyId, coderId, sourceIssueId } = await seedCompany();
       const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
       await seedResolvedHold(companyId, sourceIssueId, runId, {
         runId,
         automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown" },
       });
+      await db.update(issueRecoveryActions).set({ returnOwnerAgentId: coderId });
       const enqueueWakeup = vi.fn(async () => null);
       const recovery = recoveryService(db, { enqueueWakeup });
 
       const result = await recovery.reconcileStrandedAssignedIssues();
 
+      // The old run is never replayed by the sweep: no enqueue here, and the hold
+      // becomes the single durable record of an agent-owned fresh turn.
       expect(result.escalated).toBe(0);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
-      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+      expect(result.continuationRequeued).toBe(1);
+      // The sweep itself delivers the single reconciliation wake (the worker stays the fallback).
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(enqueueWakeup).toHaveBeenCalledWith(coderId, expect.objectContaining({
+        idempotencyKey: expect.stringMatching(/^execution-reconciliation:/), reason: "issue_recovery_action_restored" }));
+      const [hold] = await db.select().from(issueRecoveryActions);
+      expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
+      expect(hold!.evidence).toMatchObject({
+        continuationDelivery: "pending",
+        executionReconciliation: expect.objectContaining({ runId, actionOutcome: "mixed", providerStopped: true }),
+        automaticReconciliation: expect.objectContaining({ policy: "agent_verify_v1", attempt: 1 }),
+      });
+      expect(hold!.evidence.automaticRecovery).toBeUndefined();
+    });
+
+    it("keeps a settled no-replay hold with an exhausted recovery budget held", async () => {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
+      await db.insert(issueRecoveryActions).values({
+        companyId, sourceIssueId, kind: "active_run_watchdog", status: "escalated", ownerType: "board",
+        returnOwnerAgentId: coderId, cause: "legacy_execution_requires_reconciliation",
+        fingerprint: `legacy-execution:${runId}`,
+        evidence: { runId, recoveryBudget: { state: "exhausted" } }, nextAction: "Hold recorded.", attemptCount: 1,
+      });
+      const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+      const result = await recovery.reconcileStrandedAssignedIssues();
+      expect(result.continuationRequeued).toBe(0);
+      const [hold] = await db.select().from(issueRecoveryActions);
+      expect(hold!.evidence.executionReconciliation).toBeUndefined();
     });
 
     it("leaves an issue with an open blocker untouched", async () => {
@@ -1288,7 +1324,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(updatedRun).toMatchObject({ errorCode: "provider_quota" });
     expect(updatedRun?.resultJson).toMatchObject({ errorFamily: "provider_quota" });
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    // AGE-8770: the reset time (12:00 AM UTC the day after) already passed, so
+    // the sweep also offers the resume wake; the mock declines it.
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup.mock.calls[0]?.[1]).toMatchObject({ reason: "provider_quota_recovery" });
 
     const secondResult = await recovery.reconcileStrandedAssignedIssues();
     expect(secondResult).toMatchObject({ providerQuotaMonitored: 0, skipped: 1 });
@@ -1358,7 +1397,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(updatedRun?.errorCode).toBe("adapter_failed");
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup.mock.calls[0]?.[1]).toMatchObject({ reason: "provider_quota_recovery" });
   });
 
   it("does not create takeover recovery when a quota monitor cannot be scheduled", async () => {

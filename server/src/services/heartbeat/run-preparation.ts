@@ -122,6 +122,7 @@ import {
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { describeIssueBlockerCancelledWake } from "../issue-blocker-cancelled-wakeups.js";
+import { describeCancelledBlockerOutcomeWake } from "../issue-blocker-outcome.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
 
@@ -2630,6 +2631,15 @@ export async function buildPaperclipWakePayload(input: {
   const recoveryStillActive = recoveryAction
     ? ["active", "escalated"].includes(recoveryAction.status)
     : !recoveryActionId && Boolean(recoveryCause);
+  // AGE-8770: the assignee reconciling its own interrupted run gets a dedicated
+  // instruction, not the recovery-owner contract (which would tell it not to work).
+  const automaticReconciliation = parseObject(recoveryEvidence.automaticReconciliation);
+  const agentReconciliation =
+    input.contextSnapshot.source === "execution.reconciled" &&
+    typeof automaticReconciliation.runId === "string" &&
+    readNonEmptyString(recoveryAction?.nextAction)
+      ? { runId: automaticReconciliation.runId, instruction: recoveryAction!.nextAction }
+      : null;
   const originalAssigneeId =
     recoveryAction?.returnOwnerAgentId ??
     recoveryAction?.previousOwnerAgentId ??
@@ -2676,6 +2686,7 @@ export async function buildPaperclipWakePayload(input: {
       ? await resolveGitHubReviewInstructions({ db: input.db, companyId: input.companyId, agentId: input.agentId, issueId,
           commentIds: externalChatProvider === "github" ? commentIds : [] })
       : [],
+    agentReconciliation,
     recovery:
       recoveryStillActive
         ? {
@@ -2756,7 +2767,12 @@ export async function buildPaperclipWakePayload(input: {
     // A «blocco annullato» wake carries no human comment: the run must get the
     // blocker and the relation decision, not only the generic
     // "respond or triage the human comment" scope (AGE-7846).
-    livenessContinuation: describeIssueBlockerCancelledWake(input.contextSnapshot) ?? (
+    // AGE-9022: a dependency wake whose closed blockers include a cancellation
+    // says so explicitly, with the reason, so it never reads as finished work.
+    livenessContinuation: describeIssueBlockerCancelledWake(input.contextSnapshot) ??
+      (input.contextSnapshot.wakeReason === "issue_blockers_resolved"
+        ? describeCancelledBlockerOutcomeWake(input.contextSnapshot, "issue_blockers_resolved")
+        : null) ?? (
       readNonEmptyString(input.contextSnapshot.livenessContinuationState) ||
       readNonEmptyString(
         input.contextSnapshot.livenessContinuationInstruction,
@@ -2814,6 +2830,17 @@ export async function buildPaperclipWakePayload(input: {
       input.contextSnapshot.unresolvedBlockerSummaries,
     )
       ? input.contextSnapshot.unresolvedBlockerSummaries
+      : [],
+    blockerOutcome:
+      input.contextSnapshot.blockerOutcome === "done" ||
+      input.contextSnapshot.blockerOutcome === "cancelled" ||
+      input.contextSnapshot.blockerOutcome === "mixed"
+        ? input.contextSnapshot.blockerOutcome
+        : null,
+    cancelledBlockerSummaries: Array.isArray(
+      input.contextSnapshot.cancelledBlockerSummaries,
+    )
+      ? input.contextSnapshot.cancelledBlockerSummaries
       : [],
     executionStage:
       Object.keys(executionStage).length > 0 ? executionStage : null,

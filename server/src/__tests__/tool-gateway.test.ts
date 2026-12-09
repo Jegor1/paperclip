@@ -6058,6 +6058,32 @@ rl.on("line", (line) => {
         parameters: { id: "1" },
       }),
     ]);
+
+    const [projectlessIssue] = await db.insert(issues).values({
+      companyId: company.id,
+      title: `Projectless gateway issue ${randomUUID()}`,
+      status: "in_progress",
+      assigneeAgentId: agent.id,
+    }).returning();
+    const [projectlessRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: projectlessIssue!.id, projectId: null },
+    }).returning();
+    await expect(gateway.executePluginTool({
+      actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: projectlessRun!.id },
+      tool: "demo-plugin:read_status",
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: projectlessRun!.id, projectId: null },
+    })).resolves.toMatchObject({ result: { content: "plugin ok" } });
+    await expect(gateway.executePluginTool({
+      actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: projectlessRun!.id },
+      tool: "demo-plugin:read_status",
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: projectlessRun!.id, projectId: project.id },
+    })).rejects.toMatchObject({ status: 403, reasonCode: "run_context_mismatch" });
   });
 
   it("rejects caller-supplied issue context outside the run company", async () => {

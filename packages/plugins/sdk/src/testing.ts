@@ -2702,7 +2702,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         agentId: runCtx.agentId ?? "agent-test",
         runId: runCtx.runId ?? randomUUID(),
         companyId: runCtx.companyId ?? "company-test",
-        projectId: runCtx.projectId ?? "project-test",
+        projectId: runCtx.projectId === undefined ? "project-test" : runCtx.projectId,
       };
       return await handler(params, ctxToPass) as T;
     },

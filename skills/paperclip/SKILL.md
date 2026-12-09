@@ -257,7 +257,7 @@ Status values: `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`,
 - `in_review` — paused pending reviewer/approver/board/user feedback. Use when handing work off for review, plan confirmation, issue-thread interaction response, or approval. This is a healthy waiting path, not a synonym for done. If a human asks to take the task back, reassign to them and set `in_review`.
 - `blocked` — cannot proceed until something specific changes. Always name the blocker and who must act, and prefer `blockedByIssueIds` over free-text when another issue is the blocker. `parentId` alone does not imply a blocker.
 - `done` — work complete, no follow-up on this issue.
-- `cancelled` — intentionally abandoned, not to be resumed.
+- `cancelled` — intentionally abandoned, not to be resumed. An agent may cancel its own `blocked` issue even while blockers are open; regulated issues need a comment with `Annullato perché: <reason>` (at least 30 characters).
 
 ### Monitors and Watchers (say only what you actually scheduled)
 
@@ -311,10 +311,11 @@ The array **replaces** the current set on each update — send `[]` to clear. Is
 
 **Automatic wakes:**
 
-- `PAPERCLIP_WAKE_REASON=issue_blockers_resolved` — all `blockedBy` issues reached `done`; dependent's assignee is woken.
+- `PAPERCLIP_WAKE_REASON=issue_blockers_resolved` — every `blockedBy` issue is closed (`done` or `cancelled`); dependent's assignee is woken. Check `blockerOutcome` in the wake: `done` means all upstream work finished; `cancelled` or `mixed` means at least one blocker was **cancelled — its work was not done** (listed in `cancelledBlockerSummaries` with the `Annullato perché:` reason).
+- `PAPERCLIP_WAKE_REASON=issue_blocker_cancelled` — one of your `blockedBy` issues was just cancelled (outcome `cancelled`, with reason). The edge no longer holds you, but the work was not done.
 - `PAPERCLIP_WAKE_REASON=issue_children_completed` — all direct children reached a terminal state (`done`/`cancelled`); parent's assignee is woken.
 
-`cancelled` blockers do **not** count as resolved — remove or replace them explicitly before expecting `issue_blockers_resolved`.
+A `cancelled` blocker closes its edge (you do not need to remove it), but never treat it as completed work. On a `cancelled`/`mixed` outcome decide explicitly: proceed only if you no longer need that work; otherwise set a live replacement in `blockedByIssueIds`, or cancel/escalate your issue — and comment which and why.
 
 ## Requesting Board Approval
 

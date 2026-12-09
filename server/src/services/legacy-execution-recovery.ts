@@ -19,6 +19,7 @@ import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { logActivity } from "./activity-log.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { issueService } from "./issues.js";
+import { providerQuotaRunDidNoWork } from "./provider-quota-no-work.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
@@ -44,6 +45,7 @@ export const legacyReconciliationRunFields = {
 /** Error families describe availability, not whether earlier actions happened. */
 export function legacyExecutionNeedsReconciliation(
   run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson"> & Partial<Pick<Run, "scheduledRetryAttempt" | "scheduledRetryReason" | "contextSnapshot">>,
+  opts?: { quotaRefusalWithoutWork?: boolean },
 ): boolean {
   if (
     run.runtimeMode === "native" ||
@@ -81,6 +83,12 @@ export function legacyExecutionNeedsReconciliation(
   // that the bootstrap evidence proves never started. Keep unknown outcomes held.
   if ((run.errorCode === "workspace_git_scan_timeout" || run.errorCode === "workspace_git_scan_saturated") &&
       evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
+  // A quota refusal that provably happened before any provider work is
+  // availability, not an action outcome: the retry count must not turn it into
+  // a permanent reconciliation hold (AGE-8770). Unknown evidence stays held.
+  if (run.errorCode === "provider_quota" && (
+    (evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) || opts?.quotaRefusalWithoutWork === true
+  )) return false;
   if (executionFailureRetryCount(run) >= 2) return true;
   return !(
     evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false
@@ -123,7 +131,10 @@ async function hasUnsettledRunResources(db: Db, run: Run): Promise<boolean> {
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
   if (await hasUnrestoredRemoteWorkspace(db, run)) return true;
   if (isCleanShutdownInterruption(run)) return hasUnsettledRunResources(db, run);
-  return legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
+  const quotaRefusalWithoutWork = run.errorCode === "provider_quota" && legacyExecutionNeedsReconciliation(run)
+    && await providerQuotaRunDidNoWork(db, run);
+  return legacyExecutionNeedsReconciliation(run, { quotaRefusalWithoutWork })
+    && !(await isPreDispatchReviewWaitVerified(db, run))
     && !(await isPreDispatchExecutionWaitVerified(db, run))
     && !(await isPreDispatchCancellationVerified(db, run));
 }

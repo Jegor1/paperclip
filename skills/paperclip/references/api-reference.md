@@ -197,7 +197,13 @@ The response also includes `blockedBy` and `blocks` arrays showing first-class d
 }
 ```
 
-Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` still requires manual re-triage or relation cleanup.
+Blocker wake semantics: a blocker closes its edge when it reaches `done` (with workspace finalization) or `cancelled`. `issue_blockers_resolved` fires when every blocker is closed. A cancelled blocker's work was **not** completed, so the wake context always carries the outcome:
+
+- `blockerOutcome`: `done` (every closed blocker finished), `cancelled` (every closed blocker was cancelled) or `mixed`.
+- `cancelledBlockerIssueIds` and `cancelledBlockerSummaries` (`id`, `identifier`, `title`, `cancelledAt`, `cancellationReason` from the latest `Annullato perché:` comment, or `null`).
+- the run prompt's liveness block (`liveness state: blocker_cancelled`) states the outcome, the reason and the decision owed.
+
+Cancelling a blocker also sends an immediate `issue_blocker_cancelled` wake to each `blocked` dependent with an agent assignee (one per cancellation), with the same outcome fields; it is admitted even while other blockers are still open. The dependent's status is never changed automatically: its assignee decides whether to proceed without the work, set a replacement blocker, or cancel/escalate.
 
 ### Issue Update Response (`PATCH /api/issues/:issueId`)
 
@@ -243,7 +249,7 @@ Clients that need only a compact receipt can send `Prefer: return=minimal`. The 
 
 ### Blocker Diagnostics (`GET /api/issues/:issueId/diagnostics/blockers`)
 
-Use this read-only diagnostic when an issue appears stuck on dependencies, especially after an `issue_blockers_resolved` wake or when an issue looks blocked against a blocker that is already `done`.
+Use this read-only diagnostic when an issue appears stuck on dependencies, especially after an `issue_blockers_resolved` wake or when an issue looks blocked against a blocker that is already `done` or `cancelled`. Each blocker node reports `isDependencyReady` (closed: `done` and finalized, or `cancelled`) and `isCancelled`; a cancelled blocker also carries the flag `cancelled_blocker_in_set`, and `readiness.cancelledBlockerCount` counts them. The diagnosis says that a cancelled blocker no longer holds the issue but its work was not completed.
 
 Read `diagnosis` first. It is a deterministic, nullable explanation derived only from fields included in the response. The endpoint also returns bounded structured blocker rows with status, readiness, and anomaly flags:
 
