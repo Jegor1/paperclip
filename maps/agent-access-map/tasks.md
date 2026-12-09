@@ -339,7 +339,7 @@ Separate status/report acceptance, versioned start, follow-up, checkout/release 
 
 ### `transition-report-review`
 
-API: `present` — PATCH /api/issues/{id}; POST /api/issues/{id}/stalled-review-decision for board; native paperclip_finish/paperclip_block uses admitted PRP protocol, not a REST endpoint.
+API: `present` — PATCH /api/issues/{id}; POST /api/issues/{id}/stalled-review-decision for board; POST /api/issues/{id}/review-escalation/reroute (owner/admin board, or agent with issue-scoped grant `issue:reroute_escalated_review` managing the return assignee); native paperclip_finish/paperclip_block uses admitted PRP protocol, not a REST endpoint.
 
 Agent access: `partial` — authorized REST/call_api and CLI status updates; native actual PRP completion/block tools. finish_task/block_task/request_review declarations are excluded from production IMPLEMENTED_OPERATIONS.
 
