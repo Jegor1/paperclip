@@ -14240,6 +14240,19 @@ export function issueRoutes(
         updateFields.status !== existing.status &&
         updateFields.status !== "cancelled" &&
         (isBlocked || (isClosed && !isClosedIssueStatus(updateFields.status)));
+      // Cancelling a blocked issue bypasses the resume gate above, so only the
+      // assignee agent may do it; other agents must go through the assignee or board.
+      if (
+        req.actor.type === "agent" &&
+        isBlocked &&
+        updateFields.status === "cancelled" &&
+        existing.assigneeAgentId !== req.actor.agentId
+      ) {
+        throw forbidden(
+          "Only the assignee agent can cancel a blocked issue; ask the assignee or the board.",
+          { code: "cancel_blocked_not_assignee", issueId: existing.id },
+        );
+      }
       if (
         resumeRequested !== true &&
         req.actor.type === "agent" &&

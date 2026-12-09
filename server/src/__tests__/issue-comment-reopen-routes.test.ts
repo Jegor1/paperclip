@@ -1863,12 +1863,10 @@ describe("issue comment reopen routes", () => {
       });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      issue.id,
-      expect.objectContaining({ status: "cancelled" }),
-      expect.anything(),
-      expect.anything(),
-    );
+    expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+    const [updatedId, patch] = mockIssueService.update.mock.calls[0] as [string, Record<string, unknown>];
+    expect(updatedId).toBe(issue.id);
+    expect(patch.status).toBe("cancelled");
   });
 
   it("rejects cancelling a blocked issue by an agent that is not the assignee", async () => {
