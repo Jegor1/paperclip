@@ -299,7 +299,13 @@ export interface IssueBlockerDiagnosticIssueSummary {
 
 export interface IssueBlockerDiagnosticNode extends IssueBlockerDiagnosticIssueSummary {
   isUnresolved: boolean;
+  /**
+   * The blocker no longer holds the dependent: `done` (finalized) or
+   * `cancelled`. A cancelled blocker is closed but its work was not completed;
+   * see `isCancelled` and the `cancelled_blocker_in_set` flag.
+   */
   isDependencyReady: boolean;
+  isCancelled: boolean;
   isPendingFinalize: boolean;
   flags: IssueBlockerDiagnosticFlag[];
 }
@@ -309,6 +315,8 @@ export interface IssueBlockerDiagnosticsReadiness {
   isDependencyReady: boolean;
   unresolvedBlockerCount: number;
   pendingFinalizeBlockerCount: number;
+  /** Closed-by-cancellation blockers: not holding the dependent, work not completed. */
+  cancelledBlockerCount: number;
 }
 
 export interface IssueBlockerDiagnosticsResponse {

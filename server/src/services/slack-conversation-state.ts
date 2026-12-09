@@ -29,7 +29,7 @@ export function externalConversationStateSql() {
       and not exists (select 1 from agent_task_sessions session where session.company_id = c.company_id
         and session.task_key = c.issue_id::text and session.goal_status is not null and session.goal_status <> 'complete')
       and not exists (select 1 from issue_relations edge join issues blocker on blocker.id = edge.issue_id and blocker.company_id = edge.company_id
-        where edge.company_id = c.company_id and edge.related_issue_id = c.issue_id and edge.type = 'blocks' and blocker.status <> 'done')
+        where edge.company_id = c.company_id and edge.related_issue_id = c.issue_id and edge.type = 'blocks' and blocker.status not in ('done', 'cancelled'))
       then 'waiting' else 'active' end
     from chat_conversations c join chat_endpoints e on e.id = c.endpoint_id and e.company_id = c.company_id
     where c.company_id = "issues"."company_id" and c.issue_id = "issues"."id"

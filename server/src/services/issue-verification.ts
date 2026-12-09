@@ -806,7 +806,7 @@ export function assertCancelReason(issue: { originKind?: string | null; status: 
   const m = /Annullato\s+perch[éèe]\s*:\s*([\s\S]*)/i.exec(commentBody ?? "");
   if (!m) {
     throw unprocessable(
-      "Annullamento rifiutato: nel commento scrivi «Annullato perché: <motivo>» (almeno 30 caratteri). Chi aspetta questo task deve sapere perché il blocco resta.",
+      "Annullamento rifiutato: nel commento scrivi «Annullato perché: <motivo>» (almeno 30 caratteri). Chi aspetta questo task deve sapere perché il lavoro non è stato fatto.",
       { code: "annullamento_senza_motivo" },
     );
   }
