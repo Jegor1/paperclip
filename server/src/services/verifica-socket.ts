@@ -48,7 +48,9 @@ export function createVerificaSocketServer(writer: VerificaWriter): Server {
         if (bytes > MAX_BODY_BYTES) { sendJson(res, 413, { error: "richiesta_troppo_grande" }); return; }
         chunks.push(chunk);
       }
-      const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      let body: unknown;
+      try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+      catch { sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
       if (req.url === "/v1/insert") {
         if (!isInsertInput(body)) { sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
         sendJson(res, 200, { result: await writer.insert(body) });
