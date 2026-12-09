@@ -26,12 +26,21 @@ export function readIsolatedVerificaUrl(file: string, env: NodeJS.ProcessEnv = p
   }
 }
 
+/** The inherited socket must be reachable only by its owner: the agents' UID must get EACCES. */
+export function assertSocketIsolated(info: { mode: number; uid: number; isSocket(): boolean },
+  agentUid: number | null = null) {
+  if (!info.isSocket()) throw new Error("Il descrittore 3 non è un socket Unix");
+  if ((info.mode & 0o077) !== 0) throw new Error("Il socket crea-task deve avere permessi 0600 o più stretti");
+  if (agentUid !== null && info.uid === agentUid) throw new Error("Il socket crea-task non può appartenere all'utente degli agenti");
+}
+
 async function main() {
   const file = process.env.PAPERCLIP_CREA_TASK_DATABASE_URL_FILE?.trim();
   if (!file) throw new Error("PAPERCLIP_CREA_TASK_DATABASE_URL_FILE richiesto dal demone");
   if (process.env.LISTEN_PID !== String(process.pid) || process.env.LISTEN_FDS !== "1") {
     throw new Error("Il demone crea-task richiede un solo socket passato da systemd");
   }
+  assertSocketIsolated(fstatSync(3));
   const writer = createSqlVerificaWriter(createDb(readIsolatedVerificaUrl(file)));
   const server = createVerificaSocketServer(writer);
   server.listen({ fd: 3 });
