@@ -467,6 +467,16 @@ function isProviderQuotaRecovery(latestRun: LatestIssueRun) {
   );
 }
 
+/**
+ * AGE-8990: only a structured provider_quota signal may release a no-replay
+ * hold. An adapter_failed run whose text merely mentions a rate limit may have
+ * stopped mid-turn after side effects, so its outcome stays uncertain.
+ */
+function isStructuredProviderQuotaRun(latestRun: LatestIssueRun) {
+  return latestRun?.errorCode === "provider_quota" ||
+    readRecoveryRunErrorFamily(latestRun) === "provider_quota";
+}
+
 function resolveStrandedRecoveryCause(
   latestRun: LatestIssueRun,
   explicitCause?: StrandedRecoveryCause,
@@ -2120,6 +2130,67 @@ export function recoveryService(
         .then((rows) => rows[0] ?? null),
     ]);
     return Boolean(comment || attachment);
+  }
+
+  /**
+   * AGE-8990: a provider quota refusal is an availability wait. After repeated
+   * quota failures the legacy reconciliation rule also files a board hold,
+   * which then preempts the quota monitor forever. Release that hold to the
+   * system so the quota lane can schedule the next attempt with backoff.
+   * Holds that guard a workspace restore stay with the board.
+   */
+  async function releaseLegacyHoldForProviderQuota(input: {
+    companyId: string;
+    issueId: string;
+    runId: string;
+  }): Promise<number> {
+    const now = new Date();
+    const released = await db.update(issueRecoveryActions).set({
+      status: "resolved",
+      outcome: "handed_back",
+      ownerType: "system",
+      ownerAgentId: null,
+      ownerUserId: null,
+      wakePolicy: null,
+      monitorPolicy: null,
+      resolvedAt: now,
+      updatedAt: now,
+      resolutionNote: "Provider quota is an availability wait. Automatic retry with backoff resumes the task when the provider is available again.",
+      evidence: sql`(${issueRecoveryActions.evidence}
+        || jsonb_build_object('providerQuotaRelease', jsonb_build_object(
+          'runId', ${input.runId}::text,
+          'previousStatus', ${issueRecoveryActions.status},
+          'previousOwnerType', ${issueRecoveryActions.ownerType},
+          'releasedAt', ${now.toISOString()}::text)))
+        || case when ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+          then jsonb_build_object('automaticRecovery',
+            (${issueRecoveryActions.evidence}->'automaticRecovery') || '{"replay":"provider_quota_retry"}'::jsonb)
+          else '{}'::jsonb end`,
+    }).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId),
+      eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+      eq(issueRecoveryActions.fingerprint, `legacy-execution:${input.runId}`),
+      sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+        or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked')`,
+      sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' is null`,
+      sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null`,
+      sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
+    )).returning({ id: issueRecoveryActions.id });
+    for (const action of released) {
+      await logActivity(db, {
+        companyId: input.companyId,
+        actorType: "system",
+        actorId: "execution-recovery",
+        agentId: null,
+        runId: input.runId,
+        action: "issue.execution_recovery_released_for_provider_quota",
+        entityType: "issue",
+        entityId: input.issueId,
+        details: { recoveryActionId: action.id, sourceRunId: input.runId },
+      });
+    }
+    return released.length;
   }
 
   async function enqueueStrandedIssueRecovery(input: {
@@ -5114,6 +5185,22 @@ export function recoveryService(
       // AGE-8770: the legacy hold of the latest run itself is the one blocker the
       // assigned, invokable agent may take over below. If that does not happen,
       // the issue stays held exactly as before (skip right after the takeover).
+      // AGE-8990: a structured provider quota refusal is an availability wait.
+      // A legacy board hold filed for it would preempt the quota resume lane
+      // forever, so it is released to the system before the hold check.
+      if (
+        issue.status !== "in_review" &&
+        latestRun &&
+        latestRun.agentId === agentId &&
+        isUnsuccessfulTerminalIssueRun(latestRun) &&
+        isStructuredProviderQuotaRun(latestRun)
+      ) {
+        await releaseLegacyHoldForProviderQuota({
+          companyId: issue.companyId,
+          issueId: issue.id,
+          runId: latestRun.id,
+        });
+      }
       let heldByOwnLegacyHold = false;
       if (issue.status === "todo" || (latestRun && latestRun.status !== "succeeded")) {
         const blocker = await getExecutionBlocker(db, issue.companyId, issue.id);
@@ -5398,7 +5485,11 @@ export function recoveryService(
               eq(heartbeatRuns.id, executionRecoverySource.id),
             ),
           );
-        if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
+        // AGE-8990: a structured quota refusal is handled by the quota lane below.
+        const quotaWait = issue.status !== "in_review" &&
+          source?.id === latestRun?.id &&
+          isStructuredProviderQuotaRun(latestRun);
+        if (source && !quotaWait && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
           // AGE-7221: escalation counts only a hold this pass persisted. A hold
           // already settled for this run is left alone: rewriting the run would
           // re-notify its status without creating a path, and the uncertain
