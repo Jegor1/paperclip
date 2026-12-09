@@ -72,6 +72,7 @@ import { deliverExecutionStatuses } from "./services/execution-status-delivery.j
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
 import type { Db } from "@paperclipai/db";
 import { startLostInteractionRecovery } from "./services/recovery/lost-interaction-deadline.js";
+import { reconcileStaleInteractions } from "./services/recovery/stale-interaction-escalation.js";
 import { reconcileLostInteractionWakes, earliestLostInteractionDeadline } from "./services/recovery/lost-interaction-wakes.js";
 import { reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "./services/execution-control-reconciliation.js";
@@ -272,6 +273,31 @@ async function runLostInteractionWakeReconciliation(db: Db, heartbeat: ReturnTyp
     logger.warn(lost, `${where} lost interaction wake recovery acted on pending review interactions`);
   }
   return lost;
+}
+
+async function runStaleInteractionEscalation(db: Db, heartbeat: ReturnType<typeof heartbeatService>) {
+  const stale = await reconcileStaleInteractions(db, (input) =>
+    heartbeat.wakeup(input.agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "interaction_pending",
+      payload: { issueId: input.issueId, interactionId: input.interactionId, interactionKind: input.interactionKind, mutation: "interaction" },
+      idempotencyKey: input.idempotencyKey,
+      requestedByActorType: "system",
+      requestedByActorId: "stale_interaction_escalation",
+      contextSnapshot: {
+        issueId: input.issueId,
+        taskId: input.issueId,
+        interactionId: input.interactionId,
+        interactionKind: input.interactionKind,
+        wakeReason: "interaction_pending",
+        source: `recovery.stale_interaction.level_${input.level}`,
+      },
+    }));
+  if (stale.escalated > 0 || stale.failed > 0) {
+    logger.warn(stale, "stale interaction escalation moved pending questions to the fallback reviewer");
+  }
+  return stale;
 }
 
 async function endDatabaseClient(client: unknown, timeoutSeconds: number): Promise<void> {
@@ -1816,6 +1842,12 @@ async function startServerWithDatabaseTeardown(
           run: () => runLostInteractionWakeReconciliation(db, heartbeat, "deadline"),
           restoreDeadline: (onlyAfter) => earliestLostInteractionDeadline(db, onlyAfter),
         });
+        // AGE-9189: domande aperte da oltre 3 giorni passano al revisore di riserva (controllo orario, leggero).
+        const staleTimer = setInterval(() => {
+          void runStaleInteractionEscalation(db, heartbeat).catch((err: unknown) => logger.error({ err }, "stale interaction escalation failed"));
+        }, 60 * 60 * 1000);
+        staleTimer.unref?.();
+        void runStaleInteractionEscalation(db, heartbeat).catch((err: unknown) => logger.error({ err }, "startup stale interaction escalation failed"));
         if (
           promotion.promoted > 0 ||
           reconciled.assignmentDispatched > 0 ||
