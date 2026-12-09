@@ -101,7 +101,14 @@ export function describeIssueBlockerCancelledWake(
     },
     ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
   );
-  if (enriched) return { ...enriched, state: ISSUE_BLOCKER_CANCELLED_WAKE_MUTATION };
+  if (enriched) {
+    // Same promise as the fallback below: this wake carries no human comment.
+    return {
+      ...enriched,
+      state: ISSUE_BLOCKER_CANCELLED_WAKE_MUTATION,
+      instruction: `${enriched.instruction} This wake has no human comment to answer.`,
+    };
+  }
   const summaries = Array.isArray(context.unresolvedBlockerSummaries)
     ? (context.unresolvedBlockerSummaries as Array<Record<string, unknown>>)
     : [];

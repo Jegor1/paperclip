@@ -5935,7 +5935,10 @@ export function recoveryService(
         // dependency wake owns its next dispatch; generic recovery must not
         // create a wake while that dependency is unresolved.
         const readiness = await issuesSvc.getDependencyReadiness(issue.id);
-        if (!readiness.isDependencyReady) {
+        // A cancelled blocker closes the edge but its work was not done: the
+        // explicit «blocco annullato» wake owns the dispatch, never a generic
+        // recovery wake that would present the dependency as met (AGE-9022).
+        if (!readiness.isDependencyReady || readiness.cancelledBlockerIssueIds.length > 0) {
           result.skipped += 1;
           continue;
         }
