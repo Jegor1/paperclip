@@ -120,7 +120,8 @@ describeDb("AGE-8990 provider quota resume past a legacy board hold", () => {
       expect(first.providerQuotaMonitored).toBe(1);
       const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
       expect(issue!.monitorNextCheckAt).toBeTruthy();
-      expect(issue!.monitorNextCheckAt!.getTime()).toBeGreaterThan(before + 30 * 60 * 1000);
+      // First quota failure: develop's (#77) backoff is 5 min, the stated date is not a clock reset.
+      expect(issue!.monitorNextCheckAt!.getTime()).toBeGreaterThan(before + 4 * 60 * 1000);
       expect(issue!.executionPolicy).toMatchObject({ monitor: { externalRef: runId } });
       const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.fingerprint, `legacy-execution:${runId}`));
       expect(hold).toMatchObject({ status: "resolved", outcome: "handed_back" });
@@ -133,9 +134,11 @@ describeDb("AGE-8990 provider quota resume past a legacy board hold", () => {
       // The quota returns: the due monitor wakes the assignee.
       const tick = await heartbeat.tickIssueMonitors(new Date(issue!.monitorNextCheckAt!.getTime() + 1_000));
       expect(tick).toMatchObject({ triggered: 1, skipped: 0 });
-      const successors = (await issueRuns(f.issueId)).filter((run) => run.id !== runId);
-      expect(successors).toHaveLength(1);
-      expect(successors[0]!.agentId).toBe(f.agentId);
+      // The agent's only slot is busy, so the due monitor lands as a wake request
+      // for the assignee (develop's #77 dispatch path), not yet as a run.
+      const wakes = await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.agentId, f.agentId), eq(agentWakeupRequests.reason, "issue_monitor_due")));
+      expect(wakes).toHaveLength(1);
     });
 
     it("keeps a board reconciliation decision when a quota run is swept", async () => {
