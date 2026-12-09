@@ -15,7 +15,8 @@ import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
-import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
+import { hasWorkspaceRestoreFailure, isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
+import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
 import { pendingExternalConversationSettlement, settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import {
@@ -602,6 +603,17 @@ const CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE =
 const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
+
+// AGE-8990: legacy runs stopped together with their process are handed to the
+// assignee for one reconciliation turn instead of waiting on the board forever.
+const LEGACY_ASSIGNEE_RECONCILIATION_ERROR_CODES = new Set([
+  "orphaned_running_run",
+  "server_shutdown_interrupted",
+  "process_lost",
+]);
+const LEGACY_ASSIGNEE_RECONCILIATION_REASON = "issue_execution_reconciliation_needed";
+const LEGACY_ASSIGNEE_RECONCILIATION_WINDOW_MS = 24 * 60 * 60 * 1000;
+const LEGACY_ASSIGNEE_RECONCILIATION_MAX_PER_WINDOW = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
@@ -2115,6 +2127,226 @@ export function recoveryService(
     return Boolean(comment || attachment);
   }
 
+  /**
+   * AGE-8990: a legacy run stopped with its process (shutdown/orphan) has no
+   * successor and nobody else will ever reconcile it. Hand the no-replay hold
+   * to the assignee and admit one fresh reconciliation turn: the agent checks
+   * what the stopped run already did, then continues. The old provider run is
+   * never replayed (no retryOfRunId). Anything else stays with the board.
+   */
+  function isAssigneeReconcilableLegacyInterruption(
+    source: Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "status" | "errorCode" | "resultJson">,
+  ) {
+    return source.runtimeMode === "legacy" &&
+      source.status === "interrupted" &&
+      LEGACY_ASSIGNEE_RECONCILIATION_ERROR_CODES.has(source.errorCode ?? "") &&
+      !hasWorkspaceRestoreFailure(source.resultJson) &&
+      !hasRequiredWorkspaceRecovery(source.resultJson);
+  }
+
+  async function handLegacyExecutionToAssignee(input: {
+    companyId: string;
+    issueId: string;
+    source: typeof heartbeatRuns.$inferSelect;
+    agentId: string;
+  }): Promise<
+    | { outcome: "queued"; run: typeof heartbeatRuns.$inferSelect }
+    | { outcome: "already_handed" | "not_eligible" | "budget_spent" | "wake_not_admitted" }
+  > {
+    const { companyId, issueId, source, agentId } = input;
+    if (source.agentId !== agentId || !isAssigneeReconcilableLegacyInterruption(source)) {
+      return { outcome: "not_eligible" };
+    }
+    const fingerprint = `legacy-execution:${source.id}`;
+    const claim = await db.transaction(async (tx) => {
+      const [issue] = await tx.select().from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+      if (
+        !issue ||
+        issue.assigneeAgentId !== agentId ||
+        !["todo", "in_progress"].includes(issue.status) ||
+        (issue.executionRunId && issue.executionRunId !== source.id) ||
+        (issue.checkoutRunId && issue.checkoutRunId !== source.id)
+      ) return { outcome: "not_eligible" as const };
+      const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+        sql`${heartbeatRuns.id} <> ${source.id}`,
+        gte(heartbeatRuns.createdAt, source.createdAt),
+      )).limit(1);
+      if (newer) return { outcome: "not_eligible" as const };
+      const [hold] = await tx.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+        eq(issueRecoveryActions.fingerprint, fingerprint),
+      )).orderBy(desc(issueRecoveryActions.createdAt)).limit(1).for("update");
+      if (!hold) return { outcome: "not_eligible" as const };
+      // A recorded reconciliation decision already settled this execution:
+      // never hand it over again.
+      if (hold.evidence.executionReconciliation) return { outcome: "not_eligible" as const };
+      const previous = parseObject(hold.evidence.assigneeReconciliation);
+      if (previous.runId === source.id && previous.state === "admitted") {
+        return { outcome: "already_handed" as const };
+      }
+      if (previous.runId !== source.id) {
+        const since = new Date(Date.now() - LEGACY_ASSIGNEE_RECONCILIATION_WINDOW_MS);
+        const [{ count: recent } = { count: 0 }] = await tx.select({ count: sql<number>`count(*)::int` })
+          .from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, issueId),
+            eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+            sql`${issueRecoveryActions.evidence}->'assigneeReconciliation'->>'state' = 'admitted'`,
+            gte(issueRecoveryActions.updatedAt, since),
+          ));
+        if (recent >= LEGACY_ASSIGNEE_RECONCILIATION_MAX_PER_WINDOW) return { outcome: "budget_spent" as const };
+      }
+      const now = new Date();
+      await tx.update(issueRecoveryActions).set({
+        status: "resolved",
+        outcome: "handed_back",
+        ownerType: "agent",
+        ownerAgentId: agentId,
+        ownerUserId: null,
+        returnOwnerAgentId: agentId,
+        wakePolicy: null,
+        monitorPolicy: null,
+        resolvedAt: hold.resolvedAt ?? now,
+        updatedAt: now,
+        resolutionNote: "Handed to the assignee for reconciliation. The interrupted run is not replayed.",
+        nextAction: "The assignee checks what the interrupted run already did before continuing.",
+        evidence: {
+          ...hold.evidence,
+          ...(parseObject(hold.evidence.automaticRecovery).replay === "blocked"
+            ? { automaticRecovery: { ...parseObject(hold.evidence.automaticRecovery), replay: "assignee_reconciliation" } }
+            : {}),
+          assigneeReconciliation: {
+            policy: "assignee_reconciliation_v1",
+            runId: source.id,
+            agentId,
+            state: "pending",
+            previousStatus: hold.status,
+            previousOutcome: hold.outcome,
+            previousOwnerType: hold.ownerType,
+            handedOffAt: now.toISOString(),
+          },
+        },
+      }).where(eq(issueRecoveryActions.id, hold.id));
+      return { outcome: "claimed" as const, holdId: hold.id };
+    });
+    if (claim.outcome !== "claimed") return claim;
+
+    const reconciliationContext = {
+      sourceRunId: source.id,
+      originalFailureCode: source.errorCode,
+      recoveryActionId: claim.holdId,
+      instructions:
+        "The previous run on this task was interrupted when its process stopped. Its last actions may or may not have completed. " +
+        "Before continuing, check the real state (repository, branches, pull requests, comments, documents) and do not repeat actions that already happened.",
+    };
+    const queued = await deps.enqueueWakeup(agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: LEGACY_ASSIGNEE_RECONCILIATION_REASON,
+      idempotencyKey: `legacy-assignee-reconciliation:${source.id}`,
+      issueStateGuard: { statuses: ["todo", "in_progress"], assigneeAgentId: agentId },
+      payload: withRecoveryContext(
+        { issueId, legacyExecutionReconciliation: reconciliationContext },
+        "normal_model",
+      ),
+      requestedByActorType: "system",
+      requestedByActorId: "execution-recovery",
+      contextSnapshot: withRecoveryContext(
+        {
+          issueId,
+          taskId: issueId,
+          wakeReason: LEGACY_ASSIGNEE_RECONCILIATION_REASON,
+          source: "recovery.legacy_assignee_reconciliation",
+          legacyExecutionReconciliation: reconciliationContext,
+        },
+        "normal_model",
+      ),
+    });
+    if (!queued) return { outcome: "wake_not_admitted" };
+    await db.update(issueRecoveryActions).set({
+      evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{assigneeReconciliation}',
+        (${issueRecoveryActions.evidence}->'assigneeReconciliation') || ${JSON.stringify({ state: "admitted", wakeRunId: queued.id })}::jsonb)`,
+      updatedAt: new Date(),
+    }).where(eq(issueRecoveryActions.id, claim.holdId));
+    await logActivity(db, {
+      companyId,
+      actorType: "system",
+      actorId: "execution-recovery",
+      agentId: null,
+      runId: source.id,
+      action: "issue.execution_recovery_handed_to_assignee",
+      entityType: "issue",
+      entityId: issueId,
+      details: { recoveryActionId: claim.holdId, sourceRunId: source.id, wakeRunId: queued.id, assigneeAgentId: agentId },
+    });
+    return { outcome: "queued", run: queued };
+  }
+
+  /**
+   * AGE-8990: a provider quota refusal is an availability wait. After repeated
+   * quota failures the legacy reconciliation rule also files a board hold,
+   * which then preempts the quota monitor forever. Release that hold to the
+   * system so the quota lane can schedule the next attempt with backoff.
+   * Holds that guard a workspace restore stay with the board.
+   */
+  async function releaseLegacyHoldForProviderQuota(input: {
+    companyId: string;
+    issueId: string;
+    runId: string;
+  }): Promise<number> {
+    const now = new Date();
+    const released = await db.update(issueRecoveryActions).set({
+      status: "resolved",
+      outcome: "handed_back",
+      ownerType: "system",
+      ownerAgentId: null,
+      ownerUserId: null,
+      wakePolicy: null,
+      monitorPolicy: null,
+      resolvedAt: now,
+      updatedAt: now,
+      resolutionNote: "Provider quota is an availability wait. Automatic retry with backoff resumes the task when the provider is available again.",
+      evidence: sql`(${issueRecoveryActions.evidence}
+        || jsonb_build_object('providerQuotaRelease', jsonb_build_object(
+          'runId', ${input.runId}::text,
+          'previousStatus', ${issueRecoveryActions.status},
+          'previousOwnerType', ${issueRecoveryActions.ownerType},
+          'releasedAt', ${now.toISOString()}::text)))
+        || case when ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+          then jsonb_build_object('automaticRecovery',
+            (${issueRecoveryActions.evidence}->'automaticRecovery') || '{"replay":"provider_quota_retry"}'::jsonb)
+          else '{}'::jsonb end`,
+    }).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId),
+      eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+      eq(issueRecoveryActions.fingerprint, `legacy-execution:${input.runId}`),
+      sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+        or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked')`,
+      sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' is null`,
+      sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null`,
+    )).returning({ id: issueRecoveryActions.id });
+    for (const action of released) {
+      await logActivity(db, {
+        companyId: input.companyId,
+        actorType: "system",
+        actorId: "execution-recovery",
+        agentId: null,
+        runId: input.runId,
+        action: "issue.execution_recovery_released_for_provider_quota",
+        entityType: "issue",
+        entityId: input.issueId,
+        details: { recoveryActionId: action.id, sourceRunId: input.runId },
+      });
+    }
+    return released.length;
+  }
+
   async function enqueueStrandedIssueRecovery(input: {
     issueId: string;
     agentId: string;
@@ -2163,7 +2395,14 @@ export function recoveryService(
             run: predecessor,
             status: predecessor.status,
           });
-          return null;
+          if (input.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON) return null;
+          const handed = await handLegacyExecutionToAssignee({
+            companyId: predecessor.companyId,
+            issueId: input.issueId,
+            source: predecessor,
+            agentId: input.agentId,
+          });
+          return handed.outcome === "queued" ? handed.run : null;
         }
         if (deps.scheduleRecoveryRetry) {
           const retry = await deps.scheduleRecoveryRetry(predecessor.id);
@@ -4615,6 +4854,98 @@ export function recoveryService(
     };
   }
 
+  /**
+   * AGE-8990: a todo issue cannot carry an issue monitor, so a quota refusal
+   * on todo used to stall forever. Schedule one deferred retry run per issue
+   * at the provider reset time (or the default backoff). The scheduled-retry
+   * promoter starts it when due; another refusal schedules the next one.
+   */
+  async function scheduleProviderQuotaRetryRun(input: {
+    issue: RecoveryIssue;
+    latestRun: NonNullable<LatestIssueRun>;
+    retryAt: Date;
+  }): Promise<{ created: boolean; run: typeof heartbeatRuns.$inferSelect } | null> {
+    const agentId = input.latestRun.agentId;
+    if (input.issue.status !== "todo" || input.issue.assigneeAgentId !== agentId) return null;
+    return db.transaction(async (tx) => {
+      const [locked] = await tx.select({ id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
+        .from(issues)
+        .where(and(eq(issues.companyId, input.issue.companyId), eq(issues.id, input.issue.id)))
+        .for("update");
+      if (!locked || locked.status !== "todo" || locked.assigneeAgentId !== agentId) return null;
+      const [existing] = await tx.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, input.issue.companyId),
+        eq(heartbeatRuns.agentId, agentId),
+        eq(heartbeatRuns.status, "scheduled_retry"),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issue.id}`,
+      )).limit(1);
+      if (existing) return { created: false, run: existing };
+      const now = new Date();
+      const retryAtIso = input.retryAt.toISOString();
+      const [wakeup] = await tx.insert(agentWakeupRequests).values({
+        companyId: input.issue.companyId,
+        agentId,
+        source: "automation",
+        triggerDetail: "system",
+        reason: "provider_quota_recovery",
+        payload: withRecoveryContext({
+          issueId: input.issue.id,
+          retryOfRunId: input.latestRun.id,
+          retryReason: "provider_quota_recovery",
+          providerQuotaRetryNotBefore: retryAtIso,
+        }, "normal_model"),
+        status: "queued",
+        requestedByActorType: "system",
+        requestedByActorId: null,
+        idempotencyKey: `provider_quota_recovery:${input.issue.id}:${retryAtIso}`,
+        updatedAt: now,
+      }).onConflictDoNothing().returning();
+      if (!wakeup) return null;
+      const [run] = await tx.insert(heartbeatRuns).values({
+        companyId: input.issue.companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: input.issue.id,
+        invocationSource: "automation",
+        triggerDetail: "system",
+        status: "scheduled_retry",
+        wakeupRequestId: wakeup.id,
+        retryOfRunId: input.latestRun.id,
+        scheduledRetryAt: input.retryAt,
+        scheduledRetryAttempt: 1,
+        scheduledRetryReason: "provider_quota_recovery",
+        contextSnapshot: withRecoveryContext({
+          issueId: input.issue.id,
+          taskId: input.issue.id,
+          wakeReason: "provider_quota_recovery",
+          retryReason: "provider_quota_recovery",
+          providerQuotaRetryNotBefore: retryAtIso,
+        }, "normal_model"),
+        updatedAt: now,
+      }).returning();
+      await tx.update(agentWakeupRequests).set({ runId: run!.id, updatedAt: now })
+        .where(eq(agentWakeupRequests.id, wakeup.id));
+      await logActivity(tx as unknown as Db, {
+        companyId: input.issue.companyId,
+        actorType: "system",
+        actorId: "recovery",
+        agentId: null,
+        runId: input.latestRun.id,
+        action: "issue.provider_quota_retry_scheduled",
+        entityType: "issue",
+        entityId: input.issue.id,
+        details: {
+          identifier: input.issue.identifier,
+          source: "recovery.provider_quota",
+          latestRunId: input.latestRun.id,
+          scheduledRunId: run!.id,
+          retryAt: retryAtIso,
+        },
+      });
+      return { created: true, run: run! };
+    });
+  }
+
   async function scheduleProviderQuotaRecoveryMonitor(input: {
     issue: RecoveryIssue;
     latestRun: NonNullable<LatestIssueRun>;
@@ -4912,6 +5243,45 @@ export function recoveryService(
       // failure, in a loop. Deferred wakes and comments stay saved and are
       // delivered once the hold clears. The read is skipped for issues whose
       // latest run succeeded and are not todo: no lane below retries those.
+      // AGE-8990: before the hold blocks this issue, hand recoverable legacy
+      // holds to their owner. A quota refusal goes back to the quota lane; a
+      // run stopped with its process goes to the assignee for reconciliation.
+      if (
+        issue.status !== "in_review" &&
+        latestRun &&
+        latestRun.agentId === agentId &&
+        isUnsuccessfulTerminalIssueRun(latestRun)
+      ) {
+        if (isProviderQuotaRecovery(latestRun)) {
+          await releaseLegacyHoldForProviderQuota({
+            companyId: issue.companyId,
+            issueId: issue.id,
+            runId: latestRun.id,
+          });
+        } else if (latestRun.status === "interrupted") {
+          const [source] = await db.select(legacyReconciliationRunFields).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, issue.companyId),
+            eq(heartbeatRuns.id, latestRun.id),
+          ));
+          if (
+            source &&
+            isAssigneeReconcilableLegacyInterruption(source) &&
+            await hasLegacyExecutionHold(issue.companyId, issue.id, source.id)
+          ) {
+            const handed = await handLegacyExecutionToAssignee({
+              companyId: issue.companyId,
+              issueId: issue.id,
+              source,
+              agentId,
+            });
+            if (handed.outcome === "queued") {
+              result.continuationRequeued += 1;
+              result.issueIds.push(issue.id);
+              continue;
+            }
+          }
+        }
+      }
       if ((issue.status === "todo" || (latestRun && latestRun.status !== "succeeded"))
         && await getExecutionBlocker(db, issue.companyId, issue.id)) {
         result.skipped += 1;
@@ -5115,13 +5485,30 @@ export function recoveryService(
               eq(heartbeatRuns.id, executionRecoverySource.id),
             ),
           );
-        if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
+        // AGE-8990: a quota refusal is handled by the quota lane below.
+        const quotaWait = issue.status !== "in_review" &&
+          source?.id === latestRun?.id &&
+          isProviderQuotaRecovery(latestRun);
+        if (source && !quotaWait && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
+          const handToAssignee = async () => {
+            if (issue.status === "in_review" || !isAssigneeReconcilableLegacyInterruption(source)) return false;
+            const handed = await handLegacyExecutionToAssignee({
+              companyId: issue.companyId,
+              issueId: issue.id,
+              source,
+              agentId,
+            });
+            if (handed.outcome !== "queued") return false;
+            result.continuationRequeued += 1;
+            result.issueIds.push(issue.id);
+            return true;
+          };
           // AGE-7221: escalation counts only a hold this pass persisted. A hold
-          // already settled for this run is left alone: rewriting the run would
-          // re-notify its status without creating a path, and the uncertain
-          // provider outcome must never be replayed from here.
+          // already settled for this run is never replayed from here; a run
+          // stopped with its process is handed to the assignee instead
+          // (AGE-8990), at most once per run.
           if (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id)) {
-            recordSkip("legacy_execution_hold");
+            if (!(await handToAssignee())) recordSkip("legacy_execution_hold");
             continue;
           }
           const terminalized = await terminalizeLegacyExecution({
@@ -5134,6 +5521,7 @@ export function recoveryService(
             terminalized &&
             (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id))
           ) {
+            if (await handToAssignee()) continue;
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {
@@ -5269,7 +5657,22 @@ export function recoveryService(
             result.issueIds.push(issue.id);
             continue;
           }
-          recordSkip("provider_quota_monitor_not_scheduled");
+          const scheduledRetry = await scheduleProviderQuotaRetryRun({
+            issue,
+            latestRun,
+            retryAt: adapterFailureClassification.retryAt,
+          });
+          if (scheduledRetry?.created) {
+            latestRun = await persistAdapterFailureRecoveryClassification(
+              issue,
+              latestRun,
+              adapterFailureClassification,
+            );
+            result.providerQuotaMonitored += 1;
+            result.issueIds.push(issue.id);
+            continue;
+          }
+          recordSkip(scheduledRetry ? "provider_quota_retry_scheduled" : "provider_quota_monitor_not_scheduled");
           continue;
         } else {
           const updated = await escalateStrandedAssignedIssue({

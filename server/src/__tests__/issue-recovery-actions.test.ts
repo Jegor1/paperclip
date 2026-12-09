@@ -1244,24 +1244,33 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       });
     }
 
-    it("creates one durable board action on the first pass and does not rewrite or recount on the second", async () => {
+    it("AGE-8990 hands the legacy hold to the assignee with one reconciliation wake and no replay, once across passes", async () => {
       const { companyId, coderId, sourceIssueId } = await seedCompany();
       const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
-      const enqueueWakeup = vi.fn(async () => null);
+      const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
       const recovery = recoveryService(db, { enqueueWakeup });
 
-      const first = await recovery.reconcileStrandedAssignedIssues();
-      expect(first.escalated).toBe(1);
+      await recovery.reconcileStrandedAssignedIssues();
       const actions = await db.select().from(issueRecoveryActions);
-      expect(actions).toEqual([expect.objectContaining({ ownerType: "board", fingerprint: `legacy-execution:${runId}` })]);
+      expect(actions).toEqual([expect.objectContaining({
+        ownerType: "agent",
+        ownerAgentId: coderId,
+        fingerprint: `legacy-execution:${runId}`,
+      })]);
+      expect(actions[0]!.evidence.assigneeReconciliation).toMatchObject({ runId, state: "admitted" });
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      const [agentId, wake] = enqueueWakeup.mock.calls[0] as unknown as [string, Record<string, unknown>];
+      expect(agentId).toBe(coderId);
+      expect(wake).toMatchObject({ reason: "issue_execution_reconciliation_needed" });
+      expect(wake).not.toHaveProperty("retryOfRunId");
+      expect((wake.contextSnapshot as Record<string, unknown>).retryOfRunId).toBeUndefined();
       const [runAfterFirst] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
 
-      const second = await recovery.reconcileStrandedAssignedIssues();
-      expect(second.escalated).toBe(0);
+      await recovery.reconcileStrandedAssignedIssues();
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
       expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
       const [runAfterSecond] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(runAfterSecond?.executionStatusDeliveryId).toBe(runAfterFirst?.executionStatusDeliveryId);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
     });
 
     it("does not count escalation nor rewrite the run when the hold is already resolved with a reconciliation decision", async () => {
@@ -1286,21 +1295,26 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       expect(enqueueWakeup).not.toHaveBeenCalled();
     });
 
-    it("never replays a provider run with an unknown outcome held without replay", async () => {
+    it("AGE-8990 never replays a provider run with an unknown outcome: the assignee reconciles it instead", async () => {
       const { companyId, coderId, sourceIssueId } = await seedCompany();
       const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
       await seedResolvedHold(companyId, sourceIssueId, runId, {
         runId,
         automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown" },
       });
-      const enqueueWakeup = vi.fn(async () => null);
+      const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
       const recovery = recoveryService(db, { enqueueWakeup });
 
-      const result = await recovery.reconcileStrandedAssignedIssues();
+      await recovery.reconcileStrandedAssignedIssues();
+      await recovery.reconcileStrandedAssignedIssues();
 
-      expect(result.escalated).toBe(0);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
-      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      const [, wake] = enqueueWakeup.mock.calls[0] as unknown as [string, Record<string, unknown>];
+      expect(wake).toMatchObject({ reason: "issue_execution_reconciliation_needed" });
+      expect(wake).not.toHaveProperty("retryOfRunId");
+      const actions = await db.select().from(issueRecoveryActions);
+      expect(actions).toHaveLength(1);
+      expect(actions[0]!.evidence.automaticRecovery).toMatchObject({ replay: "assignee_reconciliation", actionOutcome: "unknown" });
     });
 
     it("leaves an issue with an open blocker untouched", async () => {
@@ -1397,7 +1411,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
-  it("skips provider-quota monitor scheduling for todo issues without aborting reconciliation", async () => {
+  it("AGE-8990 schedules a provider-quota backoff retry for todo issues instead of an issue monitor", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     await db.update(issues).set({ status: "todo" }).where(eq(issues.id, sourceIssueId));
     const runId = randomUUID();
@@ -1419,17 +1433,28 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
     const result = await recovery.reconcileStrandedAssignedIssues();
 
-    expect(result).toMatchObject({ providerQuotaMonitored: 0, skipped: 1 });
+    expect(result).toMatchObject({ providerQuotaMonitored: 1 });
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
     expect(updatedIssue).toMatchObject({
       status: "todo",
       assigneeAgentId: coderId,
       monitorNextCheckAt: null,
     });
+    const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.status, "scheduled_retry"));
+    expect(retries).toEqual([expect.objectContaining({
+      agentId: coderId,
+      retryOfRunId: runId,
+      scheduledRetryReason: "provider_quota_recovery",
+    })]);
+    expect(retries[0]!.scheduledRetryAt).toBeInstanceOf(Date);
     const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    expect(updatedRun?.errorCode).toBe("adapter_failed");
+    expect(updatedRun?.errorCode).toBe("provider_quota");
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
     expect(enqueueWakeup).not.toHaveBeenCalled();
+
+    const second = await recovery.reconcileStrandedAssignedIssues();
+    expect(second.providerQuotaMonitored).toBe(0);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.status, "scheduled_retry"))).toHaveLength(1);
   });
 
   it("does not create takeover recovery when a quota monitor cannot be scheduled", async () => {

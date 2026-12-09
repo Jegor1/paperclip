@@ -51,7 +51,9 @@ import { conflict, HttpError, notFound } from "../../errors.js";
 import { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON } from "./run-state.js";
 import { parseObject } from "../../adapters/utils.js";
 import {
+  isLegacyProviderQuotaWait,
   legacyExecutionNeedsReconciliationWithEvidence,
+  legacyProviderQuotaWaitNeedsReconciliation,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
 import { logger } from "../../middleware/logger.js";
@@ -751,7 +753,12 @@ export function createHeartbeatScheduling(
             "Native execution recovery owns this provider failure; a quota monitor cannot start a replacement.",
           );
         }
-        if (await legacyExecutionNeedsReconciliationWithEvidence(db, sourceRun)) {
+        // AGE-8990: a quota refusal keeps retrying with backoff; only an
+        // unrestored workspace hands the legacy run to an operator.
+        const needsReconciliation = isLegacyProviderQuotaWait(sourceRun)
+          ? await legacyProviderQuotaWaitNeedsReconciliation(db, sourceRun)
+          : await legacyExecutionNeedsReconciliationWithEvidence(db, sourceRun);
+        if (needsReconciliation) {
           await terminalizeLegacyExecution({
             db,
             run: sourceRun,

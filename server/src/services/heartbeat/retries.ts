@@ -10,7 +10,11 @@ import {
   CONVERSATION_CONTINUATION_POLICY,
   hasConversationContinuationPolicy,
 } from "../conversation-continuation.js";
-import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import {
+  isLegacyProviderQuotaWait,
+  legacyExecutionNeedsReconciliationWithEvidence,
+  legacyProviderQuotaWaitNeedsReconciliation,
+} from "../legacy-execution-recovery.js";
 import {
   executionFailureRetryCount,
   executionRetryAttemptCount,
@@ -511,7 +515,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    if (await legacyExecutionNeedsReconciliationWithEvidence(db, run)) {
+    // AGE-8990: a provider quota refusal is an availability wait. The quota
+    // lane keeps retrying with backoff unless a workspace still needs restore.
+    if (isLegacyProviderQuotaWait(run)
+      ? await legacyProviderQuotaWaitNeedsReconciliation(db, run)
+      : await legacyExecutionNeedsReconciliationWithEvidence(db, run)) {
       return {
         outcome: "not_scheduled" as const,
         reason:

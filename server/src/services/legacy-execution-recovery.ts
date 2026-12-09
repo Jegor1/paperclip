@@ -92,6 +92,22 @@ export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run
       && !(await isPreDispatchExecutionWaitVerified(db, run)));
 }
 
+/**
+ * AGE-8990: a legacy run refused by provider quota is an availability wait.
+ * The quota lane retries it with backoff as a conversation continuation, so
+ * only an unrestored workspace still needs an operator before the next attempt.
+ */
+export function isLegacyProviderQuotaWait(run: Pick<Run, "runtimeMode" | "errorCode" | "resultJson">): boolean {
+  if (run.runtimeMode === "native") return false;
+  return run.errorCode === "provider_quota" || run.resultJson?.errorFamily === "provider_quota";
+}
+
+export async function legacyProviderQuotaWaitNeedsReconciliation(db: Db, run: Run): Promise<boolean> {
+  return run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" ||
+    hasRequiredWorkspaceRecovery(run.resultJson) ||
+    await hasUnrestoredRemoteWorkspace(db, run);
+}
+
 /** Persist the failed legacy run, owned lock release and operator decision together. */
 export async function terminalizeLegacyExecution(input: {
   db: Db;
