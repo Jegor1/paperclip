@@ -2927,6 +2927,13 @@
       "when": 1793370284505,
       "tag": "0419_quota_window_observations",
       "breakpoints": true
+    },
+    {
+      "idx": 420,
+      "version": "7",
+      "when": 1793370344505,
+      "tag": "0420_issue_stalled_at",
+      "breakpoints": true
     }
   ]
 }
