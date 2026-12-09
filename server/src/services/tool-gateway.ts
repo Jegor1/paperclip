@@ -1685,7 +1685,7 @@ export function createToolGatewayService(
           "run_context_mismatch",
         );
       }
-      if (projectId && issue.projectId && projectId !== issue.projectId) {
+      if (projectId && projectId !== issue.projectId) {
         throw new ToolGatewayHttpError(
           403,
           "Project context does not match issue context",
@@ -10955,6 +10955,13 @@ export function createToolGatewayService(
         runId: input.runContext.runId,
         projectId: input.runContext.projectId,
       });
+      if (input.runContext.projectId !== context.projectId) {
+        throw new ToolGatewayHttpError(
+          403,
+          "Project context does not match the run context",
+          "run_context_mismatch",
+        );
+      }
       let invocationId = String(randomUUID());
       const sessionLike: ToolGatewaySession = {
         id: "plugin-route",
