@@ -5,6 +5,7 @@ import { applyGitRestorePointToWorktree, ensureGitRestorePointCommit } from "./g
 import { getStorageService } from "../storage/index.js";
 import type { StorageService } from "../storage/types.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
+import { prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -865,6 +866,7 @@ async function executeProcess(input: {
   args: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  agentOwned?: boolean;
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
 }): Promise<{
@@ -881,10 +883,13 @@ async function executeProcess(input: {
     stderr: ProcessOutputAccumulator;
     code: number | null;
   }>((resolve, reject) => {
-    const child = spawn(input.command, input.args, {
+    const launch = input.agentOwned
+      ? prepareAgentProcessLaunch(input.command, input.args, input.env ?? sanitizeRuntimeServiceBaseEnv(process.env))
+      : { command: input.command, args: input.args, env: input.env ?? process.env };
+    const child = spawn(launch.command, launch.args, {
       cwd: input.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: input.env ?? process.env,
+      env: launch.env,
     });
     const stdout = createProcessOutputCapture(input.maxStdoutBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
     const stderr = createProcessOutputCapture(input.maxStderrBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
@@ -2987,7 +2992,7 @@ function buildWorkspaceCommandEnv(input: {
   agent: ExecutionWorkspaceAgentRef;
   created: boolean;
 }) {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = sanitizeRuntimeServiceBaseEnv(process.env);
   env.PAPERCLIP_WORKSPACE_CWD = input.worktreePath;
   env.PAPERCLIP_WORKSPACE_PATH = input.worktreePath;
   env.PAPERCLIP_WORKSPACE_WORKTREE_PATH = input.worktreePath;
@@ -3077,6 +3082,7 @@ async function runWorkspaceCommand(input: {
     args: ["-c", input.resolvedCommand ?? input.command],
     cwd: input.cwd,
     env: input.env,
+    agentOwned: true,
   });
   if (proc.stdout && input.onLog) await input.onLog("stdout", `[runtime-provision] ${proc.stdout}`);
   if (proc.stderr && input.onLog) await input.onLog("stderr", `[runtime-provision] ${proc.stderr}`);
@@ -3187,6 +3193,7 @@ async function recordWorkspaceCommandOperation(
         args: ["-c", input.resolvedCommand ?? input.command],
         cwd: input.cwd,
         env: input.env,
+        agentOwned: true,
       });
       const seedEvidence = input.phase === "workspace_seed"
         ? readWorkspaceSeedOperationEvidence(input.cwd)
@@ -6669,9 +6676,10 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
   const serviceLog = await openLocalServiceLogFile(serviceKey);
   let child: ChildProcess;
   try {
-    child = spawn(shell, ["-lc", command], {
+    const launch = prepareAgentProcessLaunch(shell, ["-lc", command], env);
+    child = spawn(launch.command, launch.args, {
       cwd: serviceCwd,
-      env,
+      env: launch.env,
       detached: process.platform !== "win32",
       // The service receives duplicate append-only file descriptors. Closing
       // Paperclip (or this parent handle below) cannot strand a request logger
