@@ -7,6 +7,7 @@ export const typeLabel: Record<string, string> = {
   approve_ceo_strategy: "CEO Strategy",
   budget_override_required: "Budget Override",
   request_board_approval: "Board Approval",
+  verification_change: "Modifica Verifica",
 };
 
 function firstNonEmptyString(...values: unknown[]): string | null {

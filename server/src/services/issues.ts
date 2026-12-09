@@ -1,4 +1,5 @@
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
+import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
 import { recordChatHandoff, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -9930,6 +9931,12 @@ export function issueService(db: Db) {
         onDeduplicated,
         ...issueData
       } = data;
+      // Verifica obbligatoria (AGE-5163): un task creato da un agente deve avere la sezione «## Verifica».
+      assertVerificaOnCreate({
+        createdByAgentId: issueData.createdByAgentId,
+        description: issueData.description,
+        originKind: issueData.originKind,
+      });
       const explicitTitle = issueData.title?.trim();
       const provisionalTitle = issueData.description
         ? provisionalTitleFromDescription(issueData.description)
@@ -10863,6 +10870,9 @@ export function issueService(db: Db) {
         .where(idPredicate)
         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
       if (!existing) return null;
+      // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
+      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      if (data.status === "in_progress" && existing.status !== "in_progress") assertVerificaBeforeWork(existing);
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
       }
@@ -11719,11 +11729,18 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
     ) => {
       const issueCompany = await db
-        .select({ companyId: issues.companyId })
+        .select({
+          companyId: issues.companyId,
+          description: issues.description,
+          createdAt: issues.createdAt,
+          originKind: issues.originKind,
+          identifier: issues.identifier,
+        })
         .from(issues)
         .where(eq(issues.id, id))
         .then((rows) => rows[0] ?? null);
       if (!issueCompany) throw notFound("Issue not found");
+      assertVerificaBeforeWork({ ...issueCompany, status: "todo" });
       await assertAssignableAgent(db, issueCompany.companyId, agentId, {
         kind: "work",
       });
