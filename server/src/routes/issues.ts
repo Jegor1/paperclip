@@ -1,3 +1,4 @@
+import { armLostInteractionRecoveryAfterCreate } from "../services/recovery/lost-interaction-deadline.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -4728,6 +4729,14 @@ export function issueRoutes(
     if (
       typeof nextAssigneeUserId === "string" &&
       nextAssigneeUserId.trim().length > 0
+    )
+      return null;
+
+    const reassignedAssigneeAgentId = input.updateFields.assigneeAgentId;
+    if (
+      typeof reassignedAssigneeAgentId === "string" &&
+      reassignedAssigneeAgentId.trim().length > 0 &&
+      reassignedAssigneeAgentId !== input.existing.assigneeAgentId
     )
       return null;
 
@@ -17401,6 +17410,7 @@ export function issueRoutes(
             interaction.payload.toolAction !== undefined,
         })
       ) {
+        armLostInteractionRecoveryAfterCreate();
         void heartbeat
           .wakeup(interaction.addresseeAgentId, {
             source: "automation",
