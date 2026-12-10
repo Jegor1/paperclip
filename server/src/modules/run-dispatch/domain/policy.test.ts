@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  decideQueuedRunOwnership,
   decideQueuedRunStaleness,
   decideScheduledRetryGate,
   type QueuedRunFacts,
@@ -474,6 +475,32 @@ describe("decideQueuedRunStaleness", () => {
       isAuthorizedSourceScopedRecovery: true,
     };
     expect(decideQueuedRunStaleness(facts, NOW)).toEqual({ stale: false });
+  });
+});
+
+describe("decideQueuedRunOwnership", () => {
+  const reassigned = (): QueuedRunFacts => ({ ...baseStalenessFacts(), issueAssigneeAgentId: "agent-2" });
+
+  it("keeps the assignee's run and rejects a former assignee's run", () => {
+    expect(decideQueuedRunOwnership(baseStalenessFacts())).toBe("current_owner");
+    expect(decideQueuedRunOwnership(reassigned())).toBe("reassigned");
+  });
+
+  it.each([
+    ["interaction wake", { isInteractionWake: true }],
+    ["authorized source-scoped recovery", { isAuthorizedSourceScopedRecovery: true }],
+    ["non-assignee workspace-busy retry", { isNonAssigneeWorkspaceBusyRetry: true }],
+    ["current review participant", { reviewParticipant: {
+      ...NO_PARTICIPANT, isInReview: true, hasParticipant: true, participantIsAgent: true, participantAgentId: "agent-1",
+    } }],
+  ] as const)("keeps a non-assignee run authorized as %s", (_label, overrides) => {
+    expect(decideQueuedRunOwnership({ ...reassigned(), ...overrides })).toBe("current_owner");
+  });
+
+  it("rejects a review participant run once the issue left review", () => {
+    expect(decideQueuedRunOwnership({ ...reassigned(), reviewParticipant: {
+      ...NO_PARTICIPANT, isInReview: false, hasParticipant: true, participantIsAgent: true, participantAgentId: "agent-1",
+    } })).toBe("reassigned");
   });
 });
 

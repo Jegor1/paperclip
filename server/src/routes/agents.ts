@@ -282,6 +282,7 @@ import { buildOnboardingFirstAgentInstructionsBundle } from "../services/onboard
 import { getTelemetryClient } from "../telemetry.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { agentUpdateTouchesAiConnection } from "../services/recovery/ai-connection-recovery.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
@@ -5643,8 +5644,12 @@ export function agentRoutes(
       });
     }
     const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
+    // AGE-4943: a codex_local agent with an explicit CODEX_HOME uses the machine login. AGE-5631: opencode_local through the
+    // local engine launcher (`.../opencode-locale`) needs no AI connection. Neither requires nor keeps the old connection.
+    const usesMachineLogin = (requestedAdapterType === "codex_local" && asRecord(asRecord(nextAiConfig)?.env)?.CODEX_HOME != null)
+      || (requestedAdapterType === "opencode_local" && String(nextAiConfig.command ?? "").endsWith("/opencode-locale"));
     if (existing.runtimeConfig.aiConnection && requestedRuntimeConfig && !requestedRuntimeConfig.aiConnection
-      && !isAgentSetupDraft(existing)) {
+      && !usesMachineLogin && !isAgentSetupDraft(existing)) {
       const existingBinding = aiRuntimeConnectionBindingSchema.safeParse(existing.runtimeConfig.aiConnection).data;
       if (existingBinding && agentHarnessType(existing.adapterType, existing.adapterConfig) === agentHarnessType(requestedAdapterType, nextAiConfig)
         && (existingBinding.mode === "router" || isAiConnectionCompatible(existingBinding,
@@ -5660,7 +5665,7 @@ export function agentRoutes(
       requestedRuntimeConfig = { ...(requestedRuntimeConfig ?? existing.runtimeConfig),
         aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } };
     }
-    const nextAiBinding = aiRuntimeConnectionBindingSchema.safeParse(requestedRuntimeConfig ? requestedRuntimeConfig.aiConnection : existing.runtimeConfig.aiConnection).data;
+    const nextAiBinding = aiRuntimeConnectionBindingSchema.safeParse(requestedRuntimeConfig ? requestedRuntimeConfig.aiConnection : (usesMachineLogin ? undefined : existing.runtimeConfig.aiConnection)).data;
     if (nextAiBinding) {
       await assertCanConfigureAgentSetup(req, existing);
       const changed = !isDeepStrictEqual(nextAiBinding, existing.runtimeConfig.aiConnection);
@@ -5753,6 +5758,13 @@ export function agentRoutes(
       entityId: agent.id,
       details: summarizeAgentUpdateDetails(patchData),
     });
+
+    // AGE-5847: a new adapter or connection can unblock the tasks this agent could not start. Do not make the PATCH wait.
+    if (agentUpdateTouchesAiConnection(patchData)) {
+      void (async () => { await heartbeat.reconcileAiConnectionBlockedIssues({ agentId: agent.id }); })().catch((error) => {
+        logger.warn({ error, agentId: agent.id }, "AI-connection recovery after agent update failed");
+      });
+    }
 
     res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
