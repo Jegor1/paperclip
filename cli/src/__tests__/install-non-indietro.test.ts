@@ -41,12 +41,14 @@ describe("nessun rilascio all'indietro (AGE-9188)", () => {
   });
 
   it("legge il commit installato dal manifest git o dal build-info di un'installazione npm", () => {
-    expect(installedCommit({ sha: corrente.toUpperCase(), payloadPath: "/inesistente" } as any)).toBe(corrente);
+    expect(installedCommit({ source: "git", sha: corrente.toUpperCase(), payloadPath: "/inesistente" } as any)).toBe(corrente);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-installato-"));
     const info = path.join(dir, "node_modules", "@paperclipai", "server", "dist");
     fs.mkdirSync(info, { recursive: true });
     fs.writeFileSync(path.join(info, "build-info.json"), JSON.stringify({ commit: corrente }));
     expect(installedCommit({ payloadPath: dir } as any)).toBe(corrente);
+    // manifest npm con lo sha di una vecchia installazione git (caso reale del 10/12): vince il build-info
+    expect(installedCommit({ source: "npm", sha: nuovo, payloadPath: dir } as any)).toBe(corrente);
     expect(installedCommit({ payloadPath: path.join(dir, "no") } as any)).toBeNull();
     expect(installedCommit(null)).toBeNull();
     fs.rmSync(dir, { recursive: true, force: true });

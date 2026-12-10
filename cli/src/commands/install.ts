@@ -163,9 +163,10 @@ async function runGitHubCurl(
 // AGE-9188: il 9/12 è stata attivata in produzione una versione 1.086 commit indietro rispetto a quella in uso
 // (un ramo di rilascio nato da una base vecchia). Una nuova versione deve contenere il commit installato;
 // tornare indietro si fa solo di proposito, con --allow-older o con update --rollback.
-export function installedCommit(manifest: Pick<InstallManifest, "payloadPath"> & { sha?: string | null } | null): string | null {
+export function installedCommit(manifest: Pick<InstallManifest, "payloadPath"> & { source?: string; sha?: string | null } | null): string | null {
   if (!manifest) return null;
-  if (typeof manifest.sha === "string" && /^[0-9a-f]{40}$/i.test(manifest.sha)) return manifest.sha.toLowerCase();
+  // sha vale solo per le installazioni git: un manifest npm può conservare lo sha di una git precedente.
+  if (manifest.source === "git" && typeof manifest.sha === "string" && /^[0-9a-f]{40}$/i.test(manifest.sha)) return manifest.sha.toLowerCase();
   try {
     const info = JSON.parse(fs.readFileSync(path.join(manifest.payloadPath, "node_modules", "@paperclipai", "server", "dist", "build-info.json"), "utf8")) as { commit?: unknown };
     return typeof info.commit === "string" && /^[0-9a-f]{40}$/i.test(info.commit) ? info.commit.toLowerCase() : null;
@@ -181,10 +182,10 @@ export async function assertNotOlderThanInstalled(repo: string, currentSha: stri
     const result = await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--header", "Accept: application/vnd.github+json", "--header", "User-Agent: paperclipai-install", `https://api.github.com/repos/${repo}/compare/${currentSha}...${targetSha}`], runCommand, { maxBuffer: 16 * 1024 * 1024 });
     status = (JSON.parse(result.stdout) as { status?: unknown }).status;
   } catch {
-    throw new Error(`Cannot verify that ${repo}@${targetSha.slice(0, 12)} contains the installed commit ${currentSha.slice(0, 12)}. Re-run with --allow-older only for a deliberate rollback.`);
+    throw new Error(`Cannot verify that ${repo}@${targetSha.slice(0, 12)} contains the installed commit ${currentSha.slice(0, 12)} (GitHub unreachable or rate-limited: set GH_TOKEN and retry). Use --allow-older only for a deliberate rollback.`);
   }
   if (status === "ahead" || status === "identical") return;
-  throw new Error(`Refusing to install ${repo}@${targetSha.slice(0, 12)}: it does not contain the installed commit ${currentSha.slice(0, 12)} (GitHub compare: ${String(status)}). Build releases on top of what is running; use --allow-older only for a deliberate rollback.`);
+  throw new Error(`Refusing ${repo}@${targetSha.slice(0, 12)}: it does not contain the installed commit ${currentSha.slice(0, 12)} (GitHub compare: ${String(status)}). Build releases on top of what is running; use --allow-older only for a deliberate rollback.`);
 }
 
 export async function resolveGitHubRef(repo: string, ref: string, runCommand: CommandRunner): Promise<string> {
