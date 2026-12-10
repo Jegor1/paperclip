@@ -2878,8 +2878,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       !opts.manualUserWake &&
       !opts.taskRetryRequestId &&
       !readNonEmptyString(enrichedContextSnapshot.taskId) &&
-      !effectiveTaskKey &&
-      !isConversationAdapter(agent.adapterType)
+      !effectiveTaskKey
     ) {
       let selectedIssueId: string | null = null;
       let checkFailed = false;
