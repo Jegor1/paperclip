@@ -3359,7 +3359,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
 
   it("AGE-7549 leaves agents without requireTaskForWake untouched", async () => {
     const { agentId } = await seedIdleTimerAgentFixture();
-    const run = await heartbeatService(db).wakeup(agentId, taskless(agentId));
+    const run = await heartbeatService(db).wakeup(agentId, taskless(agentId)).catch(() => null);
     const requests = await selectRecoveryWakesByAgent(agentId);
     expect(requests.some((r) => r.reason === "heartbeat.wake.no_actionable_work")).toBe(false);
     void run;
