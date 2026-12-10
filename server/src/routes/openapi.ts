@@ -74,6 +74,7 @@ import {
   setIssueTitleSchema,
   updateIssueSchema,
   stalledReviewDecisionSchema,
+  rerouteEscalatedReviewSchema,
   createIssueLabelSchema,
   addIssueCommentSchema,
   checkoutIssueSchema,
@@ -4298,6 +4299,27 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/issues/{id}/review-escalation/reroute",
+  tags: ["issues"],
+  summary: "Reroute a review escalated after maxReviewRounds to a configured agent reviewer",
+  description: "Requires an owner/admin board membership or an agent grant issue:reroute_escalated_review scoped to the issue, held by a manager of the review return assignee. Keeps the review stage pending and resets the round counter once per stage.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(rerouteEscalatedReviewSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/issues/{id}/stalled-review-decision",
   tags: ["issues"],
   summary: "Resolve a stalled issue review",
@@ -5804,6 +5826,7 @@ const costSummaryPaths = [
   "finance-events",
   "window-spend",
   "quota-windows",
+  "quota-history",
   "subscriptions",
   "data-quality",
 ] as const;
@@ -5816,7 +5839,7 @@ for (const segment of costSummaryPaths) {
     summary: `Cost report: ${segment}`,
     request: {
       params: z.object({ companyId: z.string() }),
-      ...(!["window-spend", "quota-windows"].includes(segment) ? {
+      ...(!["window-spend", "quota-windows", "quota-history"].includes(segment) ? {
         query: segment === "finance-events" ? costReportQuerySchema.extend({ limit: z.coerce.number().int().min(1).max(500).optional() }) : costReportQuerySchema,
       } : {}),
     },
@@ -9464,7 +9487,7 @@ registry.registerPath({
           agentId: z.string(),
           runId: z.string(),
           companyId: z.string(),
-          projectId: z.string(),
+          projectId: z.string().nullable(),
         }),
       }),
     ),
@@ -13053,8 +13076,8 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "post",
   path: "/api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
-  tags: ["ai-connections"], summary: "Submit the browser code for an owned local Claude sign-in",
-  body: z.object({ browserCode: browserCodeSchema }),
+  tags: ["ai-connections"], summary: "Submit the full localhost callback URL for an owned local Claude sign-in",
+  body: z.object({ callbackUrl: z.string().max(8192) }),
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
 });
 

@@ -18,6 +18,7 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issueComments,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   projects,
@@ -49,7 +50,11 @@ import {
   getIssueContinuationSummaryDocument,
 } from "../../../services/issue-continuation-summary.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
-import { decideQueuedRunStaleness, decideScheduledRetryGate } from "../domain/policy.js";
+import {
+  decideQueuedRunOwnership,
+  decideQueuedRunStaleness,
+  decideScheduledRetryGate,
+} from "../domain/policy.js";
 import type {
   QueuedRunFacts,
   ReviewParticipantFacts,
@@ -65,12 +70,14 @@ import {
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
+  DecideQueuedRunOwnershipInput,
   DispatchResolvedInteractionInput,
   DispatchResolvedInteractionOutcome,
   DueRetryRun,
   EvaluateScheduledRetryGateInput,
   ListDueRetriesInput,
   PromoteOrCancelDueRetryInput,
+  QueuedRunOwnershipReader,
   RunDispatchWriter,
   ScheduledRetryReader,
 } from "../application/ports.js";
@@ -80,6 +87,28 @@ import type {
   PromoteScheduledRetryOutcome,
 } from "../application/types.js";
 import { RunDispatchApplicationError } from "../application/types.js";
+
+async function isPendingInteractionAddresseeWake(
+  dbOrTx: Db,
+  input: { companyId: string; issueId: string; agentId: string; context: Record<string, unknown> },
+): Promise<boolean> {
+  if (readNonEmptyString(input.context.wakeReason) !== "interaction_pending") return false;
+  const interactionId = readNonEmptyString(input.context.interactionId);
+  if (!interactionId) return false;
+  const row = await dbOrTx
+    .select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(and(
+      eq(issueThreadInteractions.id, interactionId),
+      eq(issueThreadInteractions.companyId, input.companyId),
+      eq(issueThreadInteractions.issueId, input.issueId),
+      eq(issueThreadInteractions.addresseeAgentId, input.agentId),
+      eq(issueThreadInteractions.status, "pending"),
+    ))
+    .limit(1)
+    .then((rows) => rows[0] ?? null);
+  return row !== null;
+}
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type LoadGateFactsInput = {
@@ -199,7 +228,7 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter {
+): ScheduledRetryReader & RunDispatchWriter & QueuedRunOwnershipReader {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -558,10 +587,17 @@ export function createPostgresRunDispatchAdapter(
     );
 
     const wakeCommentId = deriveCommentId(context);
-    const isInteractionWake = allowsIssueInteractionWake(
-      context,
-      ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-    );
+    const isInteractionWake =
+      allowsIssueInteractionWake(
+        context,
+        ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+      ) ||
+      (await isPendingInteractionAddresseeWake(dbOrTx, {
+        companyId: input.companyId,
+        issueId,
+        agentId: input.agentId,
+        context,
+      }));
     const resumeIntent = context.resumeIntent === true || context.followUpRequested === true;
     const wakeReason = readNonEmptyString(context.wakeReason);
     const retryReason =
@@ -949,6 +985,11 @@ export function createPostgresRunDispatchAdapter(
             ...(decision.errorCode === "execution_reconciliation_required"
               ? { executionWait: decision.details }
               : {}),
+            // Never-started evidence lets the release promote the new
+            // assignee's deferred wake; an operator Stop never carries it.
+            ...(decision.errorCode === "issue_assignee_changed" && expectedStatus === "queued" && !run.startedAt
+              ? { executionRecovery: { kind: "stale_queued_run", providerWorkStarted: false } }
+              : {}),
             effectiveTimeoutSec: 0,
             timeoutConfigured: false,
             timeoutSource: "stale_queued_run_gate",
@@ -1071,6 +1112,33 @@ export function createPostgresRunDispatchAdapter(
       tx,
     );
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
+  }
+
+  /**
+   * Decides whether a queued run's agent still owns its issue, reading the
+   * same facts as the queued-run staleness gate inside the caller's
+   * transaction (which already holds the issue lock).
+   */
+  async function decideQueuedRunOwnershipInTx(input: DecideQueuedRunOwnershipInput) {
+    const run = input.run;
+    const contextSnapshot = parseObject(run.contextSnapshot);
+    const issueId = readNonEmptyString(contextSnapshot.issueId);
+    if (!issueId) return "current_owner" as const;
+    const facts = await loadStalenessFacts(
+      {
+        runId: run.id,
+        companyId: run.companyId,
+        agentId: run.agentId,
+        responsibleUserId: run.responsibleUserId,
+        conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
+        issueId,
+        contextSnapshot,
+        scheduledRetryReason: run.scheduledRetryReason,
+      },
+      new Date(),
+      input.tx,
+    );
+    return decideQueuedRunOwnership(facts);
   }
 
   /**
@@ -1332,6 +1400,7 @@ export function createPostgresRunDispatchAdapter(
     evaluateScheduledRetryGate,
     listDueRetries,
     cancelStaleQueuedRun,
+    decideQueuedRunOwnershipInTx,
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,
   };

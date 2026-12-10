@@ -239,7 +239,7 @@ describe("issue graph liveness classifier", () => {
     expect(findings).toEqual([]);
   });
 
-  it("detects cancelled blockers and uninvokable blocker assignees deterministically", () => {
+  it("ignores cancelled blockers and detects uninvokable blocker assignees deterministically", () => {
     const cancelled = classifyIssueGraphLiveness({
       issues: [
         issue(),
@@ -254,7 +254,7 @@ describe("issue graph liveness classifier", () => {
       relations: blocks,
       agents: [agent(), manager, agent({ id: "blocker-agent", name: "Paused", status: "paused" })],
     });
-    expect(cancelled[0]?.state).toBe("blocked_by_cancelled_issue");
+    expect(cancelled).toEqual([]);
 
     const paused = classifyIssueGraphLiveness({
       issues: [
@@ -273,7 +273,7 @@ describe("issue graph liveness classifier", () => {
     expect(paused[0]?.state).toBe("blocked_by_uninvokable_assignee");
   });
 
-  it("detects a cancelled blocker on an assigned todo source", () => {
+  it("ignores a cancelled blocker on an assigned todo source", () => {
     const findings = classifyIssueGraphLiveness({
       issues: [
         issue({ status: "todo" }),
@@ -289,15 +289,10 @@ describe("issue graph liveness classifier", () => {
       agents: [agent(), manager, agent({ id: "blocker-agent", name: "Cancelled owner" })],
     });
 
-    expect(findings).toHaveLength(1);
-    expect(findings[0]).toMatchObject({
-      issueId: blockedId,
-      state: "blocked_by_cancelled_issue",
-      recoveryIssueId: blockerId,
-    });
+    expect(findings).toEqual([]);
   });
 
-  it("prefers the blocker finding for an in-review source with a cancelled blocker", () => {
+  it("does not report a cancelled blocker on an in-review source", () => {
     const findings = classifyIssueGraphLiveness({
       issues: [
         issue({ status: "in_review" }),
@@ -313,8 +308,7 @@ describe("issue graph liveness classifier", () => {
       agents: [agent(), manager, agent({ id: "blocker-agent", name: "Cancelled owner" })],
     });
 
-    expect(findings).toHaveLength(1);
-    expect(findings[0]?.state).toBe("blocked_by_cancelled_issue");
+    expect(findings.some((finding) => finding.state === "blocked_by_cancelled_issue")).toBe(false);
   });
 
   it("detects blocker assignees under terminated org ancestors as uninvokable", () => {
@@ -625,6 +619,65 @@ describe("issue graph liveness classifier", () => {
     expect(findings[0]).toMatchObject({
       state: "in_review_without_action_path",
       recoveryIssueId: reviewIssueId,
+    });
+  });
+
+  describe("deferred wakes (AGE-7073)", () => {
+    const now = new Date("2026-12-05T10:00:00.000Z");
+    const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
+    const classifyWithBlockerPaths = (paths: {
+      activeRuns?: Array<Record<string, unknown>>;
+      queuedWakeRequests?: Array<Record<string, unknown>>;
+    }) => classifyIssueGraphLiveness({
+      issues: [
+        issue(),
+        issue({
+          id: blockerId,
+          identifier: "PAP-1704",
+          title: "Unblock work",
+          status: "backlog",
+          assigneeAgentId: "blocker-agent",
+        }),
+      ],
+      relations: blocks,
+      agents: [
+        agent(),
+        manager,
+        agent({ id: "blocker-agent", name: "Blocker Agent", reportsTo: managerId }),
+      ],
+      now,
+      ...paths,
+    } as Parameters<typeof classifyIssueGraphLiveness>[0]);
+    const deferredWake = (overrides: Record<string, unknown> = {}) => ({
+      companyId,
+      issueId: blockerId,
+      agentId: "blocker-agent",
+      status: "deferred_issue_execution",
+      createdAt: minutesAgo(11),
+      ...overrides,
+    });
+
+    it("does not count a deferred wake older than 10 minutes without a holder run", () => {
+      const findings = classifyWithBlockerPaths({ queuedWakeRequests: [deferredWake()] });
+      expect(findings).toHaveLength(1);
+      expect(findings[0]?.recoveryIssueId).toBe(blockerId);
+    });
+
+    it("keeps a deferred wake younger than 10 minutes as a live path", () => {
+      expect(classifyWithBlockerPaths({ queuedWakeRequests: [deferredWake({ createdAt: minutesAgo(9) })] })).toEqual([]);
+    });
+
+    it("keeps an old deferred wake live while a holder run is queued on the issue", () => {
+      expect(classifyWithBlockerPaths({
+        queuedWakeRequests: [deferredWake()],
+        activeRuns: [{ companyId, issueId: blockerId, agentId: "blocker-agent", status: "queued" }],
+      })).toEqual([]);
+    });
+
+    it("does not count a fresh deferred wake of an ex-assignee", () => {
+      expect(classifyWithBlockerPaths({
+        queuedWakeRequests: [deferredWake({ agentId: "old-agent", createdAt: minutesAgo(1) })],
+      })).toHaveLength(1);
     });
   });
 });

@@ -299,7 +299,13 @@ export interface IssueBlockerDiagnosticIssueSummary {
 
 export interface IssueBlockerDiagnosticNode extends IssueBlockerDiagnosticIssueSummary {
   isUnresolved: boolean;
+  /**
+   * The blocker no longer holds the dependent: `done` (finalized) or
+   * `cancelled`. A cancelled blocker is closed but its work was not completed;
+   * see `isCancelled` and the `cancelled_blocker_in_set` flag.
+   */
   isDependencyReady: boolean;
+  isCancelled: boolean;
   isPendingFinalize: boolean;
   flags: IssueBlockerDiagnosticFlag[];
 }
@@ -309,6 +315,8 @@ export interface IssueBlockerDiagnosticsReadiness {
   isDependencyReady: boolean;
   unresolvedBlockerCount: number;
   pendingFinalizeBlockerCount: number;
+  /** Closed-by-cancellation blockers: not holding the dependent, work not completed. */
+  cancelledBlockerCount: number;
 }
 
 export interface IssueBlockerDiagnosticsResponse {
@@ -859,6 +867,15 @@ export interface Issue {
   /** Collection projections omit task bodies and cannot seed the detail cache. */
   listProjection?: "index" | "rows";
   statusVersion?: number;
+  /** Verifica separata (AGE-5951): solo nelle risposte di dettaglio; si scrive solo da crea-task. */
+  verifica?: {
+    testo: string;
+    fonte: "tabella" | "descrizione";
+    versione: number | null;
+    origine: string | null;
+    scrittaIl: string | null;
+    aggiornataIl: string | null;
+  } | null;
   /** True only while the title is the provisional slice of the initial prompt. */
   titleNeedsGeneration?: boolean;
   conversationAgentId?: string | null;
@@ -940,6 +957,7 @@ export interface Issue {
   unblockDescriptor?: IssueUnblockDescriptor | null;
   blockedTransitionAt?: Date | null;
   blockedOwnerNotifiedAt?: Date | null;
+  stalledAt?: Date | null;
   activeRecoveryAction?: IssueRecoveryAction | null;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   executionBlocker?: ExecutionBlocker | null;

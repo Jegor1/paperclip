@@ -19,6 +19,7 @@ import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { logActivity } from "./activity-log.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { issueService } from "./issues.js";
+import { providerQuotaRunDidNoWork } from "./provider-quota-no-work.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
@@ -44,6 +45,7 @@ export const legacyReconciliationRunFields = {
 /** Error families describe availability, not whether earlier actions happened. */
 export function legacyExecutionNeedsReconciliation(
   run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson"> & Partial<Pick<Run, "scheduledRetryAttempt" | "scheduledRetryReason" | "contextSnapshot">>,
+  opts?: { quotaRefusalWithoutWork?: boolean },
 ): boolean {
   if (
     run.runtimeMode === "native" ||
@@ -67,6 +69,10 @@ export function legacyExecutionNeedsReconciliation(
   // a resource wait, not a failed provider attempt or permission to replay work.
   if (run.status === "cancelled" && (run.errorCode === "ai_connection_busy" || run.errorCode === "ai_connection_pool_exhausted") &&
       evidence?.kind === "ai_connection_wait" && evidence.providerWorkStarted === false) return false;
+  // The claim gate cancelled a queued run of the former assignee before it
+  // started. Its release hands the issue to the new assignee's deferred wake.
+  if (run.status === "cancelled" && run.errorCode === "issue_assignee_changed" &&
+      evidence?.kind === "stale_queued_run" && evidence.providerWorkStarted === false) return false;
   if (run.status === "cancelled" && run.errorCode === "workspace_busy" &&
       evidence?.kind === "workspace_wait" && evidence.providerWorkStarted === false) return false;
   // Setup owns the bounded retry budget for temporary workspace scans. Its
@@ -74,6 +80,12 @@ export function legacyExecutionNeedsReconciliation(
   // that the bootstrap evidence proves never started. Keep unknown outcomes held.
   if ((run.errorCode === "workspace_git_scan_timeout" || run.errorCode === "workspace_git_scan_saturated") &&
       evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
+  // A quota refusal that provably happened before any provider work is
+  // availability, not an action outcome: the retry count must not turn it into
+  // a permanent reconciliation hold (AGE-8770). Unknown evidence stays held.
+  if (run.errorCode === "provider_quota" && (
+    (evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) || opts?.quotaRefusalWithoutWork === true
+  )) return false;
   if (executionFailureRetryCount(run) >= 2) return true;
   return !(
     evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false
@@ -83,8 +95,10 @@ export function legacyExecutionNeedsReconciliation(
 /** Admission-wait receipts are only exempt after retained execution evidence agrees.
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
+  const quotaRefusalWithoutWork = run.errorCode === "provider_quota" && legacyExecutionNeedsReconciliation(run)
+    && await providerQuotaRunDidNoWork(db, run);
   return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
+    (legacyExecutionNeedsReconciliation(run, { quotaRefusalWithoutWork }) && !(await isPreDispatchReviewWaitVerified(db, run))
       && !(await isPreDispatchExecutionWaitVerified(db, run)));
 }
 

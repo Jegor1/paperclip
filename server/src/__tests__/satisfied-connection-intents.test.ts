@@ -9,7 +9,7 @@ import { activityLog, agentWakeupRequests, agents, approvals, authUsers, compani
 } from "@paperclipai/db";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
-import { connectionContinuationPendingResponse, findSatisfiedToolConnection, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { connectionContinuationPendingResponse, findSatisfiedToolConnection, satisfiedConnectionIntentService, retireAiConnectionIntentsAfterSuccessfulRun } from "../services/satisfied-connection-intents.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -61,6 +61,59 @@ describePostgres("already available connection requests", () => {
       responsibleUserId: "connection-owner", contextSnapshot: { issueId: f.issueId }, resultJson: { conversationContinuation: "continue_conversation_v1" } }).returning();
     return run!;
   }
+
+  it("retires only older AI requests for the successful run's agent and provider", async () => {
+    const f = await seed();
+    const [otherAgent] = await db.insert(agents).values({ companyId: f.companyId, name: "Other", adapterType: "claude_local" }).returning();
+    const aiPayload = (agentId: string, serviceSlug: string) => ({ version: 1 as const, purpose: "ai" as const,
+      serviceSlug, serviceName: serviceSlug, requestingAgentId: agentId, requestingAgentName: "Agent", phase: "requested" as const });
+    await db.update(issueThreadInteractions).set({ payload: aiPayload(f.agentId, "anthropic"), createdAt: new Date("2026-01-01") });
+    const [otherProvider] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "connection_intent",
+      status: "pending", payload: aiPayload(f.agentId, "openai"), createdAt: new Date("2026-01-01") }).returning();
+    const [otherOwner] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "connection_intent",
+      status: "pending", payload: aiPayload(otherAgent.id, "anthropic"), createdAt: new Date("2026-01-01") }).returning();
+    const [later] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "connection_intent",
+      status: "pending", payload: aiPayload(f.agentId, "anthropic"), createdAt: new Date("2026-12-01") }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      status: "succeeded", runtimeMode: "legacy", createdAt: new Date("2026-06-01"), finishedAt: new Date("2026-06-01"), usageJson: { provider: "anthropic" } }).returning();
+
+    const reviewNotified = vi.fn();
+    const chatNotified = vi.fn();
+    const stopReview = subscribeDeliveryWork(db, DELIVERY_QUEUES.nativeReviewResponse, reviewNotified);
+    const stopChat = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatTerminalConfirmations, chatNotified);
+    try {
+      expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(1);
+      expect(reviewNotified).toHaveBeenCalledOnce();
+      expect(chatNotified).toHaveBeenCalledOnce();
+    } finally { stopReview(); stopChat(); }
+    expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(0);
+    const states = await db.select().from(issueThreadInteractions);
+    expect(states.find(row => row.id === f.intent.id)).toMatchObject({ status: "expired", result: { outcome: "expired" }, resolvedByUserId: null });
+    for (const id of [otherProvider.id, otherOwner.id, later.id]) expect(states.find(row => row.id === id)?.status).toBe("pending");
+    expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.intent.id))).toHaveLength(0);
+  });
+
+  it("does not retire AI requests from failed runs or unknown providers", async () => {
+    const f = await seed();
+    await db.update(issueThreadInteractions).set({ payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Anthropic",
+      requestingAgentId: f.agentId, requestingAgentName: "Assignee", phase: "requested" }, createdAt: new Date("2026-01-01") });
+    const runs = await db.insert(heartbeatRuns).values(["failed", "succeeded"].map((status) => ({ companyId: f.companyId,
+      agentId: f.agentId, issueId: f.issueId, status: status as "failed" | "succeeded", runtimeMode: "legacy" as const,
+      createdAt: new Date("2026-06-01"), finishedAt: new Date("2026-06-01"), usageJson: { provider: status === "failed" ? "anthropic" : "unknown" } }))).returning();
+    for (const run of runs) expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(0);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.intent.id)))[0]?.status).toBe("pending");
+  });
+
+  it("reconciles historical AI requests on the existing connection maintenance sweep", async () => {
+    const f = await seed();
+    await db.update(issueThreadInteractions).set({ payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Anthropic",
+      requestingAgentId: f.agentId, requestingAgentName: "Assignee", phase: "requested" }, createdAt: new Date("2026-01-01") });
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      status: "succeeded", runtimeMode: "legacy", createdAt: new Date("2026-06-01"), finishedAt: new Date("2026-06-01"),
+      usageJson: { provider: "anthropic" } });
+    await satisfiedConnectionIntentService(db).sweepPending();
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.intent.id)))[0]?.status).toBe("expired");
+  });
 
   it("wakes governed response recovery only when automatic cleanup retires a connection card", async () => {
     const f = await seed();

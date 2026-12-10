@@ -24,7 +24,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
 import { projectCompanyHolds } from "../adapters/company-policy.js";
-import { createLifecycleStore as createStore } from "../adapters/postgres.js";
+import { createLifecycleStore as createStore, LIFECYCLE_FAST_RETRY_ATTEMPTS } from "../adapters/postgres.js";
 import { transition } from "../domain/policy.js";
 import type { LifecycleAgent } from "../application/ports.js";
 import { budgetService } from "../../../services/budgets.js";
@@ -414,6 +414,16 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]).toMatchObject({ leaseOwner: null, leaseExpiresAt: null });
   });
 
+  it("treats a cancelled run without process, closed more than 10 minutes ago, as stopped (AGE-4973)", async () => {
+    const agent = await hire();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
+      status: "cancelled", invocationSource: "on_demand", runtimeMode: "legacy",
+      startedAt: new Date(), finishedAt: new Date() }).returning();
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+  });
+
   it("does not advance termination while a cancelled process still runs", async () => {
     const agent = await hire();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
@@ -764,6 +774,21 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(await createLifecycleStore(db).change(agent.id, "reconcile")).toBeNull();
     });
     expect(await createLifecycleStore(db).change(agent.id, "reconcile")).not.toBeNull();
+  });
+
+  it("re-checks a step that stays pending once a minute after the fast retries", async () => {
+    const work = worker(async agent => agent.lifecycleState === "verifying" ? "pending" : "complete");
+    const agent = await hire();
+    const retryDelay = async () => {
+      const before = Date.now(); await work.process(agent.id);
+      const operation = (await current(agent.id)).lifecycleOperation!;
+      return new Date(operation.retryAt!).getTime() - before;
+    };
+    expect(await retryDelay()).toBeLessThan(10_000);
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'
+      || jsonb_build_object('attempts', ${LIFECYCLE_FAST_RETRY_ATTEMPTS}::int)` }).where(eq(agents.id, agent.id));
+    expect(await retryDelay()).toBeGreaterThan(50_000);
+    expect((await current(agent.id)).lifecycleState).toBe("verifying");
   });
 
   it("retains the failed phase and the same operation for retry", async () => {

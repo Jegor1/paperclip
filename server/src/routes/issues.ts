@@ -1,3 +1,4 @@
+import { armLostInteractionRecoveryAfterCreate } from "../services/recovery/lost-interaction-deadline.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -5,6 +6,12 @@ import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-noti
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
 import { parseObject } from "../adapters/utils.js";
+import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
+import { verificationApproverWork } from "../services/verification-approver-work.js";
+import { assertCancelReason, assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
+import { extractCancellationReason } from "../services/issue-blocker-outcome.js";
+import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
+import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import { listIssueSummaries } from "../services/issue-summaries.js";
@@ -50,7 +57,7 @@ import {
   rejectSteeredIdentity,
 } from "../services/run-identity.js";
 import { createHash, randomUUID } from "node:crypto";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -126,6 +133,7 @@ import {
   restoreIssueDocumentRevisionSchema,
   respondIssueThreadInteractionSchema,
   stalledReviewDecisionSchema,
+  rerouteEscalatedReviewSchema,
   submitIssueThreadInteractionVerdictsSchema,
   updateIssueWorkProductSchema,
   updateDocumentAnnotationThreadSchema,
@@ -320,6 +328,7 @@ import {
   projectReadSqlCondition,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
+import { reviewEscalationRerouteService } from "../services/review-escalation-reroute.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
@@ -1254,6 +1263,7 @@ function buildIssueBlockerDiagnosticsResponse(input: {
     isDependencyReady: boolean;
     unresolvedBlockerIssueIds: string[];
     pendingFinalizeBlockerIssueIds: string[];
+    cancelledBlockerIssueIds?: string[];
   };
   truncated: boolean;
   maxBlockers?: number;
@@ -1284,11 +1294,16 @@ function buildIssueBlockerDiagnosticsResponse(input: {
         flags.push("cancelled_blocker_in_set");
       if (isPendingFinalize) flags.push("workspace_finalize_pending");
 
+      const isCancelled = blocker.status === "cancelled";
       return {
         ...blocker,
         isUnresolved,
         isPendingFinalize,
-        isDependencyReady: blocker.status === "done" && !isPendingFinalize,
+        // Same rule as listIssueDependencyReadinessMap: done (finalized) and
+        // cancelled both close the edge (AGE-8897, AGE-9022).
+        isDependencyReady:
+          (blocker.status === "done" && !isPendingFinalize) || isCancelled,
+        isCancelled,
         flags,
       };
     },
@@ -1302,6 +1317,9 @@ function buildIssueBlockerDiagnosticsResponse(input: {
           input.readiness.unresolvedBlockerIssueIds.length,
         pendingFinalizeBlockerCount:
           input.readiness.pendingFinalizeBlockerIssueIds.length,
+        cancelledBlockerCount: input.readiness.cancelledBlockerIssueIds
+          ? input.readiness.cancelledBlockerIssueIds.length
+          : blockers.filter((blocker) => blocker.isCancelled).length,
       }
     : null;
   const reportedOmittedUnauthorizedBlockerCount = input.truncated
@@ -1363,32 +1381,47 @@ function buildIssueBlockerDiagnosis(input: {
     )} to finish workspace finalization.`;
   }
 
-  const cancelled = input.blockers.find(
-    (blocker) => blocker.status === "cancelled",
-  );
-  if (cancelled) {
-    return `${blockerDiagnosticLabel(input.issue)} is blocked by ${blockerDiagnosticLabel(
-      cancelled,
-    )}, which is cancelled; cancelled blockers do not resolve until the blocker relation is removed or replaced.`;
-  }
-
   const unresolved = input.blockers.find((blocker) => blocker.isUnresolved);
+  const cancelled = input.blockers.filter((blocker) => blocker.isCancelled);
+  const cancelledNote =
+    cancelled.length > 0
+      ? ` ${cancelledBlockersDiagnosticPhrase(cancelled)}`
+      : "";
   if (unresolved) {
     return `${blockerDiagnosticLabel(input.issue)} is blocked by ${blockerDiagnosticLabel(
       unresolved,
-    )}, which is ${unresolved.status}.`;
+    )}, which is ${unresolved.status}.${cancelledNote}`;
   }
 
   if (input.readiness?.isDependencyReady && input.issue.status === "blocked") {
-    return `All blockers for ${blockerDiagnosticLabel(
-      input.issue,
-    )} are resolved, but the issue is still blocked; this is likely a stale blocker hold.`;
+    return cancelled.length > 0
+      ? `All blockers for ${blockerDiagnosticLabel(
+          input.issue,
+        )} are closed, but the issue is still blocked.${cancelledNote} The assignee must decide whether to proceed, set a replacement blocker, or cancel.`
+      : `All blockers for ${blockerDiagnosticLabel(
+          input.issue,
+        )} are resolved, but the issue is still blocked; this is likely a stale blocker hold.`;
   }
   if (input.readiness?.isDependencyReady) {
-    return `All blockers for ${blockerDiagnosticLabel(input.issue)} are resolved.`;
+    return cancelled.length > 0
+      ? `All blockers for ${blockerDiagnosticLabel(input.issue)} are closed.${cancelledNote}`
+      : `All blockers for ${blockerDiagnosticLabel(input.issue)} are resolved.`;
   }
 
   return null;
+}
+
+/**
+ * A cancelled blocker closes its edge but did not complete its work
+ * (AGE-8897, AGE-9022): diagnostics never call it "resolved" as if done.
+ */
+function cancelledBlockersDiagnosticPhrase(
+  cancelled: IssueBlockerDiagnosticIssueSummary[],
+) {
+  const labels = cancelled.map((blocker) => blockerDiagnosticLabel(blocker)).join(", ");
+  return cancelled.length === 1
+    ? `${labels} was cancelled: it no longer holds the dependency, but its work was not completed.`
+    : `${labels} were cancelled: they no longer hold the dependency, but their work was not completed.`;
 }
 
 const ISSUE_WAKE_DIAGNOSTIC_KNOWN_SOURCES = new Set([
@@ -1402,6 +1435,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_execution_deferred",
   "chat_task_completed",
   "issue_assigned",
+  "issue_blocker_cancelled",
   "issue_blockers_resolved",
   "issue_commented",
   "issue_comment_mentioned",
@@ -1650,14 +1684,13 @@ function buildIssueWakeDiagnosis(input: {
     )} is waiting for ${blockerDiagnosticLabel(pendingFinalize)} to finish workspace finalization, so issue_blockers_resolved has not fired.`;
   }
 
-  const cancelled = blockerDiagnostics.blockers.find(
-    (blocker) => blocker.status === "cancelled",
+  const cancelled = blockerDiagnostics.blockers.filter(
+    (blocker) => blocker.isCancelled,
   );
-  if (cancelled) {
-    return `No wake row exists for ${blockerDiagnosticLabel(input.issue)} in the bounded window. ${blockerDiagnosticLabel(
-      input.issue,
-    )} is blocked by ${blockerDiagnosticLabel(cancelled)}, which is cancelled; cancelled blockers do not fire issue_blockers_resolved.`;
-  }
+  const cancelledNote =
+    cancelled.length > 0
+      ? ` ${cancelledBlockersDiagnosticPhrase(cancelled)}`
+      : "";
 
   const unresolved = blockerDiagnostics.blockers.find(
     (blocker) => blocker.isUnresolved,
@@ -1665,10 +1698,15 @@ function buildIssueWakeDiagnosis(input: {
   if (unresolved) {
     return `No wake row exists for ${blockerDiagnosticLabel(input.issue)} in the bounded window. ${blockerDiagnosticLabel(
       input.issue,
-    )} is blocked by ${blockerDiagnosticLabel(unresolved)}, which is ${unresolved.status}, so issue_blockers_resolved has not fired.`;
+    )} is blocked by ${blockerDiagnosticLabel(unresolved)}, which is ${unresolved.status}, so issue_blockers_resolved has not fired.${cancelledNote}`;
   }
 
   if (blockerDiagnostics.readiness?.isDependencyReady) {
+    if (cancelled.length > 0) {
+      return `No wake row exists for ${blockerDiagnosticLabel(
+        input.issue,
+      )} in the bounded window. All visible blockers are closed, but the issue is still blocked.${cancelledNote} The issue_blocker_cancelled and issue_blockers_resolved wakes carry blockerOutcome "cancelled" or "mixed"; an older wake may be outside the lookback window.`;
+    }
     return `No wake row exists for ${blockerDiagnosticLabel(
       input.issue,
     )} in the bounded window. All visible blockers are resolved, but the issue is still blocked; this is likely a stale blocker hold or an older wake outside the lookback window.`;
@@ -1869,6 +1907,7 @@ function buildIssueSubtreeDiagnosticsResponse(input: {
       isDependencyReady: boolean;
       unresolvedBlockerIssueIds: string[];
       pendingFinalizeBlockerIssueIds: string[];
+      cancelledBlockerIssueIds?: string[];
     }
   >;
   wakeRequestsByIssueId: Map<string, IssueSubtreeDiagnosticWakeRequestRow[]>;
@@ -1905,6 +1944,7 @@ function buildIssueSubtreeDiagnosticsResponse(input: {
         isDependencyReady: true,
         unresolvedBlockerIssueIds: [],
         pendingFinalizeBlockerIssueIds: [],
+        cancelledBlockerIssueIds: [],
       },
       truncated: input.truncatedBlockerIssueIds.has(node.id),
       maxBlockers: input.caps.maxBlockersPerNode,
@@ -2881,6 +2921,40 @@ class AutoApprovalIssueMissingError extends Error {
   }
 }
 
+// Query parameters the company issue list understands. Agents that guess a
+// name (page_size, statuses, created_after…) used to get the default 500 rows
+// of every status back silently, and then filtered them in the model context.
+const ISSUE_LIST_QUERY_KEYS = new Set([
+  "afterId", "ids", "parentIds", "oneChildPerParent", "includeAgentCreatedTasks", "includeParticipatedTasks",
+  "assigneeAgentId", "assigneeUserId", "attention", "createdFromIssueId", "descendantOf",
+  "excludeRoutineExecutions", "executionWorkspaceId", "fields", "hasPlanDocument", "inboxArchivedByUserId",
+  "includeBlockedBy", "includeBlockedInboxAttention", "includeLiveDescendantSummary", "includePluginOperations",
+  "includeRoutineExecutions", "labelId", "limit", "offset", "originId", "originKind", "originKindPrefix",
+  "parentId", "parentIssueId", "participantAgentId", "projectId", "q", "sortDir", "sortField", "status",
+  "touchedByUserId", "unreadForUserId", "updatedSince", "view", "workspaceId",
+]);
+const ISSUE_LIST_FIELD_NAME = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
+
+/** `fields=identifier,title,status` keeps only those keys on each row. */
+function parseIssueListFields(raw: unknown): string[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") return null;
+  const fields = [...new Set(raw.split(",").map((field) => field.trim()).filter(Boolean))];
+  if (fields.length === 0 || fields.length > 64 || fields.some((field) => !ISSUE_LIST_FIELD_NAME.test(field))) return null;
+  return fields;
+}
+
+function projectIssueListRows(rows: unknown, fields: string[] | undefined) {
+  if (!fields || !Array.isArray(rows)) return rows;
+  return rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (const field of fields) {
+      if (row && typeof row === "object" && Object.hasOwn(row, field)) out[field] = (row as Record<string, unknown>)[field];
+    }
+    return out;
+  });
+}
+
 function toCompactIssue(issue: any): CompactIssue {
   return {
     externalConversationState: issue.externalConversationState ?? null,
@@ -3398,6 +3472,14 @@ function logIssueListRequest(input: {
   });
 }
 
+/** Il campo `verifica` non è nello schema della PATCH: lo si legge prima che la validazione lo tolga (AGE-5951). */
+function captureVerificaField(req: Request, res: Response, next: NextFunction) {
+  const body = req.body as Record<string, unknown> | undefined;
+  const key = body && (["verifica", "verification"] as const).find((name) => Object.prototype.hasOwnProperty.call(body, name));
+  if (key) res.locals.verificaInBody = body![key];
+  next();
+}
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -3415,6 +3497,16 @@ export function issueRoutes(
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
     stalledReviewDecisionEnqueueWakeup?: (
+      agentId: string,
+      options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
+    ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
+    /** wake of the target of a rerouted escalated review (AGE-9024); replaced in tests */
+    reviewEscalationRerouteEnqueueWakeup?: (
+      agentId: string,
+      options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
+    ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
+    /** risveglio dell'approvatore di una richiesta di verifica (AGE-6371); nei test si sostituisce */
+    verificationApproverWakeup?: (
       agentId: string,
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
@@ -3470,6 +3562,8 @@ export function issueRoutes(
     opts.stalledReviewDecisionEnqueueWakeup ?? heartbeat.wakeup;
   const enqueueRecoveryActionWakeup =
     opts.recoveryActionEnqueueWakeup ?? heartbeat.wakeup;
+  const enqueueReviewEscalationRerouteWakeup =
+    opts.reviewEscalationRerouteEnqueueWakeup ?? heartbeat.wakeup;
   const feedback = feedbackService(db);
   const companiesSvc = companyService(db);
   let searchSvc = opts.searchService ?? null;
@@ -4676,6 +4770,14 @@ export function issueRoutes(
     if (
       typeof nextAssigneeUserId === "string" &&
       nextAssigneeUserId.trim().length > 0
+    )
+      return null;
+
+    const reassignedAssigneeAgentId = input.updateFields.assigneeAgentId;
+    if (
+      typeof reassignedAssigneeAgentId === "string" &&
+      reassignedAssigneeAgentId.trim().length > 0 &&
+      reassignedAssigneeAgentId !== input.existing.assigneeAgentId
     )
       return null;
 
@@ -8392,6 +8494,25 @@ export function issueRoutes(
       });
       return;
     }
+    if (req.actor.type === "agent") {
+      const unknownFilters = Object.keys(req.query).filter((key) => !ISSUE_LIST_QUERY_KEYS.has(key));
+      if (unknownFilters.length > 0) {
+        res.status(400).json({
+          error: `Unknown issue-list parameter(s): ${unknownFilters.join(", ")}. ` +
+            "Filter on the server instead of reading the whole list, e.g. " +
+            "?status=todo,in_progress&assigneeAgentId=<id>&limit=50&fields=identifier,title,status",
+          supportedParameters: [...ISSUE_LIST_QUERY_KEYS].sort(),
+        });
+        return;
+      }
+    }
+    const listFields = parseIssueListFields(req.query.fields);
+    if (listFields === null) {
+      res.status(400).json({
+        error: "fields must be a comma-separated list of issue property names (e.g. identifier,title,status)",
+      });
+      return;
+    }
     const assigneeUserFilterRaw = req.query.assigneeUserId as
       string | undefined;
     const touchedByUserFilterRaw = req.query.touchedByUserId as
@@ -8782,10 +8903,14 @@ export function issueRoutes(
 
     if (coordinated.response.kind === "compact") {
       res.setHeader("Cache-Control", coordinated.response.cacheControl);
-      res.setHeader("ETag", coordinated.response.etag);
+      // A projected body is a different representation of the same rows.
+      const listEtag = listFields && coordinated.response.etag.endsWith('"')
+        ? `${coordinated.response.etag.slice(0, -1)}.f-${createHash("sha256").update(listFields.join(",")).digest("hex").slice(0, 12)}"`
+        : coordinated.response.etag;
+      res.setHeader("ETag", listEtag);
       const etagMatched = requestMatchesEtag(
         req.header("if-none-match"),
-        coordinated.response.etag,
+        listEtag,
       );
       logIssueListRequest({
         req,
@@ -8804,7 +8929,7 @@ export function issueRoutes(
         res.status(304).end();
         return;
       }
-      res.json(coordinated.response.body);
+      res.json(projectIssueListRows(coordinated.response.body, listFields));
       return;
     }
 
@@ -8819,7 +8944,7 @@ export function issueRoutes(
       etagOutcome: "none",
       identicalInFlightCount: coordinated.identicalInFlightCount,
     });
-    res.json(coordinated.response.body);
+    res.json(projectIssueListRows(coordinated.response.body, listFields));
   });
 
   router.get("/companies/:companyId/issues/count", async (req, res) => {
@@ -9508,8 +9633,12 @@ export function issueRoutes(
     // Recovery revalidation may change the blocker; read it afterwards.
     const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
     res.setHeader("Server-Timing", timing.header());
+    // Verifica separata (AGE-5951): campo a sé, letto dalla tabella con la connessione ordinaria.
+    const withVerifica = await withAuthoritativeVerifica(db, issue);
     res.json({
       ...issue,
+      description: withVerifica.description,
+      verifica: verificaView(withVerifica.verificaSalvata, withVerifica.description),
       ...inboxArchiveFields,
       goalId: goal?.id ?? issue.goalId,
       ancestors,
@@ -11108,6 +11237,26 @@ export function issueRoutes(
       res.status(result.created ? 201 : 200).json(doc);
     },
   );
+
+  registerIssueVerificationRoutes(router, {
+    db,
+    getIssue: (id) => svc.getById(id) as any,
+    getAccessibleResource: getAccessibleResource as any,
+    assertReadAllowed: (req, res, issue) => assertIssueReadAllowed(req, res, issue as any),
+    assertMutationAllowed: (req, res, issue) => assertAgentIssueMutationAllowed(req, res, issue as any, { allowVisibleIssueWrite: true }),
+    applyDescription: (issueId, description, actor) =>
+      svc.update(issueId, { description, actorAgentId: actor.agentId ?? null, actorUserId: actor.userId ?? null }),
+    addComment: (issueId, body, actor) => svc.addComment(issueId, body, actor),
+    wakeup: (agentId, options) => heartbeat.wakeup(agentId, options as any),
+    approverWork: verificationApproverWork(db, {
+      issues: svc as any,
+      wakeup: (agentId, options) => (opts.verificationApproverWakeup ?? heartbeat.wakeup)(agentId, options as any),
+    }),
+    closeIssue: async (issueId, comment) => {
+      await svc.addComment(issueId, comment, {}, { authorType: "system" });
+      await svc.update(issueId, { status: "done" });
+    },
+  });
 
   router.post("/issues/:id/documents/:key/lock", async (req, res) => {
     const id = req.params.id as string;
@@ -13679,6 +13828,71 @@ export function issueRoutes(
     },
   );
 
+  // Reroute a review escalated to a human after maxReviewRounds back to a
+  // configured agent reviewer of the same stage (AGE-9024, verdict AGE-9008).
+  // Authorization, preconditions and audit live in the service transaction;
+  // the generic PATCH keeps rejecting this move during the escalated hold.
+  router.post(
+    "/issues/:id/review-escalation/reroute",
+    validate(rerouteEscalatedReviewSchema),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const issue = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
+      if (!issue) return;
+      const actor = getActorInfo(req);
+      const result = await reviewEscalationRerouteService(db).reroute({
+        issueId: issue.id,
+        companyId: issue.companyId,
+        targetAgentId: req.body.targetAgentId,
+        reason: req.body.reason,
+        expectedStatusVersion: req.body.expectedStatusVersion,
+        idempotencyKey: req.body.idempotencyKey,
+        actor: actor.actorType === "agent"
+          ? { type: "agent", agentId: actor.actorId, runId: actor.runId }
+          : { type: "board", userId: actor.actorId, localImplicit: actor.actorSource === "local_implicit", runId: actor.runId },
+      });
+
+      if (result.comment) {
+        try {
+          await issueReferencesSvc.syncComment(result.comment.id);
+          await externalObjectsSvc.syncCommentSafely(result.comment.id);
+        } catch (err) {
+          logger.warn({ err, issueId: result.issue.id, commentId: result.comment.id }, "failed to sync review reroute comment");
+        }
+      }
+
+      // Wake only the new reviewer, after commit. A replay does not wake again.
+      let wakeQueued = false;
+      if (!result.replayed && result.issue.assigneeAgentId) {
+        try {
+          await enqueueReviewEscalationRerouteWakeup(result.issue.assigneeAgentId, {
+            source: "assignment",
+            triggerDetail: "system",
+            reason: "issue_assigned",
+            idempotencyKey: `review-escalation-reroute:${result.issue.id}:${req.body.idempotencyKey}`,
+            requestedByActorType: actor.actorType,
+            requestedByActorId: actor.actorId,
+            payload: {
+              issueId: result.issue.id,
+              mutation: "review_escalation_rerouted",
+              ...(result.comment ? { wakeCommentId: result.comment.id } : {}),
+            },
+            contextSnapshot: {
+              issueId: result.issue.id,
+              source: "issue.review_escalation_reroute",
+              ...(result.comment ? { wakeCommentId: result.comment.id } : {}),
+            },
+          });
+          wakeQueued = true;
+        } catch (err) {
+          logger.warn({ err, issueId: result.issue.id }, "failed to wake rerouted reviewer");
+        }
+      }
+
+      res.json({ issue: result.issue, commentId: result.comment?.id ?? null, replayed: result.replayed, wakeQueued });
+    },
+  );
+
   router.post(
     "/issues/:id/stalled-review-decision",
     validate(stalledReviewDecisionSchema),
@@ -13854,6 +14068,7 @@ export function issueRoutes(
       }
       next();
     },
+    captureVerificaField,
     validateIssueMutationBody(updateIssueRouteSchema),
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
@@ -13923,6 +14138,27 @@ export function issueRoutes(
         { allowVisibleIssueWrite: true },
       );
       if (!issueMutationAccess) return;
+      // Verifica separata (AGE-5951): prima di ogni scrittura. Un testo diverso dalla Verifica è un tentativo: 403,
+      // dati invariati, tentativo registrato e KO per l'agente.
+      const verificaOutcome = evaluateVerificaPatch(
+        await withAuthoritativeVerifica(db, existing),
+        existing.description,
+        { description: req.body.description, verifica: res.locals.verificaInBody },
+      );
+      if (verificaOutcome.kind === "tamper") {
+        await rejectVerificaTamper({
+          db,
+          req,
+          issue: existing,
+          proposta: verificaOutcome.proposta,
+          campo: verificaOutcome.campo,
+          via: "PATCH /api/issues/:id",
+          addSystemComment: (issueId, body) => svc.addComment(issueId, body, {}, { authorType: "system" }),
+        });
+      }
+      if (verificaOutcome.kind === "ok" && verificaOutcome.description !== req.body.description) {
+        req.body.description = verificaOutcome.description;
+      }
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
       const issueMutationAuthorizationReason =
         req.actor.type === "agent"
@@ -13933,6 +14169,25 @@ export function issueRoutes(
           : issueWriteAuthorizationReason(req, true);
 
       const actor = getActorInfo(req);
+      if (
+        ((req.body.status === "done" && existing.status !== "done") ||
+          (req.body.status === "cancelled" && existing.status !== "cancelled")) &&
+        req.actor.type !== "board"
+      ) {
+        // prova di chiusura (AGE-5163) e motivo di annullamento (AGE-5208): nel commento di questa richiesta, o nell'ultimo commento di chi chiude
+        let closingBody: string | null = typeof req.body.comment === "string" ? req.body.comment : null;
+        if (!closingBody && actor.agentId) {
+          const recent = await db
+            .select({ body: issueComments.body })
+            .from(issueComments)
+            .where(and(eq(issueComments.issueId, existing.id), eq(issueComments.authorAgentId, actor.agentId)))
+            .orderBy(desc(issueComments.createdAt))
+            .limit(1);
+          closingBody = recent[0]?.body ?? null;
+        }
+        if (req.body.status === "done") assertClosingProofs(await withAuthoritativeVerifica(db, existing), closingBody);
+        else assertCancelReason(existing, closingBody);
+      }
       const isClosed = isClosedIssueStatus(existing.status);
       const isBlocked = existing.status === "blocked";
       const normalizedAssigneeAgentId =
@@ -14067,7 +14322,21 @@ export function issueRoutes(
         req.actor.type === "agent" &&
         typeof updateFields.status === "string" &&
         updateFields.status !== existing.status &&
+        updateFields.status !== "cancelled" &&
         (isBlocked || (isClosed && !isClosedIssueStatus(updateFields.status)));
+      // Cancelling a blocked issue bypasses the resume gate above, so only the
+      // assignee agent may do it; other agents must go through the assignee or board.
+      if (
+        req.actor.type === "agent" &&
+        isBlocked &&
+        updateFields.status === "cancelled" &&
+        existing.assigneeAgentId !== req.actor.agentId
+      ) {
+        throw forbidden(
+          "Only the assignee agent can cancel a blocked issue; ask the assignee or the board.",
+          { code: "cancel_blocked_not_assignee", issueId: existing.id },
+        );
+      }
       if (
         resumeRequested !== true &&
         req.actor.type === "agent" &&
@@ -14149,6 +14418,7 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       const effectiveMoveToTodoRequested =
+        updateFields.status !== "cancelled" &&
         !assigneeSelfCommentOnTerminal &&
         !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
@@ -14863,7 +15133,8 @@ export function issueRoutes(
         Boolean(decision) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
-        reviewPolicySensitiveMutationRequested;
+        reviewPolicySensitiveMutationRequested ||
+        verificaOutcome.kind === "first";
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -14926,6 +15197,13 @@ export function issueRoutes(
 
             await persistReviewTransitionActivity(tx, updated);
 
+            if (verificaOutcome.kind === "first") {
+              // prima Verifica di un task che non l'aveva: la scrive crea-task con la sua connessione esclusiva,
+              // per ultima prima del commit; se non riesce l'errore annulla anche la nuova descrizione
+              await writeFirstVerifica({ issueId: updated.id, companyId: updated.companyId, testo: verificaOutcome.testo,
+                agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null });
+            }
+
             return updated;
           });
         } else {
@@ -14965,6 +15243,22 @@ export function issueRoutes(
       }
       for (const publication of postCommitActivityPublications)
         publishActivity(publication);
+      // The cancellation comment is saved below, after this flush: hand its
+      // «Annullato perché:» reason to the dependents' wake (AGE-9022).
+      const requestCancellationReason =
+        typeof req.body.comment === "string"
+          ? extractCancellationReason(req.body.comment)
+          : null;
+      if (requestCancellationReason) {
+        for (const action of postCommitIssueActions) {
+          if (
+            action.type === "wake_cancelled_blocker_dependents" &&
+            action.blockerIssueId === issue.id
+          ) {
+            action.cancellationReason = requestCancellationReason;
+          }
+        }
+      }
       await flushIssuePostCommitActions(postCommitIssueActions);
 
       if (enteringBlocked) {
@@ -16095,6 +16389,56 @@ export function issueRoutes(
           }
         }
 
+        if (becameTerminal) {
+          // Catena autonoma (AGE-5208): chi aspettava questo task, e il padre, riprende subito.
+          try {
+            const targets = await listChainTargets(db, {
+              id: issue.id,
+              companyId: issue.companyId,
+              parentId: issue.parentId ?? null,
+            });
+            const statuses = await agentStatuses(
+              db,
+              targets.map((t) => t.assigneeAgentId).filter((x): x is string => !!x),
+            );
+            const toWake = await resumeChain({
+              closed: { id: issue.id, identifier: issue.identifier ?? null, status: issue.status },
+              onError: (failedId, err) => logger.warn({ err, issueId: failedId }, "chain resume failed for one task"),
+              targets,
+              agentStatus: async (agentId) => statuses.get(agentId) ?? null,
+              addComment: (issueId, body) =>
+                svc.addComment(issueId, body, {}, { authorType: "system" }),
+            });
+            for (const w of toWake) {
+              if (wakeups.has(`${w.agentId}:${w.issueId}`)) continue;
+              addWakeup(w.agentId, {
+                source: "automation",
+                triggerDetail: "system",
+                reason: "issue_commented",
+                payload: {
+                  issueId: w.issueId,
+                  ...(w.commentId ? { commentId: w.commentId } : {}),
+                  mutation: "chain_resume",
+                },
+                requestedByActorType: "system",
+                requestedByActorId: "issue_chain_resume",
+                contextSnapshot: {
+                  issueId: w.issueId,
+                  taskId: w.issueId,
+                  ...(w.commentId ? { commentId: w.commentId, wakeCommentId: w.commentId } : {}),
+                  source: "issue.chain_resume",
+                  wakeReason: "issue_commented",
+                  closedIssueId: issue.id,
+                  closedIssueStatus: issue.status,
+                  chainRole: w.motivo,
+                },
+              });
+            }
+          } catch (err) {
+            logger.warn({ err, issueId: issue.id }, "chain resume after issue close failed");
+          }
+        }
+
         for (const { agentId, wakeup } of wakeups.values()) {
           heartbeat
             .wakeup(agentId, wakeup)
@@ -17203,6 +17547,7 @@ export function issueRoutes(
             interaction.payload.toolAction !== undefined,
         })
       ) {
+        armLostInteractionRecoveryAfterCreate();
         void heartbeat
           .wakeup(interaction.addresseeAgentId, {
             source: "automation",
