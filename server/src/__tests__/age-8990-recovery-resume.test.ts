@@ -131,14 +131,33 @@ describeDb("AGE-8990 provider quota resume past a legacy board hold", () => {
       expect(second.skippedByReason.provider_quota_monitor_active).toBe(1);
       expect((await issueRuns(f.issueId)).filter((run) => run.id !== runId)).toHaveLength(0);
 
-      // The quota returns: the due monitor wakes the assignee.
+      // The due monitor never replays a spent transient budget itself
+      // (develop #77 / AGE-8770): it only re-checks, the stranded sweep resumes.
       const tick = await heartbeat.tickIssueMonitors(new Date(issue!.monitorNextCheckAt!.getTime() + 1_000));
       expect(tick).toMatchObject({ triggered: 1, skipped: 0 });
-      // The agent's only slot is busy, so the due monitor lands as a wake request
-      // for the assignee (develop's #77 dispatch path), not yet as a run.
-      const wakes = await db.select().from(agentWakeupRequests).where(and(
-        eq(agentWakeupRequests.agentId, f.agentId), eq(agentWakeupRequests.reason, "issue_monitor_due")));
-      expect(wakes).toHaveLength(1);
+      expect((await issueRuns(f.issueId)).filter((run) => run.id !== runId)).toHaveLength(0);
+
+      // The quota returns (the agent ran successfully again): the sweep resumes
+      // the task exactly once, and the released hold is not filed again.
+      await db.insert(heartbeatRuns).values({
+        id: randomUUID(), companyId: f.companyId, agentId: f.agentId, invocationSource: "automation",
+        runtimeMode: "legacy", status: "succeeded", startedAt: new Date(), finishedAt: new Date(Date.now() + 1_000),
+        contextSnapshot: {},
+      });
+      const resumed = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+      const again = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+      const pendingRuns = (await issueRuns(f.issueId))
+        .filter((run) => run.id !== runId && !["failed", "succeeded", "cancelled"].includes(run.status));
+      const pendingWakes = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId)))
+        .filter((wake) => (wake.payload as Record<string, unknown> | null)?.issueId === f.issueId
+          && !["cancelled", "failed", "skipped"].includes(wake.status)
+          && !pendingRuns.some((run) => run.wakeupRequestId === wake.id));
+      const holds = await db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.sourceIssueId, f.issueId), eq(issueRecoveryActions.status, "active")));
+      const diagnostics = JSON.stringify({ tick, resumed, again, pendingRuns: pendingRuns.map((r) => r.status),
+        pendingWakes: pendingWakes.map((w) => [w.reason, w.status]), holds: holds.map((h) => [h.kind, h.ownerType]) });
+      expect(pendingRuns.length + pendingWakes.length, diagnostics).toBe(1);
+      expect(holds, diagnostics).toHaveLength(0);
     });
 
     it("keeps a board reconciliation decision when a quota run is swept", async () => {
