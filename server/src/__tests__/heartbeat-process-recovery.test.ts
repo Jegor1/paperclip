@@ -3290,6 +3290,81 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(runs).toHaveLength(0);
   });
 
+  const taskless = (agentId: string) => ({
+    source: "automation" as const,
+    triggerDetail: "system" as const,
+    reason: "heartbeat_wake",
+    requestedByActorType: "system" as const,
+    requestedByActorId: "test",
+    contextSnapshot: {},
+  });
+
+  async function enableRequireTaskForWake(agentId: string, adapterType: string) {
+    await db.update(agents).set({
+      adapterType,
+      runtimeConfig: { heartbeat: { enabled: true, intervalSec: 60, wakeOnDemand: true, requireTaskForWake: true } },
+    }).where(eq(agents.id, agentId));
+  }
+
+  for (const adapterType of ["codex_local", "claude_local"]) {
+    it(`AGE-7549 skips taskless wakes before the adapter for ${adapterType} without assigned work`, async () => {
+      const { companyId, agentId } = await seedIdleTimerAgentFixture();
+      await enableRequireTaskForWake(agentId, adapterType);
+      const run = await heartbeatService(db).wakeup(agentId, taskless(agentId));
+      expect(run).toBeNull();
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+      const requests = await selectRecoveryWakesByAgent(agentId);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({
+        companyId, reason: "heartbeat.wake.no_actionable_work", status: "skipped",
+      });
+      expect(await selectRecoveryRunsByAgent(agentId)).toHaveLength(0);
+    });
+
+    it(`AGE-7549 admits taskless wakes and explicit task wakes for ${adapterType} with a todo task`, async () => {
+      const { agentId, issueId } = await seedAssignedTodoNoRunFixture();
+      await enableRequireTaskForWake(agentId, adapterType);
+      const heartbeat = heartbeatService(db);
+      const run = await heartbeat.wakeup(agentId, taskless(agentId));
+      expect(run).not.toBeNull();
+      const requests = await selectRecoveryWakesByAgent(agentId);
+      expect(requests.some((r) => r.reason === "heartbeat.wake.no_actionable_work")).toBe(false);
+      const explicit = await heartbeat.wakeup(agentId, {
+        ...taskless(agentId), reason: "issue_commented", contextSnapshot: { issueId },
+      });
+      expect(explicit).not.toBeNull();
+    });
+  }
+
+  it("AGE-7549 lets an explicit task wake through even with no actionable work", async () => {
+    const { agentId, issueId } = await seedAssignedTodoNoRunFixture();
+    await enableRequireTaskForWake(agentId, "claude_local");
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+    const run = await heartbeatService(db).wakeup(agentId, {
+      ...taskless(agentId), reason: "issue_commented", contextSnapshot: { issueId },
+    });
+    expect(run).not.toBeNull();
+  });
+
+  it("AGE-7549 admits the wake when the work check fails", async () => {
+    const { agentId } = await seedIdleTimerAgentFixture();
+    await enableRequireTaskForWake(agentId, "codex_local");
+    const spy = vi.spyOn(db, "select").mockImplementationOnce(() => { throw new Error("db down"); });
+    try {
+      const requests0 = await heartbeatService(db).wakeup(agentId, taskless(agentId)).catch(() => "threw");
+      expect((await selectRecoveryWakesByAgent(agentId)).some((r) => r.reason === "heartbeat.wake.no_actionable_work")).toBe(false);
+      void requests0;
+    } finally { spy.mockRestore(); }
+  });
+
+  it("AGE-7549 leaves agents without requireTaskForWake untouched", async () => {
+    const { agentId } = await seedIdleTimerAgentFixture();
+    const run = await heartbeatService(db).wakeup(agentId, taskless(agentId));
+    const requests = await selectRecoveryWakesByAgent(agentId);
+    expect(requests.some((r) => r.reason === "heartbeat.wake.no_actionable_work")).toBe(false);
+    void run;
+  });
+
   it("recovers legacy startup before adapter.invoke using the claimed adapter identity", async () => {
     const f = await seedRunFixture({ agentStatus: "idle", adapterType: "claude_local" });
     await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId));

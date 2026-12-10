@@ -431,6 +431,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           heartbeat.issueOnlyTimer,
         false,
       ),
+      // AGE-7549: untargeted non-timer wakes follow the same gate as timers.
+      requireTaskForWake: asBoolean(heartbeat.requireTaskForWake, false),
       maxDailyRuns: normalizeOptionalNonNegativeInteger(
         heartbeat.maxDailyRuns ??
           heartbeat.dailyRunLimit ??
@@ -594,7 +596,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return cancelled;
   }
 
-  async function hasActionableTimerWork(agent: typeof agents.$inferSelect) {
+  /** First assigned todo/in_progress issue id, or null when none exists. */
+  async function findActionableTimerIssueId(agent: typeof agents.$inferSelect): Promise<string | null> {
     const row = await db
       .select({ id: issues.id })
       .from(issues)
@@ -609,9 +612,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           nonIdleSlackIssueCondition(),
         ),
       )
+      .orderBy(asc(issues.createdAt))
       .limit(1)
       .then((rows) => rows[0] ?? null);
-    return Boolean(row);
+    return row?.id ?? null;
+  }
+
+  async function hasActionableTimerWork(agent: typeof agents.$inferSelect) {
+    return Boolean(await findActionableTimerIssueId(agent));
   }
 
   async function nextTimerHeartbeatAt(agent: typeof agents.$inferSelect, now = new Date()): Promise<number | null> {
@@ -1109,6 +1117,36 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .limit(1);
       if (settlingOwner) return null;
     }
+    // AGE-7549: a wake that names no task, comment or conversation is admitted
+    // only when the agent has assigned work. A failing check never drops work.
+    if (
+      policy.requireTaskForWake &&
+      source !== "timer" &&
+      !issueId &&
+      !wakeCommentId &&
+      !opts.manualUserWake &&
+      !opts.taskRetryRequestId &&
+      !readNonEmptyString(enrichedContextSnapshot.taskId) &&
+      !effectiveTaskKey &&
+      !isConversationAdapter(agent.adapterType)
+    ) {
+      let selectedIssueId: string | null = null;
+      let checkFailed = false;
+      try {
+        selectedIssueId = await findActionableTimerIssueId(agent);
+      } catch {
+        checkFailed = true;
+      }
+      if (!checkFailed && !selectedIssueId) {
+        await writeSkippedHeartbeatRequest("heartbeat.wake.no_actionable_work", {
+          reason:
+            "No assigned todo or in_progress issue requires this agent before adapter invocation.",
+        });
+        return null;
+      }
+      if (selectedIssueId) enrichedContextSnapshot.preflightSelectedIssueId = selectedIssueId;
+    }
+
     if (issueId) {
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(
         run.companyId,
