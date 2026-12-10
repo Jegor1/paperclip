@@ -66,10 +66,8 @@ describeEmbeddedPostgres("attention service", () => {
   }, 30_000);
 
   afterEach(async () => {
-
-
     await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
-  });
+  }, 120_000); // truncating the ~16k-row bulk tests exceeds the 30 s default hook timeout under load
 
   afterAll(async () => {
     await db?.$client.end({ timeout: 1 });
@@ -1222,7 +1220,7 @@ describeEmbeddedPostgres("attention service", () => {
       && event.table === "heartbeat_runs" && (event.operation === "select" || event.operation === "execute"));
     expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
     expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeLessThan(4);
-  }, 180_000);
+  }, 600_000); // ~16k run + event rows via embedded Postgres: 83 s alone, >180 s when suites share a non-root host
 
   it("checks more failed runs for a newer run than one statement can bind", async () => {
     const { companyId, workerId, reviewerId } = await seedCompany("ATQ");
@@ -1256,7 +1254,7 @@ describeEmbeddedPostgres("attention service", () => {
     });
     expect(feed.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id).sort())
       .toEqual([...keptIds].sort());
-  }, 180_000);
+  }, 600_000); // ~16k run + event rows via embedded Postgres: 83 s alone, >180 s when suites share a non-root host
 
   it("enriches interaction details with project, workspace, plan metadata, and images", async () => {
     const { companyId, workerId } = await seedCompany("ATE");
