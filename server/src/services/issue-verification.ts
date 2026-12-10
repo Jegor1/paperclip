@@ -587,7 +587,7 @@ export function issueVerificationService(db: Db, deps: {
 // Scelta (AGE-5163, dopo AGE-5161 chiuso il 25/11 senza che nessuna condizione fosse soddisfatta): il server non può
 // giudicare se la prova è vera, ma può impedire una chiusura senza prove dichiarate. Formato fisso, una riga per condizione:
 //   PROVA 1: <comando, file, URL o numero che la dimostra>
-// Servono tante righe PROVA quante sono le condizioni (numerate 1..N) e ognuna con almeno 20 caratteri di prova.
+// Serve una PROVA per ogni condizione obbligatoria o per una delle alternative (numerate 1..N), lunga almeno 20 caratteri.
 // Jegor (board) chiude senza questo vincolo.
 
 export function verificaItems(text: string | null | undefined): string[] {
@@ -597,19 +597,44 @@ export function verificaItems(text: string | null | undefined): string[] {
     .filter((item): item is string => item !== null);
 }
 
+/** Ogni gruppo richiede una prova; «Oppure» unisce la condizione alla precedente. */
+function closingProofGroups(text: string | null | undefined): number[][] {
+  const groups: number[][] = [];
+  let next = 0;
+  let pendingAlternative = false;
+  for (const line of normalizeVerificaText(text ?? "").split("\n")) {
+    if (/^\s*(?:\*\*)?oppure\s*:?(?:\*\*)?\s*$/i.test(line)) {
+      pendingAlternative = true;
+      continue;
+    }
+    const item = /^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$/.exec(line)?.[1];
+    if (!item) {
+      if (line.trim()) pendingAlternative = false;
+      continue;
+    }
+    next += 1;
+    if (groups.length > 0 && (pendingAlternative || /^oppure\b/i.test(item))) {
+      groups[groups.length - 1]!.push(next);
+    } else {
+      groups.push([next]);
+    }
+    pendingAlternative = false;
+  }
+  return groups;
+}
+
 export function missingClosingProofs(verificaText: string | null | undefined, commentBody: string | null | undefined): number[] {
-  const n = verificaItems(verificaText).length;
   const proofs = new Map<number, string>();
   for (const line of (commentBody ?? "").replace(/\r\n?/g, "\n").split("\n")) {
     const m = /^\s*(?:[-*>]\s*)?\**PROVA\s+(\d+)\**\s*[:.\-–]\s*(.*\S)\s*$/i.exec(line);
     if (m) proofs.set(Number(m[1]), m[2]!.trim());
   }
-  const missing: number[] = [];
-  for (let i = 1; i <= n; i += 1) {
-    const proof = proofs.get(i);
-    if (!proof || proof.length < 20 || PLACEHOLDER_RE.test(proof)) missing.push(i);
-  }
-  return missing;
+  return closingProofGroups(verificaText)
+    .filter((group) => !group.some((i) => {
+      const proof = proofs.get(i);
+      return proof && proof.length >= 20 && !PLACEHOLDER_RE.test(proof);
+    }))
+    .map((group) => group[0]!);
 }
 
 export function assertClosingProofs(issue: { description: string | null; originKind?: string | null; status: string }, commentBody: string | null | undefined) {
@@ -619,7 +644,7 @@ export function assertClosingProofs(issue: { description: string | null; originK
   const missing = missingClosingProofs(parsed.text, commentBody);
   if (missing.length === 0) return;
   throw unprocessable(
-    "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione della verifica, una riga per condizione "
+    "Chiusura rifiutata: il commento di chiusura deve riportare la prova di ogni condizione obbligatoria della verifica, o di almeno un'alternativa per gruppo, una riga per prova "
       + "nel formato «PROVA <n>: <comando, file, URL o numero che la dimostra>». Mancano o sono vuote le prove: "
       + missing.join(", ") + ". Condizioni:\n"
       + verificaItems(parsed.text).map((item, i) => `${i + 1}. ${item}`).join("\n")

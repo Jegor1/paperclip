@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertClosingProofs,
+  missingClosingProofs,
   assertVerificaBeforeWork,
   assertVerificaOnCreate,
   assertVerificaOnUpdate,
@@ -164,5 +165,27 @@ describe("prove di chiusura", () => {
   });
   it("rifiuta prove segnaposto o troppo corte", () => {
     expect(() => assertClosingProofs(issue, "PROVA 1: ok\nPROVA 2: fatto")).toThrow();
+  });
+});
+
+describe("alternative nella Verifica (AGE-8925)", () => {
+  const first = "- `store.py token` restituisce un token valido, con riga PROVA nel task (senza stampare i valori).";
+  const second = "- Oppure commento motivato: nessuna strada senza Jegor, con cosa serve esattamente.";
+  const mandatory = "- Il rapporto tests/chiusura.txt contiene il risultato del controllo obbligatorio.";
+  const proof1 = "PROVA 1: `store.py token` restituisce token valido, valori non stampati nel log";
+  const proof2 = "PROVA 2: commento in /lavori/AGE-5426/esito.txt spiega la strada senza Jegor";
+  const issue = (items: string) => ({ description: `## Verifica\n${items}`, originKind: "manual", status: "in_progress" });
+
+  it("chiude con la prima alternativa valida, senza PROVA 2", () => {
+    expect(missingClosingProofs(`${first}\n${second}`, proof1)).toEqual([]);
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), proof1)).not.toThrow();
+  });
+  it("accetta anche la seconda alternativa e un blocco introdotto da Oppure", () => {
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), proof2)).not.toThrow();
+    expect(() => assertClosingProofs(issue(`${first}\nOppure\n- commento in /lavori/AGE-5426/esito.txt che documenta la via alternativa`), proof1)).not.toThrow();
+  });
+  it("rifiuta la condizione congiuntiva obbligatoria senza PROVA 3", () => {
+    expect(missingClosingProofs(`${first}\n${second}\n${mandatory}`, proof1)).toEqual([3]);
+    expect(() => assertClosingProofs(issue(`${first}\n${second}\n${mandatory}`), proof1)).toThrow(/3/);
   });
 });
