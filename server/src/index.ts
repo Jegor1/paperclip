@@ -1,4 +1,5 @@
 import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
+import { sharedHumanRequestService } from "./services/shared-human-requests.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
 import { registerToolConnectionHealthWork } from "./services/tool-connection-health-work.js";
 import { approvalQueueSeedingService, registerApprovalQueueSeedingWork } from "./services/approval-queue-seeding-work.js";
@@ -2204,6 +2205,15 @@ async function startServerWithDatabaseTeardown(
               const swept = await heartbeat.sweepStaleIssueLocks();
               if (swept.cleared > 0) {
                 logger.warn({ ...swept }, "periodic stale-lock sweeper cleared issue locks");
+              }
+            })
+            .then(async () => {
+              // AGE-8349: deadlines and single outcome of shared human requests.
+              const shared = await sharedHumanRequestService(db as any).sweep(new Date(), {
+                wake: (agentId, options) => heartbeat.wakeup(agentId, options),
+              });
+              if (shared.expired > 0 || shared.reconciled > 0 || shared.woken > 0) {
+                logger.info({ ...shared }, "shared human requests: deadlines and outcomes dispatched");
               }
             })
             .catch((err) => {
