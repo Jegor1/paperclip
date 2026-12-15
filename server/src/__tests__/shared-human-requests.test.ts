@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents,
+  authUsers,
   companies,
   companyMemberships,
   createDb,
@@ -71,6 +72,7 @@ describePostgres("shared human requests (AGE-8348)", () => {
       { id: agentA, companyId, name: "Coder A", role: "engineer", adapterType: "codex_local" },
       { id: agentB, companyId, name: "Coder B", role: "engineer", adapterType: "codex_local" },
     ]);
+    await db.insert(authUsers).values({ id: boardUserId, name: "Board", email: `${randomUUID()}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: boardUserId, status: "active", membershipRole: "owner" });
   }, 60_000);
   afterAll(async () => { await database?.cleanup(); });
