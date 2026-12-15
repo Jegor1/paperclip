@@ -92,12 +92,13 @@ export function sharedHumanRequestService(db: Db) {
       const canonical = canonicalHumanRequestScope(input);
       const addresseeUserId = input.addresseeUserId.trim();
       if (!addresseeUserId) throw unprocessable("A human request needs a human addressee", { code: "human_request_invalid_scope" });
-      const key = [issue.companyId, addresseeUserId, canonical.decisionKind, canonical.action, canonical.digest].join("\u0000");
+      const key = [issue.companyId, addresseeUserId, canonical.decisionKind, canonical.action, canonical.digest];
+      const lockKey = JSON.stringify(key);
 
       return db.transaction(async (tx) => {
         // Serialize every request with this exact key; the partial unique index
         // on pending rows is the final guarantee.
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 8348))`);
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 8348))`);
         const [pending] = await tx.select().from(sharedHumanRequests).where(and(
           eq(sharedHumanRequests.companyId, issue.companyId),
           eq(sharedHumanRequests.addresseeUserId, addresseeUserId),
