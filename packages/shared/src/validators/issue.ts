@@ -1821,6 +1821,7 @@ export const requestConfirmationResultSchema = z.object({
     "withdrawn",
     "issue_closed",
     "addressee_deleted",
+    "deadline_expired",
   ]),
   reason: z.string().trim().max(4000).nullable().optional(),
   commentId: z.string().guid().nullable().optional(),

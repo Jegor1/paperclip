@@ -17291,6 +17291,11 @@ export function issueRoutes(
     title: z.string().trim().min(1).max(240),
     prompt: z.string().trim().min(1).max(1000),
     detailsMarkdown: z.string().max(8000).nullable().optional(),
+    // AGE-8349: application deadline (default 72 h) and the child task whose
+    // work depends on the answer (cancelled on no or expiry).
+    expiresAt: z.string().datetime({ offset: true }).optional(),
+    expiresInHours: z.number().positive().max(14 * 24).optional(),
+    dependentIssueId: z.string().uuid().nullable().optional(),
   });
 
   router.post(
