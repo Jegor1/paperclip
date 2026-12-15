@@ -45,6 +45,11 @@ policy R1–R8 sono di AGE-8349; la migrazione storica è di AGE-8350.
 ## Analyze
 - Concorrenza: il lock consultivo serializza le richieste con la stessa chiave; la seconda vede la riga
   pendente e si iscrive. Indice unico parziale come garanzia finale.
-- Finestra residua: se il commit della riga fallisce dopo la creazione dell'interazione resta
-  un'interazione senza richiesta (nessuna autorizzazione estesa: la chiave non è registrata).
+- Interazione orfana: se insert o commit della riga falliscono dopo la creazione dell'interazione,
+  l'interazione viene ritirata (withdraw best-effort) prima di propagare l'errore.
+- Idempotency (revisione QA): la chiave dell'interazione è unica per singola richiesta
+  (`shared-human-request:<digest>:<uuid>`), mai solo per perimetro. Una chiave deterministica
+  farebbe ripubblicare allo stesso task una card già accettata (sì vecchio esteso a richiesta
+  nuova) o darebbe 409 permanente con un testo diverso. Test: stesso task dopo chiusura →
+  nuova card pendente; testo diverso → nuova richiesta.
 - Nessun task assegnato a Jegor viene creato.

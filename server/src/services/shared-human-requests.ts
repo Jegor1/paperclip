@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issueThreadInteractions, sharedHumanRequestSubscribers, sharedHumanRequests } from "@paperclipai/db";
@@ -95,85 +95,105 @@ export function sharedHumanRequestService(db: Db) {
       const key = [issue.companyId, addresseeUserId, canonical.decisionKind, canonical.action, canonical.digest];
       const lockKey = JSON.stringify(key);
 
-      return db.transaction(async (tx) => {
-        // Serialize every request with this exact key; the partial unique index
-        // on pending rows is the final guarantee.
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 8348))`);
-        const [pending] = await tx.select().from(sharedHumanRequests).where(and(
-          eq(sharedHumanRequests.companyId, issue.companyId),
-          eq(sharedHumanRequests.addresseeUserId, addresseeUserId),
-          eq(sharedHumanRequests.decisionKind, canonical.decisionKind),
-          eq(sharedHumanRequests.action, canonical.action),
-          eq(sharedHumanRequests.scopeDigest, canonical.digest),
-          eq(sharedHumanRequests.status, "pending"),
-        ));
-        if (pending) {
-          const [interaction] = await tx.select({ status: issueThreadInteractions.status })
-            .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId));
-          if (interaction?.status === "pending") {
-            await subscribe(tx as unknown as Db, pending, issue.id, actor);
-            return { request: pending, created: false };
+      // Set once the card exists; the card lives on its own connection, so if
+      // this transaction then fails (insert or commit) it must not stay
+      // pending without the request row that lets other tasks subscribe.
+      let createdInteractionId: string | null = null;
+      try {
+        return await db.transaction(async (tx) => {
+          // Serialize every request with this exact key; the partial unique index
+          // on pending rows is the final guarantee.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 8348))`);
+          const [pending] = await tx.select().from(sharedHumanRequests).where(and(
+            eq(sharedHumanRequests.companyId, issue.companyId),
+            eq(sharedHumanRequests.addresseeUserId, addresseeUserId),
+            eq(sharedHumanRequests.decisionKind, canonical.decisionKind),
+            eq(sharedHumanRequests.action, canonical.action),
+            eq(sharedHumanRequests.scopeDigest, canonical.digest),
+            eq(sharedHumanRequests.status, "pending"),
+          ));
+          if (pending) {
+            const [interaction] = await tx.select({ status: issueThreadInteractions.status })
+              .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId));
+            if (interaction?.status === "pending") {
+              await subscribe(tx as unknown as Db, pending, issue.id, actor);
+              return { request: pending, created: false };
+            }
+            // The card was answered, expired or withdrawn: an earlier answer is
+            // never stretched to a new request.
+            await tx.update(sharedHumanRequests)
+              .set({ status: terminalStatusFor(interaction?.status), updatedAt: new Date() })
+              .where(eq(sharedHumanRequests.id, pending.id));
           }
-          // The card was answered, expired or withdrawn: an earlier answer is
-          // never stretched to a new request.
-          await tx.update(sharedHumanRequests)
-            .set({ status: terminalStatusFor(interaction?.status), updatedAt: new Date() })
-            .where(eq(sharedHumanRequests.id, pending.id));
-        }
 
-        // The interaction is created on its own connection before this
-        // transaction writes rows referencing the issue, so its issue
-        // FOR UPDATE lock never waits on us.
-        const resourceList = canonical.resources.map((resource) => `- \`${resource}\``).join("\n");
-        const interaction = await issueThreadInteractionService(db).create(
-          issue,
-          {
-            kind: "request_confirmation",
-            title: input.title,
-            summary: `${canonical.decisionKind} · ${canonical.action}`,
-            addresseeUserId,
-            resolverPolicy: "human_only",
-            continuationPolicy: "wake_assignee",
-            sourceRunId: input.sourceRunId ?? null,
-            idempotencyKey: `shared-human-request:${canonical.digest}`.slice(0, 255),
-            payload: {
-              version: 1,
-              prompt: input.prompt,
-              supersedeOnUserComment: false,
-              detailsMarkdown: [
-                input.detailsMarkdown?.trim() || null,
-                `**Tipo:** ${canonical.decisionKind} · **Azione:** ${canonical.action}`,
-                `**Perimetro esatto** (${canonical.resources.length}):\n${resourceList}`,
-                Object.keys(canonical.scope).length ? `**Ambito:** \`${canonicalJson(canonical.scope)}\`` : null,
-              ].filter(Boolean).join("\n\n").slice(0, 20000),
+          // The interaction is created on its own connection before this
+          // transaction writes rows referencing the issue, so its issue
+          // FOR UPDATE lock never waits on us.
+          const resourceList = canonical.resources.map((resource) => `- \`${resource}\``).join("\n");
+          const interaction = await issueThreadInteractionService(db).create(
+            issue,
+            {
+              kind: "request_confirmation",
+              title: input.title,
+              summary: `${canonical.decisionKind} · ${canonical.action}`,
+              addresseeUserId,
+              resolverPolicy: "human_only",
+              continuationPolicy: "wake_assignee",
+              sourceRunId: input.sourceRunId ?? null,
+              // One key per request, never per perimeter: a deterministic key would
+              // let the interaction service replay an earlier (already answered)
+              // card for the same task, or 409 forever on a reworded prompt.
+              idempotencyKey: `shared-human-request:${canonical.digest}:${randomUUID()}`,
+              payload: {
+                version: 1,
+                prompt: input.prompt,
+                supersedeOnUserComment: false,
+                detailsMarkdown: [
+                  input.detailsMarkdown?.trim() || null,
+                  `**Tipo:** ${canonical.decisionKind} · **Azione:** ${canonical.action}`,
+                  `**Perimetro esatto** (${canonical.resources.length}):\n${resourceList}`,
+                  Object.keys(canonical.scope).length ? `**Ambito:** \`${canonicalJson(canonical.scope)}\`` : null,
+                ].filter(Boolean).join("\n\n").slice(0, 20000),
+              },
             },
-          },
-          {
-            agentId: actor.agentId ?? null,
-            runId: actor.runId ?? null,
-            userId: actor.userId ?? null,
-            identityContextId: actor.identityContextId ?? null,
-          },
-          // A shared card must not be expired by the same agent asking for a
-          // different perimeter on this task.
-          { supersedePendingSiblingInteractions: false },
-        );
-        const [created] = await tx.insert(sharedHumanRequests).values({
-          companyId: issue.companyId,
-          addresseeUserId,
-          decisionKind: canonical.decisionKind,
-          action: canonical.action,
-          scopeDigest: canonical.digest,
-          resources: canonical.resources,
-          scope: canonical.scope,
-          originIssueId: issue.id,
-          interactionId: interaction.id,
-          createdByAgentId: actor.agentId ?? null,
-          createdByUserId: actor.userId ?? null,
-        }).returning();
-        await subscribe(tx as unknown as Db, created!, issue.id, actor);
-        return { request: created!, created: true };
-      });
+            {
+              agentId: actor.agentId ?? null,
+              runId: actor.runId ?? null,
+              userId: actor.userId ?? null,
+              identityContextId: actor.identityContextId ?? null,
+            },
+            // A shared card must not be expired by the same agent asking for a
+            // different perimeter on this task.
+            { supersedePendingSiblingInteractions: false },
+          );
+          createdInteractionId = interaction.id;
+          const [created] = await tx.insert(sharedHumanRequests).values({
+            companyId: issue.companyId,
+            addresseeUserId,
+            decisionKind: canonical.decisionKind,
+            action: canonical.action,
+            scopeDigest: canonical.digest,
+            resources: canonical.resources,
+            scope: canonical.scope,
+            originIssueId: issue.id,
+            interactionId: interaction.id,
+            createdByAgentId: actor.agentId ?? null,
+            createdByUserId: actor.userId ?? null,
+          }).returning();
+          await subscribe(tx as unknown as Db, created!, issue.id, actor);
+          return { request: created!, created: true };
+        });
+      } catch (error) {
+        if (createdInteractionId) {
+          await issueThreadInteractionService(db).withdrawInteraction(
+            issue,
+            createdInteractionId,
+            { reason: "Shared human request could not be recorded" },
+            { agentId: actor.agentId ?? null, runId: actor.runId ?? null, userId: actor.userId ?? null },
+          ).catch(() => undefined);
+        }
+        throw error;
+      }
     },
 
     /**

@@ -177,4 +177,33 @@ describePostgres("shared human requests (AGE-8348)", () => {
     expect(b.created).toBe(true);
     expect(b.request.id).not.toBe(a.request.id);
   });
+
+  it("the same task asking the same perimeter again after an answer gets a new pending card, never the old yes", async () => {
+    const task = await agentIssue(agentA);
+    const svc = sharedHumanRequestService(db);
+    const a = await svc.requestOrSubscribe(task, input(["stessa/x"]), { agentId: agentA });
+    await issueThreadInteractionService(db).acceptInteraction(
+      { id: task.id, companyId, projectId: null, goalId: null, status: task.status },
+      a.request.interactionId, {}, { userId: boardUserId },
+    );
+    publications.interactionIds.length = 0;
+
+    const b = await svc.requestOrSubscribe(task, input(["stessa/x"]), { agentId: agentA });
+    expect(b.created).toBe(true);
+    expect(b.request.id).not.toBe(a.request.id);
+    expect(b.request.interactionId).not.toBe(a.request.interactionId);
+    expect(await svc.outcomeForIssue(task.id, b.request.id)).toBe("pending");
+    expect(publications.interactionIds).toEqual([b.request.interactionId]);
+
+    // A different wording for the same perimeter on the same task is a new
+    // request too, not a permanent idempotency conflict.
+    await issueThreadInteractionService(db).rejectInteraction(
+      { id: task.id, companyId, projectId: null, goalId: null, status: task.status },
+      b.request.interactionId, {}, { userId: boardUserId },
+    );
+    const c = await svc.requestOrSubscribe(task, { ...input(["stessa/x"]), prompt: "Riformulo: posso cancellarlo?" }, { agentId: agentA });
+    expect(c.created).toBe(true);
+    expect(c.request.interactionId).not.toBe(b.request.interactionId);
+    expect(await svc.outcomeForIssue(task.id, c.request.id)).toBe("pending");
+  });
 });
