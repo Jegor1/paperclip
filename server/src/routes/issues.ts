@@ -7155,6 +7155,29 @@ export function issueRoutes(
       return false;
     }
     if (!issue.assigneeAgentId) {
+      if (issue.assigneeUserId) {
+        const decision = await access.decide({
+          actor: req.actor,
+          action: "tasks:request_user_follow_up",
+          resource: { type: "issue", companyId: issue.companyId, issueId: issue.id,
+            assigneeAgentId: null, assigneeUserId: issue.assigneeUserId, status: issue.status },
+          scope: { issueId: issue.id, userId: issue.assigneeUserId, operation: "request_user_follow_up" },
+        });
+        if (decision.allowed) {
+          await logActivity(db, {
+            companyId: issue.companyId,
+            ...getActorInfo(req),
+            action: "issue.user_follow_up_authority_checked",
+            entityType: "issue",
+            entityId: issue.id,
+            details: { assigneeUserId: issue.assigneeUserId,
+              permissionDecision: { action: decision.action, reason: decision.reason } },
+          });
+          return true;
+        }
+        res.status(403).json({ error: decision.explanation, details: authorizationDeniedDetails(decision) });
+        return false;
+      }
       res.status(409).json({
         error: "Issue follow-up requires an assigned agent",
         details: { issueId: issue.id, actorAgentId },
@@ -7191,11 +7214,11 @@ export function issueRoutes(
 
   async function requireRecoveryActionAuthority(
     req: Request,
-    issue: { id: string; companyId: string; assigneeAgentId: string | null },
+    issue: { id: string; companyId: string; assigneeAgentId: string | null; assigneeUserId?: string | null },
     activeRecoveryAction: Awaited<
       ReturnType<typeof recoveryActionsSvc.getActiveForIssue>
     >,
-    input: { source: "issue_update" | "recovery_action_resolution" },
+    input: { source: "issue_update" | "recovery_action_resolution"; reassignmentTargetAgentId?: string | null },
   ) {
     if (req.actor.type !== "agent") return true;
     if (!activeRecoveryAction) return true;
@@ -7216,6 +7239,15 @@ export function issueRoutes(
       return true;
     }
     if (activeRecoveryAction.ownerAgentId === actorAgentId) return true;
+    if (input.source === "issue_update" && issue.assigneeUserId == null &&
+        input.reassignmentTargetAgentId && input.reassignmentTargetAgentId !== issue.assigneeAgentId) {
+      const decision = await access.decide({ actor: req.actor, action: "tasks:break_delegation_cycle",
+        resource: { type: "issue", companyId: issue.companyId, issueId: issue.id,
+          assigneeAgentId: input.reassignmentTargetAgentId },
+        scope: { issueId: issue.id, targetAgentId: input.reassignmentTargetAgentId,
+          operation: "reassign_recovery_source" } });
+      if (decision.allowed) return true;
+    }
     if (
       activeRecoveryAction.ownerAgentId &&
       (await hasActiveCheckoutManagementOverride(
@@ -7259,10 +7291,12 @@ export function issueRoutes(
       companyId: string;
       status: string;
       assigneeAgentId: string | null;
+      assigneeUserId?: string | null;
       checkoutRunId?: string | null;
       executionRunId?: string | null;
       executionState?: unknown;
     },
+    reassignmentTargetAgentId?: string | null,
   ) {
     if (req.actor.type !== "agent") return;
     const actorAgentId = req.actor.agentId;
@@ -7279,7 +7313,20 @@ export function issueRoutes(
         issue.assigneeAgentId,
       )),
     );
-    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant) {
+    let delegatedReassignmentAllowed = false;
+    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant &&
+        issue.assigneeUserId == null && reassignmentTargetAgentId &&
+        reassignmentTargetAgentId !== issue.assigneeAgentId) {
+      const decision = await access.decide({ actor: req.actor, action: "tasks:break_delegation_cycle",
+        resource: { type: "issue", companyId: issue.companyId, issueId: issue.id,
+          assigneeAgentId: reassignmentTargetAgentId },
+        scope: { issueId: issue.id, targetAgentId: reassignmentTargetAgentId,
+          operation: "reassign_recovery_source" } });
+      if (decision.allowed) {
+        delegatedReassignmentAllowed = true;
+      }
+    }
+    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant && !delegatedReassignmentAllowed) {
       throw forbidden(
         "Recovery ownership does not authorize this source issue mutation",
         {
@@ -7316,6 +7363,11 @@ export function issueRoutes(
           executionRunId: issue.executionRunId ?? null,
         },
       );
+    }
+    if (delegatedReassignmentAllowed) {
+      await logActivity(db, { companyId: issue.companyId, ...getActorInfo(req),
+        action: "issue.recovery_reassignment_authority_checked", entityType: "issue", entityId: issue.id,
+        details: { previousAssigneeAgentId: issue.assigneeAgentId, assigneeAgentId: reassignmentTargetAgentId } });
     }
     if (
       isSourceOwner &&
@@ -7840,6 +7892,8 @@ export function issueRoutes(
    * Self-assigned decomposition is not delegation back to another agent.
    */
   async function assertNoAgentDelegationCycle(input: {
+    req: Request;
+    companyId: string;
     actorType: string;
     actorAgentId: string | null | undefined;
     parentIssueId: string | null | undefined;
@@ -7853,6 +7907,26 @@ export function issueRoutes(
       input.assigneeAgentId,
     );
     if (!ancestor) return;
+    const decision = await access.decide({
+      actor: input.req.actor,
+      action: "tasks:break_delegation_cycle",
+      resource: { type: "issue", companyId: input.companyId, issueId: input.parentIssueId,
+        assigneeAgentId: input.assigneeAgentId },
+      scope: { issueId: input.parentIssueId, targetAgentId: input.assigneeAgentId,
+        operation: "break_delegation_cycle" },
+    });
+    if (decision.allowed) {
+      await logActivity(db, {
+        companyId: input.companyId,
+        ...getActorInfo(input.req),
+        action: "issue.delegation_cycle_authority_checked",
+        entityType: "issue",
+        entityId: input.parentIssueId,
+        details: { ancestorIssueId: ancestor.id, assigneeAgentId: input.assigneeAgentId,
+          permissionDecision: { action: decision.action, reason: decision.reason } },
+      });
+      return;
+    }
     throw conflict(
       `Delegation cycle: ${ancestor.identifier ?? "an ancestor issue"} in this chain was created by the agent this child would be assigned to. ` +
         "Complete the remaining work in your own issue, leave the child unassigned, or escalate to a board operator — do not delegate the work back to the agent that delegated it to you.",
@@ -12707,6 +12781,8 @@ export function issueRoutes(
       )
         return;
       await assertNoAgentDelegationCycle({
+        req,
+        companyId,
         actorType: req.actor.type,
         actorAgentId: req.actor.agentId,
         parentIssueId:
@@ -13171,6 +13247,8 @@ export function issueRoutes(
           { actorType: req.actor.type },
         );
       await assertNoAgentDelegationCycle({
+        req,
+        companyId: parent.companyId,
         actorType: req.actor.type,
         actorAgentId: req.actor.agentId,
         parentIssueId: parent.id,
@@ -14350,19 +14428,6 @@ export function issueRoutes(
         updateFields.status !== existing.status &&
         updateFields.status !== "cancelled" &&
         (isBlocked || (isClosed && !isClosedIssueStatus(updateFields.status)));
-      // Cancelling a blocked issue bypasses the resume gate above, so only the
-      // assignee agent may do it; other agents must go through the assignee or board.
-      if (
-        req.actor.type === "agent" &&
-        isBlocked &&
-        updateFields.status === "cancelled" &&
-        existing.assigneeAgentId !== req.actor.agentId
-      ) {
-        throw forbidden(
-          "Only the assignee agent can cancel a blocked issue; ask the assignee or the board.",
-          { code: "cancel_blocked_not_assignee", issueId: existing.id },
-        );
-      }
       if (
         resumeRequested !== true &&
         req.actor.type === "agent" &&
@@ -14396,11 +14461,16 @@ export function issueRoutes(
             )
           : null;
       if (recoveryRelevantSourceMutationRequested) {
+        const delegatedReassignmentTarget = normalizedAssigneeAgentId !== undefined &&
+          req.body.status === undefined && req.body.assigneeUserId === undefined &&
+          req.body.blockedByIssueIds === undefined && req.body.executionPolicy === undefined &&
+          resumeRequested !== true && reopenRequested !== true && !commentBody
+            ? normalizedAssigneeAgentId : undefined;
         await requireRecoveryActionAuthority(
           req,
           existing,
           activeRecoveryActionBeforeUpdate,
-          { source: "issue_update" },
+          { source: "issue_update", reassignmentTargetAgentId: delegatedReassignmentTarget },
         );
         const recoveryRestrictedSourceMutationRequested =
           activeRecoveryActionBeforeUpdate != null &&
@@ -14412,8 +14482,21 @@ export function issueRoutes(
               typeof updateFields.status === "string" &&
               updateFields.status !== existing.status));
         if (recoveryRestrictedSourceMutationRequested) {
-          await requireRecoverySourceMutationAuthority(req, existing);
+          await requireRecoverySourceMutationAuthority(req, existing, delegatedReassignmentTarget);
         }
+      }
+      // Cancelling a blocked issue bypasses the resume gate above, so only the
+      // assignee agent may do it; other agents must go through the assignee or board.
+      if (
+        req.actor.type === "agent" &&
+        isBlocked &&
+        updateFields.status === "cancelled" &&
+        existing.assigneeAgentId !== req.actor.agentId
+      ) {
+        throw forbidden(
+          "Only the assignee agent can cancel a blocked issue; ask the assignee or the board.",
+          { code: "cancel_blocked_not_assignee", issueId: existing.id },
+        );
       }
       if (
         resumeRequested !== true &&
