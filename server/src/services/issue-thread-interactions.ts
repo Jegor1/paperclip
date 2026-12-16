@@ -3396,9 +3396,6 @@ export function issueThreadInteractionService(
           .where(eq(issueThreadInteractions.id, interactionId))
           .for("update");
         if (!row || row.status !== "pending" || !isRequestConfirmationLikeKind(row.kind)) return null;
-        await notifyChatConfirmationResolution(tx, row);
-        if (row.kind === "request_confirmation") await notifyChatRunMilestones(tx, row);
-        if (row.kind === "request_confirmation") await notifyToolProjectionForInteractions(tx, row.companyId, [row.id]);
         const [updatedRow] = await tx
           .update(issueThreadInteractions)
           .set({
