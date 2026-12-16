@@ -299,7 +299,13 @@ export interface IssueBlockerDiagnosticIssueSummary {
 
 export interface IssueBlockerDiagnosticNode extends IssueBlockerDiagnosticIssueSummary {
   isUnresolved: boolean;
+  /**
+   * The blocker no longer holds the dependent: `done` (finalized) or
+   * `cancelled`. A cancelled blocker is closed but its work was not completed;
+   * see `isCancelled` and the `cancelled_blocker_in_set` flag.
+   */
   isDependencyReady: boolean;
+  isCancelled: boolean;
   isPendingFinalize: boolean;
   flags: IssueBlockerDiagnosticFlag[];
 }
@@ -309,6 +315,8 @@ export interface IssueBlockerDiagnosticsReadiness {
   isDependencyReady: boolean;
   unresolvedBlockerCount: number;
   pendingFinalizeBlockerCount: number;
+  /** Closed-by-cancellation blockers: not holding the dependent, work not completed. */
+  cancelledBlockerCount: number;
 }
 
 export interface IssueBlockerDiagnosticsResponse {
@@ -949,6 +957,7 @@ export interface Issue {
   unblockDescriptor?: IssueUnblockDescriptor | null;
   blockedTransitionAt?: Date | null;
   blockedOwnerNotifiedAt?: Date | null;
+  stalledAt?: Date | null;
   activeRecoveryAction?: IssueRecoveryAction | null;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   executionBlocker?: ExecutionBlocker | null;
@@ -1622,7 +1631,9 @@ export interface RequestConfirmationResult {
     | "skipped"
     | "withdrawn"
     | "issue_closed"
-    | "addressee_deleted";
+    | "addressee_deleted"
+    // AGE-8349: a shared human request reached its deadline; never a yes.
+    | "deadline_expired";
   reason?: string | null;
   commentId?: string | null;
   supersededByInteractionId?: string | null;

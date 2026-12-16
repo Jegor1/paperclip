@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agents, agentWakeupRequests, caseHandoffs, cases, companies, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, caseHandoffs, cases, companies, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -119,6 +119,22 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     return { run, agent, wake, deps, controller, input, completion, failure, setup };
   }
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
+
+  it("retires an earlier AI connection request after a successful provider turn", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({ companyId: f.agent.companyId, title: "Provider work",
+      status: "in_progress", assigneeAgentId: f.agent.id }).returning();
+    const [intent] = await db.insert(issueThreadInteractions).values({ companyId: f.agent.companyId, issueId: issue.id,
+      kind: "connection_intent", status: "pending", createdAt: new Date("2026-01-01"),
+      payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Anthropic",
+        requestingAgentId: f.agent.id, requestingAgentName: f.agent.name, phase: "requested" } }).returning();
+    f.input.issueId = issue.id;
+    f.input.issueRef = issue;
+    f.input.adapterResult.provider = "anthropic";
+    await f.completion.completeRun(f.input);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, intent.id)))[0])
+      .toMatchObject({ status: "expired", result: { outcome: "expired" } });
+  });
 
   it.each(["completeRun", "failRun"] as const)("settles the outgoing agent after a case handoff in %s", async operation => {
     const f = await fixture();

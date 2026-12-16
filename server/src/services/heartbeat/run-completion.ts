@@ -13,6 +13,7 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { accountRunCost } from "../run-cost-accounting.js";
+import { retireAiConnectionIntentsAfterSuccessfulRun } from "../satisfied-connection-intents.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
@@ -747,6 +748,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
     if (finalizedRun) {
+      if (finalizedRun.status === "succeeded") {
+        await retireAiConnectionIntentsAfterSuccessfulRun(db, finalizedRun.id).catch(err => {
+          logger.warn({ err, runId: finalizedRun.id }, "Could not retire obsolete AI connection requests");
+        });
+      }
       await appendRunEvent(finalizedRun, {
         eventType: "lifecycle",
         stream: "system",

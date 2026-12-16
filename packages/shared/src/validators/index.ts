@@ -439,6 +439,7 @@ export {
   issueBlockedInboxStateSchema,
   updateIssueSchema,
   stalledReviewDecisionSchema,
+  rerouteEscalatedReviewSchema,
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
   issueExecutionMonitorPolicySchema,
@@ -652,11 +653,14 @@ export {
   resolveApprovalSchema,
   requestApprovalRevisionSchema,
   resubmitApprovalSchema,
+  withdrawApprovalSchema,
+  APPROVAL_WITHDRAW_REASON_MIN_LENGTH,
   addApprovalCommentSchema,
   type CreateApproval,
   type ResolveApproval,
   type RequestApprovalRevision,
   type ResubmitApproval,
+  type WithdrawApproval,
   type AddApprovalComment,
 } from "./approval.js";
 

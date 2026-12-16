@@ -92,7 +92,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const recovery = recoveryService(db, { enqueueWakeup });
     expect(await recovery.reconcileStrandedAssignedIssues()).toMatchObject({ providerQuotaMonitored: 1 });
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0].errorCode).toBe("provider_quota");
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    // AGE-8770: the stated reset passed long ago, so the resume wake is offered (and declined by the mock).
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
     await flush();
     expect(await publications()).toEqual([expect.objectContaining({ idempotencyKey: `run:${runId}:failed:${f.endpointId}` })]);
     await quiet();

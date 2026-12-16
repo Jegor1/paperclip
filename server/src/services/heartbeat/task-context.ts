@@ -18,13 +18,14 @@ import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js
 import { buildPaperclipWakePayload, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
+import { loadProjectCard, projectCardFile, projectCardRoute } from "../project-cards.js";
 
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecutionContext"]>>>;
 
 export interface HeartbeatTaskContextInput {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id">;
-  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType">;
+  agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig">;
   task: {
     issueRef: Pick<IssueContext,
       "id" | "identifier" | "title" | "status" | "priority" | "workMode" |
@@ -287,23 +288,46 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   if (workflowCase) context.paperclipCase = workflowCase;
   else delete context.paperclipCase;
   const assignmentPrefix = liveVoiceTaskPrefix + caseExecutionMarkdown(workflowCase);
-  let taskMarkdown = assignmentPrefix + buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan }) + chatCompletionInstruction(context);
+  // AGE-5957: agents with `compactWake` get a capped task context (brief with `## Verifica`, no wake comment bodies,
+  // no plan body): the wake prompt and the issue itself carry the rest
+  const compactTaskContext = parseObject(agent.adapterConfig).compactWake === true;
+  const projectCardsDir = readNonEmptyString(parseObject(agent.adapterConfig).projectCardsDir);
+  const taskProjectId = issueRef?.projectId ?? null;
+  const projectCardText = projectCardsDir ? loadProjectCard(taskProjectId, projectCardsDir) : "";
+  const projectCardInContext = projectCardRoute(agent.adapterType) === "context";
+  const cardForMarkdown = projectCardInContext ? null : projectCardText || null;
+  let taskMarkdown = assignmentPrefix + buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, compact: compactTaskContext, projectCard: cardForMarkdown }) + chatCompletionInstruction(context);
   let taskMarkdownAssignment = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
     includeWakeComments: false,
+    compact: compactTaskContext,
+    projectCard: cardForMarkdown,
   }) + chatCompletionInstruction(context);
   const taskMarkdownCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
     includeDescription: false,
+    compact: compactTaskContext,
+    projectCard: cardForMarkdown,
   }) + chatCompletionInstruction(context);
   const taskMarkdownAssignmentCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
     includeDescription: false,
     includeWakeComments: false,
+    compact: compactTaskContext,
+    projectCard: cardForMarkdown,
   }) + chatCompletionInstruction(context);
+  // AGE-5957: card of the project of the task (by project id), for agents configured with `projectCardsDir`. opencode_local
+  // composes its own budgeted prompt and takes it from the context; every other adapter gets it inside the task markdown.
+  if (projectCardInContext && projectCardText) {
+    context.paperclipProjectCard = projectCardText;
+    context.paperclipProjectCardFile = projectCardFile(taskProjectId, projectCardsDir);
+  } else {
+    delete context.paperclipProjectCard;
+    delete context.paperclipProjectCardFile;
+  }
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,

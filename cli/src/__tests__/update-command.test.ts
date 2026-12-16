@@ -128,14 +128,36 @@ describe("update command", () => {
     const backup = vi.fn(async () => undefined);
     const confirm = vi.fn(async () => true);
     const restartActiveService = vi.fn(async () => true);
-    const runCommand = vi.fn(async (file: string) => file === "curl" ? { stdout: JSON.stringify({ sha: newSha }), stderr: "" } : { stdout: "0.3.1\n", stderr: "" });
+    const runCommand = vi.fn(async (file: string, args: string[] = []) => file === "curl"
+      ? { stdout: JSON.stringify(String(args.at(-1)).includes("/compare/") ? { status: "ahead" } : { sha: newSha }), stderr: "" }
+      : { stdout: "0.3.1\n", stderr: "" });
     await updateCommand({}, { paths, executablePath: executable, runCommand, backup, confirm, restartActiveService, hasInstanceData: () => true, now: () => new Date("2026-07-22T12:00:00Z") });
+    expect(runCommand.mock.calls.some((call) => String(call[1]?.at(-1)).endsWith(`/compare/${oldSha}...${newSha}`))).toBe(true);
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining(`commit ${newSha.slice(0, 12)}`));
     expect(fs.readFileSync(paths.shimPath, "utf8")).toContain(`export PATH='${path.dirname(process.execPath)}'`);
     expect(backup).toHaveBeenCalledOnce();
     expect(restartActiveService).toHaveBeenCalledWith("0.3.1");
     expect(readInstallManifest(paths)?.sha).toBe(newSha);
     expect(fs.realpathSync(paths.currentPath)).toBe(fs.realpathSync(newPayload));
+  });
+
+  it("refuses a moving git branch that no longer contains the installed commit (AGE-9188)", async () => {
+    const paths = resolveInstallStorePaths(); initializeInstallStore(paths);
+    const oldSha = "1".repeat(40); const newSha = "2".repeat(40);
+    const oldPayload = payloadPathFor(paths, "git", oldSha.slice(0, 12));
+    const executable = createPayload(oldPayload, "0.3.1");
+    flipCurrentAtomic(oldPayload, paths);
+    writeInstallManifestAtomic({ schemaVersion: 1, source: "git", version: "0.3.1", channel: "pinned", repo: "Jegor1/paperclip", ref: "release", sha: oldSha, payloadPath: oldPayload, installedAt: "2026-07-22T00:00:00.000Z", previous: [] }, paths);
+    writeManagedShim(paths);
+    const confirm = vi.fn(async () => true);
+    const restartActiveService = vi.fn(async () => true);
+    const runCommand = vi.fn(async (file: string, args: string[] = []) => file === "curl"
+      ? { stdout: JSON.stringify(String(args.at(-1)).includes("/compare/") ? { status: "behind" } : { sha: newSha }), stderr: "" }
+      : { stdout: "0.3.1\n", stderr: "" });
+    await expect(updateCommand({ yes: true }, { paths, executablePath: executable, runCommand, backup: vi.fn(async () => undefined), confirm, restartActiveService, hasInstanceData: () => true })).rejects.toThrow("does not contain the installed commit");
+    expect(restartActiveService).not.toHaveBeenCalled();
+    expect(readInstallManifest(paths)?.sha).toBe(oldSha);
+    expect(fs.realpathSync(paths.currentPath)).toBe(fs.realpathSync(oldPayload));
   });
 
   it("reports SHA git installs as pinned without resolving again", async () => {

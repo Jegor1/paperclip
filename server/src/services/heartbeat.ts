@@ -476,6 +476,8 @@ import {
 
 import { recoveryService } from "./recovery/service.js";
 import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
+import { aiConnectionRecoveryService } from "./recovery/ai-connection-recovery.js";
+import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -1010,8 +1012,7 @@ export function heartbeatService(
       if (!run) return null;
       const agent = await getAgent(run.agentId);
       if (!agent || agent.companyId !== run.companyId) return null;
-      const result = await scheduleBoundedRetryForRun(run, agent);
-      return result.outcome === "scheduled" ? result.run : null;
+      return scheduleBoundedRetryForRun(run, agent);
     },
     // Mirrors scheduleBoundedRetryForRun's transient budget check: a failed
     // or interrupted run that has already consumed every bounded transient
@@ -1647,8 +1648,23 @@ export function heartbeatService(
     });
   }
 
+  // AGE-5847: blocked tasks whose AI connection is usable again restart with the original assignee.
+  // One instance for the life of the server: its cursor and caches carry over from one pass to the next.
+  let aiConnectionRecovery: ReturnType<typeof aiConnectionRecoveryService> | null = null;
+  async function reconcileAiConnectionBlockedIssues(opts?: Parameters<ReturnType<typeof aiConnectionRecoveryService>["reconcile"]>[0]) {
+    aiConnectionRecovery ??= aiConnectionRecoveryService(db, { enqueueWakeup });
+    return aiConnectionRecovery.reconcile(opts);
+  }
+
+  // AGE-5847 part 2: tasks blocked by a board escalation (assignee not invokable, retried dispatch or continuation, exhausted disposition).
+  let escalationRecovery: ReturnType<typeof escalationRecoveryService> | null = null;
+  async function reconcileEscalationBlockedIssues(opts?: Parameters<ReturnType<typeof escalationRecoveryService>["reconcile"]>[0]) {
+    escalationRecovery ??= escalationRecoveryService(db, { enqueueWakeup });
+    return escalationRecovery.reconcile(opts);
+  }
+
   async function sweepStaleIssueLocks() {
-    return recovery.sweepStaleIssueLocks();
+    return recovery.sweepStaleIssueLocks({ issueCreatedAtGte: await getWorktreeExecutionCutoff() });
   }
 
   function issueIdFromRunContext(contextSnapshot: unknown) {
@@ -2317,6 +2333,7 @@ export function heartbeatService(
                   sql`nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null`))).mapWith(Boolean),
               env: projects.env,
               updatedAt: projects.updatedAt,
+              name: projects.name,
             })
             .from(projects)
             .where(
@@ -4291,6 +4308,8 @@ export function heartbeatService(
     scheduleBoundedRetry,
 
     reconcileStrandedAssignedIssues,
+    reconcileAiConnectionBlockedIssues,
+    reconcileEscalationBlockedIssues,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 

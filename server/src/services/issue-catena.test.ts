@@ -3,9 +3,9 @@ import { chainComment, decideChainAction, resumeChain } from "./issue-catena.js"
 
 describe("catena autonoma (AGE-5208 B, dopo la revisione)", () => {
   const T = (o: any = {}) => ({ assigneeAgentId: "a1", assigneeUserId: null, status: "blocked", motivo: "bloccante" as const, tuttiFigliChiusi: true, ...o });
-  it("commenti: chiuso «riprendi», annullato «il blocco resta, decidi»", () => {
+  it("commenti: chiuso «riprendi», annullato «lavoro non fatto, decidi»", () => {
     expect(chainComment("AGE-12", "done", "bloccante")).toBe("AGE-12 chiuso: riprendi");
-    expect(chainComment("AGE-12", "cancelled", "bloccante")).toBe("AGE-12 annullato: il blocco resta, decidi");
+    expect(chainComment("AGE-12", "cancelled", "bloccante")).toBe("AGE-12 annullato, lavoro non fatto: il blocco non trattiene più questo task, decidi se procedere senza, sostituirlo o annullare");
     expect(chainComment("AGE-12", "done", "padre")).toBe("AGE-12 chiuso: riprendi");
     expect(chainComment("AGE-12", "cancelled", "padre")).toMatch(/^AGE-12 annullato: /);
     expect(chainComment("AGE-12", "cancelled", "padre")).not.toMatch(/riprendi/);

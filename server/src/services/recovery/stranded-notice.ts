@@ -148,7 +148,7 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "ai_connection_unavailable") {
     return {
       title: "AI connection needs attention",
-      body: "This task paused because its selected AI account is unavailable. Reconnect the account or choose an available connection to continue.",
+      body: "This task paused because its selected AI account is unavailable. Reconnect the account or choose an available connection to continue. Paperclip will resume this task by itself once the AI connection is available again.",
       nextAction: "Reconnect the selected AI account or choose an available connection, then continue the task.",
       tone: "danger",
     };
