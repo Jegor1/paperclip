@@ -2140,6 +2140,8 @@ describeEmbeddedPostgres("authorization service", () => {
         principalId: actor.id, permissionKey: entry.key, scope: entry.grantScope });
       expect(await decide(entry.request)).toMatchObject({ allowed: true, reason: "allow_explicit_grant" });
       expect(await decide(entry.wrong)).toMatchObject({ allowed: false, reason: "deny_scope" });
+      expect(await decide({ ...entry.request, operation: "other_operation" }))
+        .toMatchObject({ allowed: false, reason: "deny_scope" });
       await db.update(principalPermissionGrants).set({ scope: null }).where(and(
         eq(principalPermissionGrants.principalId, actor.id), eq(principalPermissionGrants.permissionKey, entry.key)));
       expect(await decide(entry.request)).toMatchObject({ allowed: false, reason: "deny_scope" });
