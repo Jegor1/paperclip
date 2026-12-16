@@ -357,7 +357,7 @@ function createRunContextDb(
   };
   const buildQuery = (selection: Record<string, unknown>, chatBindingQuery = false, settledRecoveryQuery = false) => {
     const whereResult = {
-      orderBy: vi.fn(async () => []),
+      orderBy: vi.fn(() => Object.assign(Promise.resolve([] as unknown[]), { limit: vi.fn(async () => [] as unknown[]) })),
       limit: vi.fn(() => ({
         then: async (resolve: (limitedRows: unknown[]) => unknown) => resolve(await rowsForSelection(selection, chatBindingQuery, settledRecoveryQuery)),
         for: vi.fn(() => ({
@@ -1886,7 +1886,11 @@ describe("agent issue mutation checkout ownership", () => {
 
       const res = await request(await createApp(peerActor()))
         .patch(`/api/issues/${issueId}`)
-        .send({ status });
+        .send(
+          status === "cancelled"
+            ? { status, comment: "Annullato perché: il lavoro è stato assorbito da un altro task già concluso." }
+            : { status },
+        );
 
       expect(res.status, JSON.stringify(res.body)).toBe(403);
       expect(res.body.details?.code).toBe("recovery_source_authority_required");
