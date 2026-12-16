@@ -359,6 +359,12 @@ export type IssuePostCommitAction =
       blockerIssueId: string;
       requestedByActorType: "agent" | "user" | "system";
       requestedByActorId: string | null;
+      /**
+       * «Annullato perché:» reason from the request that cancelled the blocker.
+       * The route saves that comment after the post-commit wake, so the reason
+       * travels with the wake instead of being read back too early (AGE-9022).
+       */
+      cancellationReason?: string | null;
     };
 
 /** Execute side effects that must never run before the issue transaction commits. */
@@ -2255,6 +2261,12 @@ export type IssueDependencyReadiness = {
   unresolvedBlockerCount: number;
   /** Blockers whose status is `done` but whose execution workspace has not yet finalized. */
   pendingFinalizeBlockerIssueIds: string[];
+  /**
+   * Blockers closed by cancellation. They no longer hold the dependency, but
+   * their work was not completed: wakes and diagnostics must say so (AGE-9022).
+   */
+  cancelledBlockerIssueIds: string[];
+  /** True only when every blocker is `done` (and finalized); a cancelled blocker clears it. */
   allBlockersDone: boolean;
   isDependencyReady: boolean;
 };
@@ -2563,6 +2575,7 @@ function createIssueDependencyReadiness(
     unresolvedBlockerIssueIds: [],
     unresolvedBlockerCount: 0,
     pendingFinalizeBlockerIssueIds: [],
+    cancelledBlockerIssueIds: [],
     allBlockersDone: true,
     isDependencyReady: true,
   };
@@ -2906,9 +2919,13 @@ export async function listIssueDependencyReadinessMap(
       readinessMap.get(row.issueId) ??
       createIssueDependencyReadiness(row.issueId);
     current.blockerIssueIds.push(row.blockerIssueId);
-    // Only done blockers resolve dependents; cancelled blockers stay unresolved
-    // until an operator removes or replaces the blocker relationship explicitly.
-    if (row.blockerStatus !== "done") {
+    // Both terminal outcomes close the blocker. A cancelled blocker does not
+    // claim the requested work succeeded, but it no longer keeps the edge open.
+    if (row.blockerStatus === "cancelled") {
+      // Closed, so readiness is not held; but the work was not done.
+      current.cancelledBlockerIssueIds.push(row.blockerIssueId);
+      current.allBlockersDone = false;
+    } else if (row.blockerStatus !== "done") {
       current.unresolvedBlockerIssueIds.push(row.blockerIssueId);
       current.unresolvedBlockerCount += 1;
       current.allBlockersDone = false;
@@ -2984,8 +3001,7 @@ async function listUnresolvedBlockerIssueIds(
       and(
         eq(issues.companyId, companyId),
         inArray(issues.id, uniqueBlockerIssueIds),
-        // Cancelled blockers intentionally remain unresolved until the relation changes.
-        ne(issues.status, "done"),
+        notInArray(issues.status, ["done", "cancelled"]),
       ),
     )
     .then((rows) => rows.map((row) => row.id));
@@ -3823,6 +3839,29 @@ function createIssueBlockerAttention(
   };
 }
 
+export const HUMAN_BLOCKER_FOR_AGENT_CODE = "human_blocker_for_agent_task";
+
+function isHumanAssigned(row: { assigneeAgentId: string | null; assigneeUserId: string | null }) {
+  return Boolean(row.assigneeUserId) && !row.assigneeAgentId;
+}
+
+/**
+ * AGE-8347: a task assigned to a human never wakes the agent it blocks, so a
+ * human blocker parks agent work until someone notices. Human decisions live
+ * on the agent's own task as a formal interaction.
+ */
+export function humanBlockerRejectionMessage(
+  blockers: ReadonlyArray<{ id: string; identifier: string | null }>,
+) {
+  const labels = blockers.map((row) => row.identifier ?? row.id).join(", ");
+  return (
+    `Cannot let ${labels} block agent work: it is assigned to a human, and a human task must not block a task ` +
+    "assigned to an agent. Ask for the human decision on the agent's own task with a formal interaction " +
+    "(request_confirmation / approval, resolverPolicy human_only, continuationPolicy wake_assignee) " +
+    "instead of a blocking task."
+  );
+}
+
 function blockerSampleIdentifier(
   node: IssueBlockerAttentionNode | null | undefined,
 ) {
@@ -3991,7 +4030,7 @@ async function terminalExplicitBlockersByRoot(
             eq(issueRelations.type, "blocks"),
             inArray(issueRelations.relatedIssueId, chunk),
             eq(issues.companyId, companyId),
-            ne(issues.status, "done"),
+            notInArray(issues.status, ["done", "cancelled"]),
           ),
         );
 
@@ -4018,7 +4057,7 @@ async function terminalExplicitBlockersByRoot(
   ): IssueRelationIssueSummary[] => {
     if (seen.has(issueId)) return [];
     const node = nodesById.get(issueId);
-    if (!node || node.status === "done") return [];
+    if (!node || node.status === "done" || node.status === "cancelled") return [];
     const nextSeen = new Set(seen);
     nextSeen.add(issueId);
     const downstreamIds = edgesByIssueId.get(issueId) ?? [];
@@ -4195,7 +4234,7 @@ async function readIssueBlockerAttentionBatch(
       let complete = explicitBlockerRows.length < rowLimit && childRows.length < rowLimit;
       const unresolvedExplicitBlockerRows = explicitBlockerRows.filter(
         (row) =>
-          row.status !== "done" ||
+          (row.status !== "done" && row.status !== "cancelled") ||
           pendingFinalizeBlockerIssueIds.has(row.blockerIssueId),
       );
       for (const row of [...unresolvedExplicitBlockerRows, ...childRows]) {
@@ -4325,7 +4364,7 @@ async function readIssueBlockerAttentionBatch(
   }
 
   const explicitWaitCandidateIds = [...evidenceNodes.values()]
-    .filter((node) => node.status !== "done")
+    .filter((node) => node.status !== "done" && node.status !== "cancelled")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
   if (explicitWaitCandidateIds.length > 0) {
@@ -4538,7 +4577,7 @@ async function readIssueBlockerAttentionBatch(
     }
     const nodeSample = blockerSampleIdentifier(node);
     if (
-      node.status === "done" &&
+      (node.status === "done" || node.status === "cancelled") &&
       !pendingFinalizeBlockerIssueIds.has(node.id)
     ) {
       return {
@@ -4613,7 +4652,7 @@ async function readIssueBlockerAttentionBatch(
     const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
       return (
-        blocker?.status !== "done" ||
+        (blocker?.status !== "done" && blocker?.status !== "cancelled") ||
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
@@ -4708,7 +4747,7 @@ async function readIssueBlockerAttentionBatch(
     return (edgesByIssueId.get(node.id) ?? []).some((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
       if (
-        blocker?.status === "done" &&
+        (blocker?.status === "done" || blocker?.status === "cancelled") &&
         !pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       )
         return false;
@@ -4729,7 +4768,7 @@ async function readIssueBlockerAttentionBatch(
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
       return (
-        blocker?.status !== "done" ||
+        (blocker?.status !== "done" && blocker?.status !== "cancelled") ||
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
@@ -5491,6 +5530,7 @@ const issueListSelect = {
   unblockDescriptor: issues.unblockDescriptor,
   blockedTransitionAt: issues.blockedTransitionAt,
   blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
+  stalledAt: issues.stalledAt,
   startedAt: issues.startedAt,
   completedAt: issues.completedAt,
   cancelledAt: issues.cancelledAt,
@@ -6160,7 +6200,7 @@ async function listIssueBlockedInboxAttentionMap(
           and(
             eq(issues.companyId, companyId),
             visibleIssueCondition(),
-            ne(issues.status, "done"),
+            notInArray(issues.status, ["done", "cancelled"]),
           ),
         ),
       dbOrTx
@@ -8175,16 +8215,52 @@ export function issueService(db: Db) {
             ORDER BY ${issues.id}
             FOR UPDATE`,
       );
-      const relatedIssues = await dbOrTx
-        .select({ id: issues.id })
+      const relatedIssues = (await dbOrTx
+        .select({
+          id: issues.id,
+          identifier: issues.identifier,
+          assigneeAgentId: issues.assigneeAgentId,
+          assigneeUserId: issues.assigneeUserId,
+        })
         .from(issues)
         .where(
           and(eq(issues.companyId, companyId), inArray(issues.id, deduped)),
-        );
+        )) as Array<{ id: string; identifier: string | null; assigneeAgentId: string | null; assigneeUserId: string | null }>;
       if (relatedIssues.length !== deduped.length) {
         throw unprocessable(
           "Blocked-by issues must belong to the same company",
         );
+      }
+      const humanBlockers = relatedIssues.filter(isHumanAssigned);
+      if (humanBlockers.length > 0) {
+        const [dependent] = (await dbOrTx
+          .select({ assigneeAgentId: issues.assigneeAgentId })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))) as Array<{ assigneeAgentId: string | null }>;
+        if (dependent?.assigneeAgentId) {
+          // Historical human blockers stay until the one-shot migration
+          // (AGE-8326) converts them; only newly added edges are rejected.
+          const existingBlockerIds = new Set(
+            ((await dbOrTx
+              .select({ issueId: issueRelations.issueId })
+              .from(issueRelations)
+              .where(
+                and(
+                  eq(issueRelations.companyId, companyId),
+                  eq(issueRelations.relatedIssueId, issueId),
+                  eq(issueRelations.type, "blocks"),
+                  inArray(issueRelations.issueId, humanBlockers.map((row) => row.id)),
+                ),
+              )) as Array<{ issueId: string }>).map((row) => row.issueId),
+          );
+          const newHumanBlockers = humanBlockers.filter((row) => !existingBlockerIds.has(row.id));
+          if (newHumanBlockers.length > 0) {
+            throw unprocessable(humanBlockerRejectionMessage(newHumanBlockers), {
+              code: HUMAN_BLOCKER_FOR_AGENT_CODE,
+              humanBlockerIssueIds: newHumanBlockers.map((row) => row.id),
+            });
+          }
+        }
       }
       await assertNoBlockingCycles(companyId, issueId, deduped, dbOrTx);
     }
@@ -10058,11 +10134,15 @@ export function issueService(db: Db) {
 
     listWakeableBlockedDependents: async (blockerIssueId: string) => {
       const blockerIssue = await db
-        .select({ id: issues.id, companyId: issues.companyId })
+        .select({ id: issues.id, companyId: issues.companyId, status: issues.status })
         .from(issues)
         .where(eq(issues.id, blockerIssueId))
         .then((rows) => rows[0] ?? null);
       if (!blockerIssue) return [];
+      // A cancelled blocker never sends the «blockers resolved» wake: its
+      // dependents get the explicit «blocco annullato» wake instead, so the
+      // cancelled work is not presented as completed (AGE-7104, AGE-9022).
+      if (blockerIssue.status === "cancelled") return [];
 
       const candidates = await db
         .select({
@@ -10353,6 +10433,22 @@ export function issueService(db: Db) {
         actorUserId,
         ...issueData
       } = data;
+
+      // Reject before creating the child: the parent blocker is added after
+      // the insert, so a late rejection would leave an orphan human task.
+      if (
+        blockParentUntilDone &&
+        parent.assigneeAgentId &&
+        isHumanAssigned({
+          assigneeAgentId: issueData.assigneeAgentId ?? null,
+          assigneeUserId: issueData.assigneeUserId ?? null,
+        })
+      ) {
+        throw unprocessable(
+          humanBlockerRejectionMessage([{ id: "new child", identifier: issueData.title ?? null }]),
+          { code: HUMAN_BLOCKER_FOR_AGENT_CODE, blockedAgentIssueIds: [parent.id] },
+        );
+      }
 
       // A child may target another project. Parent workspace identity is only
       // valid inside the parent's project, so do not forward it across that
@@ -12727,6 +12823,34 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (isHumanAssigned(updated) && !isHumanAssigned(receiptExisting)) {
+          // AGE-8347: handing a blocker to a human would park the agent work
+          // it blocks. The row lock from UPDATE serializes this with
+          // syncBlockedByIssueIds, which locks blocker rows FOR UPDATE.
+          const agentDependents = (await tx
+            .select({ id: issues.id })
+            .from(issueRelations)
+            .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
+            .where(
+              and(
+                eq(issueRelations.companyId, updated.companyId),
+                eq(issueRelations.issueId, updated.id),
+                eq(issueRelations.type, "blocks"),
+                isNotNull(issues.assigneeAgentId),
+                notInArray(issues.status, ["done", "cancelled"]),
+              ),
+            )) as Array<{ id: string }>;
+          if (agentDependents.length > 0) {
+            throw unprocessable(
+              humanBlockerRejectionMessage([{ id: updated.id, identifier: updated.identifier }]),
+              {
+                code: HUMAN_BLOCKER_FOR_AGENT_CODE,
+                humanBlockerIssueIds: [updated.id],
+                blockedAgentIssueIds: agentDependents.map((row) => row.id),
+              },
+            );
+          }
+        }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });

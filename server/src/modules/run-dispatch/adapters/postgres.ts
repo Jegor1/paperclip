@@ -30,6 +30,7 @@ import {
   issueRecoveryActions,
   issueComments,
   issueTreeHolds,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   projects,
@@ -110,6 +111,28 @@ import type {
 import { RunDispatchApplicationError } from "../application/types.js";
 import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
+
+async function isPendingInteractionAddresseeWake(
+  dbOrTx: Db,
+  input: { companyId: string; issueId: string; agentId: string; context: Record<string, unknown> },
+): Promise<boolean> {
+  if (readNonEmptyString(input.context.wakeReason) !== "interaction_pending") return false;
+  const interactionId = readNonEmptyString(input.context.interactionId);
+  if (!interactionId) return false;
+  const row = await dbOrTx
+    .select({ id: issueThreadInteractions.id })
+    .from(issueThreadInteractions)
+    .where(and(
+      eq(issueThreadInteractions.id, interactionId),
+      eq(issueThreadInteractions.companyId, input.companyId),
+      eq(issueThreadInteractions.issueId, input.issueId),
+      eq(issueThreadInteractions.addresseeAgentId, input.agentId),
+      eq(issueThreadInteractions.status, "pending"),
+    ))
+    .limit(1)
+    .then((rows) => rows[0] ?? null);
+  return row !== null;
+}
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type LoadGateFactsInput = {
@@ -658,10 +681,17 @@ export function createPostgresRunDispatchAdapter(
     );
 
     const wakeCommentId = deriveCommentId(context);
-    const isInteractionWake = allowsIssueInteractionWake(
-      context,
-      ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-    );
+    const isInteractionWake =
+      allowsIssueInteractionWake(
+        context,
+        ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+      ) ||
+      (await isPendingInteractionAddresseeWake(dbOrTx, {
+        companyId: input.companyId,
+        issueId,
+        agentId: input.agentId,
+        context,
+      }));
     const resumeIntent = context.resumeIntent === true || context.followUpRequested === true;
     const wakeReason = readNonEmptyString(context.wakeReason);
     const retryReason =

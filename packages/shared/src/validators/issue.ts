@@ -1113,6 +1113,22 @@ export type IssueExecutionWorkspaceSettings = z.infer<
   typeof issueExecutionWorkspaceSettingsSchema
 >;
 
+/**
+ * Reroute a review escalated to a human after maxReviewRounds back to a
+ * configured agent participant of the same stage (AGE-9024). The reason is
+ * checked for blankness by the route so a blank reason maps to 422.
+ */
+export const rerouteEscalatedReviewSchema = z
+  .object({
+    targetAgentId: z.string().uuid(),
+    reason: multilineTextSchema.pipe(z.string().max(4000)),
+    expectedStatusVersion: z.number().int().nonnegative(),
+    idempotencyKey: z.string().trim().min(1).max(200),
+  })
+  .strict();
+
+export type RerouteEscalatedReview = z.infer<typeof rerouteEscalatedReviewSchema>;
+
 export const stalledReviewDecisionSchema = z
   .object({
     action: z.enum(["approve", "request_changes", "send_back"]),
@@ -2015,6 +2031,7 @@ export const requestConfirmationResultSchema = z.object({
     "withdrawn",
     "issue_closed",
     "addressee_deleted",
+    "deadline_expired",
   ]),
   reason: z.string().trim().max(4000).nullable().optional(),
   commentId: z.string().guid().nullable().optional(),

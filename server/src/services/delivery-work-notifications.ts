@@ -70,6 +70,7 @@ export const DELIVERY_QUEUES = {
   environmentCleanup: "environment-cleanup",
   approvalQueueSeeding: "approval-queue-seeding",
   verificationApprovers: "verification-approvers",
+  sharedHumanRequests: "shared-human-requests",
   attentionRetention: "attention-retention",
   approvalRetention: "approval-retention",
   joinRequestRetention: "join-request-retention",

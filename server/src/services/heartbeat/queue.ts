@@ -204,6 +204,19 @@ import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
 import {
+  allowsIssueBlockerCancelledWake,
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+} from "../issue-blocker-cancelled-wakeups.js";
+import {
+  buildIssueBlockerOutcomeContext,
+  listCancelledBlockerSummaries,
+} from "../issue-blocker-outcome.js";
+
+const CANCELLED_BLOCKER_OUTCOME_WAKE_REASONS = new Set<string>([
+  ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+]);
+import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
   type AgentOrgRow,
@@ -1377,7 +1390,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
             issueId, agentId: run.agentId, context }),
           monitorWakeVerified,
-        )
+        ) &&
+        !(await allowsIssueBlockerCancelledWake(db, {
+          companyId: run.companyId,
+          contextSnapshot: context,
+          blockerIssueIds: readiness?.blockerIssueIds ?? [],
+        }))
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
@@ -4598,14 +4616,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const blockedInteractionWake =
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
-            allowsDependencyBlockedWake(
+            (allowsDependencyBlockedWake(
               enrichedContextSnapshot,
               ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
               await verifyBlockerStallWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                 contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
               await isVerifiedDependencyInteractionResponse(tx, { companyId: issue.companyId,
                 issueId: issue.id, agentId, context: enrichedContextSnapshot }),
-            );
+            ) ||
+              (await allowsIssueBlockerCancelledWake(tx as unknown as Db, {
+                companyId: issue.companyId,
+                contextSnapshot: enrichedContextSnapshot,
+                blockerIssueIds: dependencyReadiness.blockerIssueIds,
+              })));
 
           if (blockedInteractionWake) {
             enrichedContextSnapshot.dependencyBlockedInteraction = true;
@@ -4620,6 +4643,43 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 issue.id,
                 dependencyReadiness.unresolvedBlockerIssueIds,
               );
+          }
+
+          // Esito dei blocchi (AGE-9022): a cancelled blocker closes its edge
+          // but did not complete its work. Whatever path emitted the wake
+          // (route, status committer, finalize, backstop or the immediate
+          // «blocco annullato» wake), the dependent's run context says so.
+          if (
+            dependencyReadiness &&
+            dependencyReadiness.cancelledBlockerIssueIds.length > 0 &&
+            CANCELLED_BLOCKER_OUTCOME_WAKE_REASONS.has(
+              String(enrichedContextSnapshot.wakeReason ?? reason ?? ""),
+            )
+          ) {
+            const cancelledBlockerSummaries = await listCancelledBlockerSummaries(
+              tx,
+              issue.companyId,
+              dependencyReadiness.cancelledBlockerIssueIds,
+            );
+            // The cancelling request's comment may not be saved yet when its
+            // own «blocco annullato» wake is admitted: use the reason it carried.
+            const carriedReason = enrichedContextSnapshot.cancelledBlockerReason;
+            const carriedBlockerId = enrichedContextSnapshot.cancelledBlockerIssueId;
+            if (typeof carriedReason === "string" && carriedReason.length > 0) {
+              for (const summary of cancelledBlockerSummaries) {
+                if (summary.id === carriedBlockerId && !summary.cancellationReason) {
+                  summary.cancellationReason = carriedReason;
+                }
+              }
+            }
+            Object.assign(
+              enrichedContextSnapshot,
+              buildIssueBlockerOutcomeContext({
+                blockerIssueIds: dependencyReadiness.blockerIssueIds,
+                unresolvedBlockerIssueIds: dependencyReadiness.unresolvedBlockerIssueIds,
+                cancelledBlockerSummaries,
+              }),
+            );
           }
 
           if (

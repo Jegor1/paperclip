@@ -5,6 +5,7 @@ import { projectToolContext } from "../services/project-tool-context.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
 import { assertCompanyAccess } from "./authz.js";
 import { forbidden } from "../errors.js";
+import { mcpStructuredContent } from "./mcp-structured-content.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
 export function projectToolRoutes(db: Db) {
@@ -31,7 +32,7 @@ export function projectToolRoutes(db: Db) {
         companyPrefix: params.name === "list_projects" ? (await db.select({ issuePrefix: companies.issuePrefix }).from(companies)
           .where(eq(companies.id, context.run.companyId)))[0]?.issuePrefix : null,
       });
-      return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+      return send({ content: [{ type: "text", text: JSON.stringify(result) }], ...mcpStructuredContent(result) });
     } catch (error) {
       return send({ isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : "Project tool failed" }] });
     }

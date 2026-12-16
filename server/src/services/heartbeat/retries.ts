@@ -42,6 +42,8 @@ import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagno
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
+import { providerQuotaBackoffMs } from "../provider-quota-backoff.js";
+import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "../workspace-git-operation-scheduler.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
 import { randomUUID } from "node:crypto";
@@ -733,8 +735,21 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
     }
 
+    // A quota failure without a known reset must not be retried within seconds:
+    // space the attempts on the quota backoff so the budget outlasts the outage.
+    const providerQuotaFloor =
+      transientRecovery?.errorFamily === "provider_quota" &&
+      (!transientRetryNotBefore || transientRetryNotBefore.getTime() <= now.getTime())
+        ? new Date(now.getTime() + providerQuotaBackoffMs(nextAttempt))
+        : null;
     const schedule =
-      transientRetryNotBefore &&
+      providerQuotaFloor && providerQuotaFloor.getTime() > baseSchedule.dueAt.getTime()
+        ? {
+            ...baseSchedule,
+            dueAt: providerQuotaFloor,
+            delayMs: Math.max(0, providerQuotaFloor.getTime() - now.getTime()),
+          }
+        : transientRetryNotBefore &&
       transientRetryNotBefore.getTime() > baseSchedule.dueAt.getTime()
         ? {
             ...baseSchedule,

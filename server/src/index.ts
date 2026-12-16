@@ -24,6 +24,7 @@ import { registerGooglePendingRevocationWork } from "./services/google-pending-r
 import { registerGoogleTechnicalInformationWork } from "./services/google-technical-information-work.js";
 import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migration-work.js";
 import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
+import { sharedHumanRequestService } from "./services/shared-human-requests.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
 import { registerToolConnectionHealthWork } from "./services/tool-connection-health-work.js";
 import { approvalQueueSeedingService, registerApprovalQueueSeedingWork } from "./services/approval-queue-seeding-work.js";
@@ -106,6 +107,9 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./se
 import { deliverPendingPauseResumes } from "./services/issue-tree-resume.js";
 import { deliverBudgetResumeContinuations, type BudgetResumeDelivery } from "./services/budget-resume-continuation.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
+import { startLostInteractionRecovery } from "./services/recovery/lost-interaction-deadline.js";
+import { reconcileStaleInteractions } from "./services/recovery/stale-interaction-escalation.js";
+import { reconcileLostInteractionWakes, earliestLostInteractionDeadline } from "./services/recovery/lost-interaction-wakes.js";
 import { reconcileAbandonedExecutionControl } from "./services/execution-control-reconciliation.js";
 import { acknowledgeNativeStartupCleanup } from "./services/native-runtime/native-startup-cleanup.js";
 import { NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON } from "./services/native-runtime/native-startup-requeue.js";
@@ -296,6 +300,56 @@ type StartupDatabaseTeardown = { close: (() => Promise<void>) | null };
 
 // Ends the pool behind a drizzle client. Tolerates a client without `$client`
 // (test doubles) and never throws, so it is safe on every exit path.
+async function runLostInteractionWakeReconciliation(db: Db, heartbeat: ReturnType<typeof heartbeatService>, where: string) {
+  const lost = await reconcileLostInteractionWakes(db, (input) =>
+    heartbeat.wakeup(input.agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "interaction_pending",
+      payload: { issueId: input.issueId, interactionId: input.interactionId, interactionKind: input.interactionKind, mutation: "interaction" },
+      idempotencyKey: input.idempotencyKey,
+      requestedByActorType: "system",
+      requestedByActorId: "lost_interaction_wake_recovery",
+      contextSnapshot: {
+        issueId: input.issueId,
+        taskId: input.issueId,
+        interactionId: input.interactionId,
+        interactionKind: input.interactionKind,
+        wakeReason: "interaction_pending",
+        source: `recovery.lost_interaction_wake.${input.reason}`,
+      },
+    }));
+  if (lost.retried > 0 || lost.reassigned > 0 || lost.failed > 0) {
+    logger.warn(lost, `${where} lost interaction wake recovery acted on pending review interactions`);
+  }
+  return lost;
+}
+
+async function runStaleInteractionEscalation(db: Db, heartbeat: ReturnType<typeof heartbeatService>) {
+  const stale = await reconcileStaleInteractions(db, (input) =>
+    heartbeat.wakeup(input.agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "interaction_pending",
+      payload: { issueId: input.issueId, interactionId: input.interactionId, interactionKind: input.interactionKind, mutation: "interaction" },
+      idempotencyKey: input.idempotencyKey,
+      requestedByActorType: "system",
+      requestedByActorId: "stale_interaction_escalation",
+      contextSnapshot: {
+        issueId: input.issueId,
+        taskId: input.issueId,
+        interactionId: input.interactionId,
+        interactionKind: input.interactionKind,
+        wakeReason: "interaction_pending",
+        source: `recovery.stale_interaction.level_${input.level}`,
+      },
+    }));
+  if (stale.escalated > 0 || stale.failed > 0) {
+    logger.warn(stale, "stale interaction escalation moved pending questions to the fallback reviewer");
+  }
+  return stale;
+}
+
 async function endDatabaseClient(client: unknown, timeoutSeconds: number): Promise<void> {
   const sql = (client as { $client?: { end?: (options?: { timeout?: number }) => Promise<void> } } | null)
     ?.$client;
@@ -1898,6 +1952,16 @@ async function startServerWithDatabaseTeardown(
           logger.warn({ ...escalationRestored }, "startup recovery restarted tasks blocked by a board escalation");
         }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true });
+        startLostInteractionRecovery({
+          run: () => runLostInteractionWakeReconciliation(db, heartbeat, "deadline"),
+          restoreDeadline: (onlyAfter) => earliestLostInteractionDeadline(db, onlyAfter),
+        });
+        // AGE-9189: domande aperte da oltre 3 giorni passano al revisore di riserva (controllo orario, leggero).
+        const staleTimer = setInterval(() => {
+          void runStaleInteractionEscalation(db, heartbeat).catch((err: unknown) => logger.error({ err }, "stale interaction escalation failed"));
+        }, 60 * 60 * 1000);
+        staleTimer.unref?.();
+        void runStaleInteractionEscalation(db, heartbeat).catch((err: unknown) => logger.error({ err }, "startup stale interaction escalation failed"));
         if (
           reconciled.assignmentDispatched > 0 ||
           reconciled.dispatchRequeued > 0 ||
@@ -2145,6 +2209,26 @@ async function startServerWithDatabaseTeardown(
             if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped) return;
             const result = await verificationApprovers.retryPending({ now: new Date(), limit: 10 });
             if (result.esaminate > 0) logger.info({ ...result }, "giro di risveglio degli approvatori della verifica");
+          },
+          hasPending: async () => Date.now() >= nextRunAt,
+          nextRunAt: () => nextRunAt,
+        }).ready;
+      });
+      await step("shared_human_requests", () => {
+        // AGE-8349: deadlines and single outcome of shared human requests.
+        let nextRunAt = Date.now();
+        return deliveryWork.register(DELIVERY_QUEUES.sharedHumanRequests, {
+          retryMs: 60_000,
+          pausePassiveMaintenance: true,
+          run: async () => {
+            nextRunAt = Date.now() + 60_000;
+            if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped) return;
+            const shared = await sharedHumanRequestService(db as any).sweep(new Date(), {
+              wake: (agentId, options) => heartbeat.wakeup(agentId, options),
+            });
+            if (shared.expired > 0 || shared.reconciled > 0 || shared.woken > 0) {
+              logger.info({ ...shared }, "shared human requests: deadlines and outcomes dispatched");
+            }
           },
           hasPending: async () => Date.now() >= nextRunAt,
           nextRunAt: () => nextRunAt,

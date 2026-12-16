@@ -58,6 +58,7 @@ import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
+import { retireAiConnectionIntentsAfterSuccessfulRun } from "../satisfied-connection-intents.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
@@ -860,6 +861,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
     if (finalizedRun) {
+      if (finalizedRun.status === "succeeded") {
+        await retireAiConnectionIntentsAfterSuccessfulRun(db, finalizedRun.id).catch(err => {
+          logger.warn({ err, runId: finalizedRun.id }, "Could not retire obsolete AI connection requests");
+        });
+      }
       await appendRunEvent(finalizedRun, {
         eventType: "lifecycle",
         stream: "system",

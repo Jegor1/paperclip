@@ -34,6 +34,7 @@ import { issueService } from "./issues.js";
 import { isInterruptedNativePreparation, isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
+import { providerQuotaRunDidNoWork } from "./provider-quota-no-work.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const UNRESTORED_FILES_NEXT_ACTION = "The task's saved files could not be put back after the run stopped. "
@@ -62,6 +63,7 @@ export const legacyReconciliationRunFields = {
 export function legacyExecutionNeedsReconciliation(
   run: Pick<Run, "runtimeMode" | "status" | "errorCode" | "resultJson">
     & Partial<Pick<Run, "scheduledRetryAttempt" | "scheduledRetryReason" | "contextSnapshot" | "controllerBootId" | "controllerProcess">>,
+  opts?: { quotaRefusalWithoutWork?: boolean },
 ): boolean {
   if (
     run.runtimeMode === "native" ||
@@ -99,6 +101,12 @@ export function legacyExecutionNeedsReconciliation(
   // provider action happened, so there is nothing to reconcile. Its
   // continuation is bounded by the server-restart lane, not the failure count.
   if (isReplacedPreparation({ ...run, controllerBootId: run.controllerBootId ?? null })) return false;
+  // A quota refusal that provably happened before any provider work is
+  // availability, not an action outcome: the retry count must not turn it into
+  // a permanent reconciliation hold (AGE-8770). Unknown evidence stays held.
+  if (run.errorCode === "provider_quota" && (
+    (evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) || opts?.quotaRefusalWithoutWork === true
+  )) return false;
   if (executionFailureRetryCount(run) >= 2) return true;
   return !(
     evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false
@@ -109,8 +117,10 @@ export function legacyExecutionNeedsReconciliation(
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
   if (await isInterruptedNativePreparation(db, run)) return false;
+  const quotaRefusalWithoutWork = run.errorCode === "provider_quota" && legacyExecutionNeedsReconciliation(run)
+    && await providerQuotaRunDidNoWork(db, run);
   return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
+    (legacyExecutionNeedsReconciliation(run, { quotaRefusalWithoutWork }) && !(await isPreDispatchReviewWaitVerified(db, run))
       && !(await isPreDispatchExecutionWaitVerified(db, run)));
 }
 

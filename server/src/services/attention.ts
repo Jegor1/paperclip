@@ -1764,6 +1764,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const audienceInputByDedupKey = new Map<string, AttentionAudienceInput>();
       const changeBasisByDedupKey = new Map<string, AttentionChangeBasis>();
       const obligationHintByDedupKey = new Map<string, AttentionObligationHint>();
+      let companyAgentsPromise: Promise<AgentOrgRow[]> | null = null;
+      const companyAgents = () => companyAgentsPromise ??= db.select({
+        id: agents.id, companyId: agents.companyId, name: agents.name,
+        reportsTo: agents.reportsTo, status: agents.status,
+      }).from(agents).where(eq(agents.companyId, companyId));
+      const hasInvokableOwner = (agentId: string | null | undefined, rows: AgentOrgRow[]) =>
+        Boolean(agentId && evaluateAgentInvokability(rows.find(row => row.id === agentId), rows).invokable);
 
       const add = (
         item: AttentionItem,
@@ -1902,16 +1909,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"
       );
       const companyAgentRows: AgentOrgRow[] = needsCompanyAgents
-        ? await db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            name: agents.name,
-            reportsTo: agents.reportsTo,
-            status: agents.status,
-          })
-          .from(agents)
-          .where(eq(agents.companyId, companyId))
+        ? await companyAgents()
         : [];
       const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
       const boardInteractionRows = interactionRows.filter((row) =>
@@ -2157,6 +2155,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           providerLimit.state = queuedRetry.state;
           providerLimit.retryAt = queuedRetry.retryAt;
         }
+        // A board-owned recovery is an escalation. Assignment of the source
+        // issue alone does not wake its agent or transfer recovery ownership.
         const recoveryIssue = recovery.recoveryIssueId ? recoveryIssueMap.get(recovery.recoveryIssueId) ?? null : null;
         const dedupKey = `recovery:${recovery.kind}:${recovery.sourceIssueId}:${recovery.cause}:${recovery.fingerprint}`;
         add(createItem({
@@ -2326,10 +2326,20 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
 
+      // Only a terminal blocker that is actionable in the agent inbox has an
+      // agent path. The blocked side's assignee cannot own an unassigned
+      // terminal issue, and backlog/blocked terminal issues are not ready work.
+      const terminalAgentRows = [...terminalCandidates.values()].some(candidate => candidate.terminalSummary.assigneeAgentId)
+        ? await companyAgents() : [];
+      const boardTerminalCandidates = [...terminalCandidates].filter(([, candidate]) =>
+        candidate.terminalSummary.reviewPolicy === "human_only"
+        || !!candidate.terminalSummary.assigneeUserId
+        || !["todo", "in_progress"].includes(candidate.terminalSummary.status)
+        || !hasInvokableOwner(candidate.terminalSummary.assigneeAgentId, terminalAgentRows));
       const blockedWorkCounts = summaryOnly
         ? new Map<string, number>()
-        : await blockedWorkCountMap(db, companyId, [...terminalCandidates.keys()]);
-      for (const [terminalIssueId, candidate] of terminalCandidates) {
+        : await blockedWorkCountMap(db, companyId, boardTerminalCandidates.map(([id]) => id));
+      for (const [terminalIssueId, candidate] of boardTerminalCandidates) {
         const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;
         const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
         const dedupKey = `blocker:${terminalIssueId}`;

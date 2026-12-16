@@ -3627,6 +3627,27 @@
       "when": 1796435141129,
       "tag": "0519_quota_window_observations",
       "breakpoints": true
+    },
+    {
+      "idx": 520,
+      "version": "7",
+      "when": 1796435141130,
+      "tag": "0520_issue_stalled_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 521,
+      "version": "7",
+      "when": 1796435141131,
+      "tag": "0521_shared_human_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 522,
+      "version": "7",
+      "when": 1796435141132,
+      "tag": "0522_human_request_deadline_outcome",
+      "breakpoints": true
     }
   ]
 }

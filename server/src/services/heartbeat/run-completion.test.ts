@@ -440,6 +440,22 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     return { issue, native, binding, execution };
   }
 
+  it("retires an earlier AI connection request after a successful provider turn", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({ companyId: f.agent.companyId, title: "Provider work",
+      status: "in_progress", assigneeAgentId: f.agent.id }).returning();
+    const [intent] = await db.insert(issueThreadInteractions).values({ companyId: f.agent.companyId, issueId: issue.id,
+      kind: "connection_intent", status: "pending", createdAt: new Date("2026-01-01"),
+      payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Anthropic",
+        requestingAgentId: f.agent.id, requestingAgentName: f.agent.name, phase: "requested" } }).returning();
+    f.input.issueId = issue.id;
+    f.input.issueRef = issue;
+    f.input.adapterResult.provider = "anthropic";
+    await f.completion.completeRun(f.input);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, intent.id)))[0])
+      .toMatchObject({ status: "expired", result: { outcome: "expired" } });
+  });
+
   it.each(["completeRun", "failRun"] as const)("settles the outgoing agent after a case handoff in %s", async operation => {
     const f = await fixture();
     await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, f.agent.id));

@@ -397,6 +397,7 @@ export async function markExecutionReconciliation(
 export async function deliverReconciledExecutions(
   db: Db,
   wake: ReturnType<typeof import("./heartbeat.js").heartbeatService>["wakeup"],
+  options: { actionId?: string } = {},
 ) {
   if (isReattachPhaseActive()) return;
   const recoveryReasons = [...RECOVERY_WAKE_REASONS];
@@ -450,6 +451,7 @@ export async function deliverReconciledExecutions(
           eq(issueRecoveryActions.status, "resolved"),
           sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
           continuationDeliveryDue(new Date()),
+          options.actionId ? eq(issueRecoveryActions.id, options.actionId) : undefined,
           seenActionIds.size ? not(inArray(issueRecoveryActions.id, [...seenActionIds])) : undefined,
           seenAgents.size ? sql`coalesce(${issueRecoveryActions.returnOwnerAgentId}::text, '') <> all(${sql.param([...seenAgents])}::text[])` : undefined,
           companies.length ? not(inArray(issueRecoveryActions.companyId, companies)) : undefined,
