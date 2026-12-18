@@ -7,6 +7,9 @@ import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueC
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 
+// Un task nuovo senza «## Verifica» non si lavora (AGE-5163): la prova del riavvio vero parte da un task che ce l'ha.
+const VERIFICA = "Task di prova.\n\n## Verifica\n- la run di riavvio chiama l'adapter e il task non resta bloccato";
+
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async (_input?: unknown) => ({
     exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Resumed after the escalation.", provider: "test", model: "test-model",
@@ -46,7 +49,7 @@ describeEmbeddedPostgres("escalation recovery with the real wake queue", () => {
     const prefix = `EH${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`;
     await db.insert(companies).values({ id: companyId, name: "Esc Wake Co", issuePrefix: prefix, requireBoardApprovalForNewAgents: false });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Bloccato", status: "blocked", priority: "medium", assigneeAgentId: agentId, responsibleUserId: "user-1", issueNumber: 1, identifier: `${prefix}-1` });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Bloccato", description: VERIFICA, status: "blocked", priority: "medium", assigneeAgentId: agentId, responsibleUserId: "user-1", issueNumber: 1, identifier: `${prefix}-1` });
     await issueRecoveryActionService(db).upsertSourceScoped({
       companyId, sourceIssueId: issueId, kind: "stranded_assigned_issue", ownerType: "board", returnOwnerAgentId: agentId, previousOwnerAgentId: agentId,
       cause: "stranded_assigned_issue", fingerprint: `esc:${issueId}`, evidence: { previousStatus: "todo" }, nextAction: "Board operator", wakePolicy: { type: "board_escalation" },
@@ -69,7 +72,7 @@ describeEmbeddedPostgres("escalation recovery with the real wake queue", () => {
     const run = runs.find((r) => r.id === wake?.runId);
     expect(run, JSON.stringify(runs.map((r) => [r.status, r.errorCode]))).toBeTruthy();
     expect(run!.contextSnapshot).toMatchObject({ issueId: f.issueId, wakeReason: "escalation_recovered" });
-    expect(mockAdapterExecute).toHaveBeenCalled();
+    expect(mockAdapterExecute, JSON.stringify({ status: run!.status, errorCode: run!.errorCode, error: run!.error, result: run!.resultJson })).toHaveBeenCalled();
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(issue!.status).not.toBe("blocked");
     expect(issue!.assigneeAgentId).toBe(f.agentId);
