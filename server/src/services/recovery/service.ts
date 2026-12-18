@@ -565,6 +565,12 @@ export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 // AGE-9822 punto 2: backoff crescente per errori motore (5, 15, 60 min, poi ogni ora)
 const ENGINE_ERROR_BACKOFF_SCHEDULE_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000, 60 * 60_000];
 
+// AGE-9822 punto 2: «finché il motore risponde». Con lo schedule sopra, 24 tentativi
+// coprono ~24 ore (5+15+60+20×60 min); superato il tetto il task va in `blocked` e
+// riprende da lì la auto-ripresa delle escalation (AGE-5847, patch 0019-0022), invece
+// di un ciclo di wake infinito dentro un solo percorso.
+const ENGINE_ERROR_MAX_ATTEMPTS = 24;
+
 // AGE-9822 punto 4: setup_failed ritentato una volta dopo 10 minuti
 const SETUP_FAILED_RETRY_DELAY_MS = 10 * 60_000;
 
@@ -731,7 +737,7 @@ export function classifyAdapterFailureForRecovery(
   };
 }
 
-type ContinuationRetryClassification = {
+export type ContinuationRetryClassification = {
   kind:
     | "transient_infra"
     | "non_retryable"
@@ -742,6 +748,39 @@ type ContinuationRetryClassification = {
   backoffScheduleMs?: number[]; // AGE-9822: schedule personalizzato per errori motore
   errorCode: string | null;
 };
+
+// AGE-9822 punto 2: ritardo richiesto prima del prossimo tentativo in coda.
+// Con uno schedule personalizzato si legge dalla schedule (l'indice si limita
+// all'ultima voce); senza schedule, backoff esponenziale sulla base.
+export function scheduledBackoffMs(
+  classification: Pick<ContinuationRetryClassification, "backoffScheduleMs" | "baseBackoffMs">,
+  consecutive: number,
+): number {
+  const schedule = classification.backoffScheduleMs;
+  if (schedule && schedule.length > 0) {
+    const index = Math.min(Math.max(consecutive, 1) - 1, schedule.length - 1);
+    return schedule[index]!;
+  }
+  return classification.baseBackoffMs * Math.pow(2, Math.max(0, consecutive - 1));
+}
+
+// AGE-9822 punto 3: quando la riparazione della disposizione si esaurisce, chi agisce.
+// Con un agente assegnato e meno di MAX_CONSECUTIVE_ESCALATIONS_BEFORE_BOARD
+// escalation consecutive si sveglia l'agente (resta in_progress, riceve il
+// commento sugli stati di fine giro validi); senza assegnatario — o soglia
+// raggiunta — tocca al board come prima.
+export type DispositionRepairRouting = "agent_wake" | "board";
+export function resolveDispositionRepairRouting(input: {
+  consecutiveEscalationCount: number;
+  hasAssignedAgent: boolean;
+  maxConsecutiveBeforeBoard?: number;
+}): DispositionRepairRouting {
+  const max = input.maxConsecutiveBeforeBoard ?? MAX_CONSECUTIVE_ESCALATIONS_BEFORE_BOARD;
+  if (input.hasAssignedAgent && input.consecutiveEscalationCount < max) {
+    return "agent_wake";
+  }
+  return "board";
+}
 
 export function classifyContinuationFailure(
   latestRun: LatestIssueRun,
@@ -766,7 +805,7 @@ export function classifyContinuationFailure(
   if (errorCode && TRANSIENT_INFRA_CONTINUATION_ERROR_CODES.has(errorCode)) {
     return {
       kind: "transient_infra",
-      maxAttempts: CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS,
+      maxAttempts: ENGINE_ERROR_MAX_ATTEMPTS, // AGE-9822 punto 2: in coda finché il motore risponde
       baseBackoffMs: CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS,
       backoffScheduleMs: ENGINE_ERROR_BACKOFF_SCHEDULE_MS, // AGE-9822 punto 2
       errorCode,
@@ -1093,7 +1132,8 @@ export function recoveryService(
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-      .limit(10);
+      // il tetto dei tentativi (24 per gli errori motore) deve poter essere raggiunto dal conteggio
+      .limit(Math.max(10, ENGINE_ERROR_MAX_ATTEMPTS + 1));
 
     let consecutive = 0;
     let latestFinishedAt: Date | null = null;
@@ -3630,7 +3670,12 @@ export function recoveryService(
     return result;
   }
 
-  // AGE-9822 punto 3: conta quante escalation consecutive ci sono state per lo stesso issue
+  // AGE-9822 punto 3: quante escalation consecutive ha già avuto lo stesso issue
+  // per la stessa fingerprint. Contano sia le escalation al board (`escalated`)
+  // sia le sveglie dell'agente (`active`, scritte da
+  // wakeAssignedAgentForDispositionRepair): il campo
+  // evidence.consecutiveEscalationCount cresce a ogni passaggio, quindi il
+  // massimo tra le righe aperte è il conteggio corrente.
   async function countConsecutiveEscalations(
     companyId: string,
     sourceIssueId: string,
@@ -3643,9 +3688,10 @@ export function recoveryService(
         and(
           eq(issueRecoveryActions.companyId, companyId),
           eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
-          eq(issueRecoveryActions.cause, "disposition_repair"),
+          // la riga è quella scritta da ensureDispositionRepairAction, con questa causa
+          eq(issueRecoveryActions.cause, "deliberate_wait_without_target"),
           eq(issueRecoveryActions.fingerprint, fingerprint),
-          eq(issueRecoveryActions.status, "escalated"),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
         ),
       )
       .orderBy(desc(issueRecoveryActions.updatedAt))
@@ -3676,9 +3722,20 @@ export function recoveryService(
       input.fingerprint,
     );
 
-    if (consecutiveCount < MAX_CONSECUTIVE_ESCALATIONS_BEFORE_BOARD) {
+    // Un proprietario non invocabile o senza budget non si sveglia: l'escalation al board resta quella di prima.
+    const ownerCanBeWoken =
+      input.terminalReason !== "owner_not_invokable" &&
+      input.terminalReason !== "owner_budget_blocked";
+    if (
+      ownerCanBeWoken &&
+      resolveDispositionRepairRouting({
+        consecutiveEscalationCount: consecutiveCount,
+        hasAssignedAgent: Boolean(input.issue.assigneeAgentId),
+      }) === "agent_wake"
+    ) {
       // Sveglia l'agente assegnato invece di mandare al board
-      return await wakeAssignedAgentForDispositionRepair(input, consecutiveCount);
+      const woken = await wakeAssignedAgentForDispositionRepair(input, consecutiveCount);
+      if (woken) return woken;
     }
 
     // Altrimenti procedi con l'escalation al board (comportamento originale)
@@ -3837,6 +3894,9 @@ export function recoveryService(
       return null;
     }
 
+    const ownerAgent = await getAgent(input.issue.assigneeAgentId);
+    if (!ownerAgent) return null;
+
     const action = await ensureDispositionRepairAction({
       issue: input.issue,
       latestRun: input.latestRun,
@@ -3883,10 +3943,22 @@ export function recoveryService(
         ),
       );
 
-    // Mantiene lo stato in_progress e sveglia l'agente
-    const updated = await issuesSvc.update(input.issue.id, {
-      status: "in_progress",
-    });
+    // Mantiene lo stato in_progress e sveglia l'agente. Se il task è già in_progress non si riscrive lo stato:
+    // l'update riapre i controlli di avvio lavoro (sezione «Verifica») e farebbe fallire il giro di ripresa.
+    let updated: typeof input.issue | null;
+    try {
+      updated =
+        input.issue.status === "in_progress"
+          ? input.issue
+          : await issuesSvc.update(input.issue.id, { status: "in_progress" });
+    } catch (error) {
+      // Il task non si può rimettere in lavorazione (per esempio manca la «Verifica»): resta la strada della board, il giro non si ferma.
+      logger.warn(
+        { error, issueId: input.issue.id },
+        "disposition repair could not move the task back to in_progress, escalating to the board",
+      );
+      return null;
+    }
     if (!updated) return null;
 
     await issuesSvc.addComment(
@@ -3918,20 +3990,49 @@ export function recoveryService(
             latestRun: input.latestRun,
             recoveryActionId: action.id,
             previousStatus: input.issue.status,
-            recoveryOwner: input.issue.assigneeAgentId,
+            recoveryOwner: ownerAgent,
           }),
-          recovery: {
-            kind: "disposition_repair_agent_wake",
-            actionId: action.id,
-            attemptCount: input.attemptCount,
-            maxAttempts: input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS,
-            reason: input.terminalReason,
-            assigneeAgentId: input.issue.assigneeAgentId,
-            consecutiveEscalationCount: consecutiveCount + 1,
-          },
+          // Niente snapshot `recovery`: quello è la scheda «disposizione esaurita» per la board (tipo condiviso con la UI).
         },
       },
     );
+
+    // La sveglia vera: senza una run in coda l'agente non vedrebbe mai il commento e il giro successivo
+    // conterebbe un'altra escalation a vuoto fino al board.
+    try {
+      await deps.enqueueWakeup(input.issue.assigneeAgentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_continuation_needed",
+        idempotencyKey: `disposition_agent_wake:${input.issue.id}:${action.id}:${consecutiveCount + 1}`,
+        payload: withRecoveryContext(
+          {
+            issueId: input.issue.id,
+            recoveryActionId: action.id,
+            dispositionRepairFingerprint: input.fingerprint,
+          },
+          "normal_model",
+        ),
+        requestedByActorType: "system",
+        requestedByActorId: null,
+        contextSnapshot: withRecoveryContext(
+          {
+            issueId: input.issue.id,
+            taskId: input.issue.id,
+            wakeReason: "issue_continuation_needed",
+            source: "issue.disposition_repair_agent_wake",
+            recoveryActionId: action.id,
+          },
+          "normal_model",
+        ),
+        issueStateGuard: { statuses: ["in_progress"], assigneeAgentId: input.issue.assigneeAgentId },
+      });
+    } catch (error) {
+      logger.warn(
+        { error, issueId: input.issue.id, agentId: input.issue.assigneeAgentId },
+        "disposition repair agent wake could not be queued",
+      );
+    }
 
     await logActivity(db, {
       companyId: input.issue.companyId,
@@ -5739,6 +5840,26 @@ export function recoveryService(
             result.skipped += 1;
           }
           continue;
+        }
+
+        // AGE-9822 punto 4: il primo e unico nuovo tentativo dopo setup_failed aspetta 10 minuti.
+        if (
+          classification.errorCode === "setup_failed" &&
+          latestRun &&
+          !didAutomaticRecoveryFail(latestRun, "issue_continuation_needed")
+        ) {
+          const [setupRun] = await db
+            .select({ finishedAt: heartbeatRuns.finishedAt })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, latestRun.id))
+            .limit(1);
+          if (
+            setupRun?.finishedAt &&
+            Date.now() - setupRun.finishedAt.getTime() < SETUP_FAILED_RETRY_DELAY_MS
+          ) {
+            result.skipped += 1;
+            continue;
+          }
         }
 
         if (didAutomaticRecoveryFail(latestRun, "issue_continuation_needed")) {

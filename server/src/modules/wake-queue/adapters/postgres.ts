@@ -570,6 +570,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return (
         Boolean(failedChatRequestOwner) ||
         run.errorCode === "chat_failed_run_retry_not_authorized" ||
+        // AGE-9822 punto 4: setup_failed si ritenta una volta sola e dopo 10 minuti, dal riconciliatore; mai subito.
+        run.errorCode === "setup_failed" ||
         classifyContinuationFailure(run).kind === "non_retryable"
       );
     },
