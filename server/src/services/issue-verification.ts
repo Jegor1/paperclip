@@ -320,15 +320,41 @@ export function assertVerificaOnUpdate(existing: IssueLike, patch: { description
   }
 }
 
-/** Un task nuovo (creato dopo l'entrata in vigore) arrivato senza verifica non si lavora finché qualcuno non la scrive. */
+/**
+ * Un task nuovo (creato dopo l'entrata in vigore) arrivato senza verifica non si porta «in lavorazione» a mano
+ * finché qualcuno non la scrive. Vale per chi sposta lo stato (umani, API); NON si applica al checkout di un
+ * agente né alla preparazione della sua run (AGE-9967): l'agente deve poter partire, e la prima cosa che fa è
+ * scrivere la verifica (vedi `verificaDaScrivereNota`). Il blocco che conta resta quello sulla chiusura.
+ */
 export function assertVerificaBeforeWork(existing: IssueLike) {
-  if (!isRegulated(existing.originKind) || !isNewTask(existing.createdAt)) return;
-  if (parseVerifica(existing.description).count > 0) return;
+  if (!verificaDaScrivere(existing)) return;
   throw unprocessable(
     `${existing.identifier ?? "Il task"} è arrivato senza verifica (richiesta di Jegor o routine): prima di lavorarlo scrivi tu la sezione «## Verifica» `
       + "nella descrizione, con condizioni controllabili da un altro e ricavate da ciò che è stato chiesto (ammessa una volta sola, poi è immutabile).\n"
       + VERIFICA_HOWTO,
     { code: "verifica_da_completare" },
+  );
+}
+
+function verificaDaScrivere(existing: IssueLike): boolean {
+  return isRegulated(existing.originKind) && isNewTask(existing.createdAt) && parseVerifica(existing.description).count === 0;
+}
+
+/**
+ * Istruzione per l'agente che si sveglia su un task nuovo e regolato senza «## Verifica» (AGE-9967).
+ * Viaggia nel testo del task che l'agente riceve a ogni sveglia: ricostruita ogni volta dallo stato del task,
+ * quindi idempotente (nessun commento da duplicare) e sparisce da sola appena la verifica è scritta.
+ */
+export function verificaDaScrivereNota(existing: IssueLike): string | null {
+  if (!verificaDaScrivere(existing)) return null;
+  return (
+    `\n\n## Prima di tutto: scrivi la verifica\n`
+    + `${existing.identifier ?? "Questo task"} è arrivato senza la sezione «## Verifica» (regola AGE-5163). `
+    + "Per prima cosa, prima di qualsiasi altro lavoro, aggiorna la descrizione del task aggiungendo la sezione «## Verifica» "
+    + "con condizioni controllabili da un altro, ricavate da ciò che è stato chiesto (ammessa una volta sola, poi è immutabile). "
+    + "Senza di essa il task non si può chiudere.\n"
+    + VERIFICA_HOWTO
+    + "\n"
   );
 }
 

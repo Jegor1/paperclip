@@ -3,6 +3,7 @@ import {
   assertClosingProofs,
   missingClosingProofs,
   assertVerificaBeforeWork,
+  verificaDaScrivereNota,
   assertVerificaOnCreate,
   assertVerificaOnUpdate,
   parseVerifica,
@@ -112,6 +113,24 @@ describe("task nuovi arrivati senza verifica", () => {
     const fresh = { description: "richiesta di Jegor", status: "todo", createdAt: new Date("2099-01-01"), originKind: "manual", identifier: "AGE-1" };
     expect(() => assertVerificaBeforeWork(fresh)).toThrow(/senza verifica/);
     expect(() => assertVerificaBeforeWork({ ...fresh, createdAt: new Date("2026-11-01") })).not.toThrow();
+    expect(() => assertVerificaBeforeWork({ ...fresh, description: DESC })).not.toThrow();
+  });
+});
+
+describe("istruzione all'agente su un task senza verifica (AGE-9967)", () => {
+  const fresh = { description: "richiesta di Jegor", status: "todo", createdAt: new Date("2099-01-01"), originKind: "manual", identifier: "AGE-1" };
+  it("c'è per un task nuovo e regolato senza verifica, e dice di scriverla per prima", () => {
+    const nota = verificaDaScrivereNota(fresh);
+    expect(nota).toMatch(/## Verifica/);
+    expect(nota).toMatch(/per prima cosa/i);
+    expect(nota).toContain("AGE-1");
+  });
+  it("sparisce appena la verifica c'è, e non c'è per task vecchi o non regolati", () => {
+    expect(verificaDaScrivereNota({ ...fresh, description: DESC })).toBeNull();
+    expect(verificaDaScrivereNota({ ...fresh, createdAt: new Date("2026-11-01") })).toBeNull();
+    expect(verificaDaScrivereNota({ ...fresh, originKind: "task_watchdog" })).toBeNull();
+  });
+  it("un agente che porta il task in lavorazione scrivendo insieme la verifica passa", () => {
     expect(() => assertVerificaBeforeWork({ ...fresh, description: DESC })).not.toThrow();
   });
 });
