@@ -11,7 +11,7 @@ import { aiConnectionCredentialNotSharedFailure } from "../services/ai-connectio
 import * as executionContinuation from "../services/execution-continuation.js";
 import * as environmentOrchestrator from "../services/environment-run-orchestrator.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
-import { legacyDispositionFingerprint, LEGACY_DISPOSITION_REPAIR_INSTRUCTION } from "../services/recovery/legacy-continuation.js";
+import { legacyDispositionEpisode, legacyDispositionFingerprint, LEGACY_DISPOSITION_REPAIR_INSTRUCTION } from "../services/recovery/legacy-continuation.js";
 import * as controllerLeases from "../services/legacy-controller-lease.js";
 import * as instructionWorkingCopies from "../services/agent-instruction-working-copies.js";
 import * as runEvents from "../services/heartbeat-run-events.js";
@@ -1426,6 +1426,37 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(sourceIssue?.status).toBe("blocked");
 
     return action;
+  }
+
+  // AGE-9822 punto 3: la disposizione esaurita sveglia l'agente per tre giri prima di passare alla board.
+  // Le prove che verificano il passaggio alla board partono da questo punto: le tre sveglie ci sono già.
+  async function seedThreeAgentWakesBeforeBoard(input: { companyId: string; agentId: string; issueId: string; legacyRunId?: string }) {
+    const issue = await db.select().from(issues).where(eq(issues.id, input.issueId)).then((rows) => rows[0]!);
+    let fingerprint = (await collectDispositionRepairSourceState(db, { issue })).fingerprint;
+    let attemptCount = 1;
+    if (input.legacyRunId) {
+      // I rilanci di continuazione produttiva seguono la via «legacy»: l'impronta e il conteggio vengono dall'episodio della run.
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.legacyRunId));
+      const episode = legacyDispositionEpisode(run!);
+      fingerprint = legacyDispositionFingerprint(input.companyId, input.issueId, run!.agentId, episode.id);
+      attemptCount = episode.attempt;
+    }
+    await db.insert(issueRecoveryActions).values({
+      companyId: input.companyId,
+      sourceIssueId: input.issueId,
+      kind: "deliberate_wait_without_target",
+      cause: "deliberate_wait_without_target",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: input.agentId,
+      previousOwnerAgentId: input.agentId,
+      returnOwnerAgentId: input.agentId,
+      fingerprint,
+      evidence: { sourceIssueId: input.issueId, consecutiveEscalationCount: 3 },
+      nextAction: "Complete the task by reaching a valid end-of-turn state.",
+      wakePolicy: { type: "agent_wake", reason: "unchanged_source_state_exhausted", preservesSourceAssignee: true },
+      attemptCount,
+    });
   }
 
   async function sourceBlockerIssueIds(
@@ -7072,6 +7103,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         },
       })
       .where(eq(heartbeatRuns.id, runId));
+    await seedThreeAgentWakesBeforeBoard({ companyId, agentId, issueId, legacyRunId: runId });
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
@@ -7805,7 +7837,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
   });
 
-  it("escalates exhausted source-owner repair to the board without a substitute wake", async () => {
+  // AGE-9822 punto 3: la board arriva solo dopo tre sveglie consecutive dell'agente; qui le prime tre ci sono già.
+  it("escalates exhausted source-owner repair to the board after three agent wakes, without a substitute wake", async () => {
     const { companyId, agentId, runId, issueId } =
       await seedStrandedIssueFixture({
         status: "in_progress",
@@ -7852,6 +7885,22 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         },
       })
       .where(eq(heartbeatRuns.id, runId));
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: issueId,
+      kind: "deliberate_wait_without_target",
+      cause: "deliberate_wait_without_target",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: agentId,
+      previousOwnerAgentId: agentId,
+      returnOwnerAgentId: agentId,
+      fingerprint: state.fingerprint,
+      evidence: { consecutiveEscalationCount: 3 },
+      nextAction: "Complete the task by reaching a valid end-of-turn state.",
+      wakePolicy: { type: "agent_wake", reason: "unchanged_source_state_exhausted", preservesSourceAssignee: true },
+      attemptCount: 5,
+    });
 
     const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
     expect(result).toMatchObject({
@@ -7926,6 +7975,59 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(snapshot).toEqual({ kind: "disposition_repair_escalated", actionId: action!.id, assigneeAgentId: agentId, attemptCount: 5, maxAttempts: 5, reason: "unchanged_source_state_exhausted" });
     expect(substituteWakes).toHaveLength(0);
     expect(sourceAttemptSix).toHaveLength(0);
+  });
+
+  // AGE-9822 punto 3: alla prima disposizione esaurita il task resta all'agente, che viene svegliato davvero; niente board.
+  it("wakes the original assignee first when source-owner repair is exhausted", async () => {
+    const { companyId, agentId, runId, issueId } =
+      await seedStrandedIssueFixture({
+        status: "in_progress",
+        runStatus: "cancelled",
+        retryReason: "issue_continuation_needed",
+        runErrorCode: "issue_continuation_waiting_on_review",
+      });
+    const sourceIssue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+    const state = await collectDispositionRepairSourceState(db, { issue: sourceIssue });
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          wakeReason: "issue_disposition_repair",
+          retryReason: "issue_disposition_repair",
+          dispositionRepairFingerprint: state.fingerprint,
+          dispositionRepairAttempt: 5,
+          dispositionRepairMaxAttempts: 5,
+        },
+      })
+      .where(eq(heartbeatRuns.id, runId));
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result).toMatchObject({ dispositionRepairRequeued: 0, escalated: 1 });
+
+    const [sourceAfter] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(sourceAfter).toMatchObject({ status: "in_progress", assigneeAgentId: agentId });
+    const [action] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+    expect(action).toMatchObject({
+      kind: "deliberate_wait_without_target",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: agentId,
+      wakePolicy: expect.objectContaining({ type: "agent_wake", reason: "unchanged_source_state_exhausted" }),
+      evidence: expect.objectContaining({ routingPolicy: "agent_wake_before_board", consecutiveEscalationCount: 1 }),
+    });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(comments.some((comment) => comment.body.includes("Stati di fine giro validi") && comment.metadata?.recovery === undefined)).toBe(true);
+    const wakes = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId)));
+    expect(wakes.some((wake) => wake.idempotencyKey === `disposition_agent_wake:${issueId}:${action!.id}:1`)).toBe(true);
+    await heartbeatService(db).drainActiveRunExecutions();
   });
 
   it("routes a non-invokable source owner to recovery without reassigning the source", async () => {
@@ -12463,11 +12565,11 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         runErrorCode: "adapter_failed",
         runError: "ssh: connection reset",
       });
-    // Backfill two more consecutive failed continuation retries so the cap (3) is reached.
-    const olderTimestamps = [
-      new Date("2026-03-18T23:50:00.000Z"),
-      new Date("2026-03-18T23:55:00.000Z"),
-    ];
+    // AGE-9822: gli errori motore restano in coda fino a 24 tentativi (non più 3), quindi si riempie lo storico fino al tetto.
+    const olderTimestamps = Array.from(
+      { length: 23 },
+      (_, index) => new Date(Date.UTC(2026, 2, 18, 0, index * 5)),
+    );
     for (const finishedAt of olderTimestamps) {
       await db.insert(heartbeatRuns).values({
         id: randomUUID(),
@@ -12520,7 +12622,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .where(eq(issueComments.issueId, issueId));
     expect(comments).toHaveLength(1);
     expect(comments[0]?.body).toContain("retried continuation");
-    expect(comments[0]?.body).toContain("3× attempts");
+    expect(comments[0]?.body).toContain("24× attempts");
     expect(commentMetadataRows(comments[0])).toContainEqual({
       type: "key_value",
       label: "Failure code",
@@ -12648,8 +12750,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     }
   });
 
-  it("does not turn a pre-adapter setup failure into a duplicate continuation run", async () => {
-    const { companyId, agentId, issueId, runId } =
+  // AGE-9822 punto 4: setup_failed non finisce subito sulla board, ma si ritenta una volta sola dopo 10 minuti.
+  it("waits ten minutes before retrying a pre-adapter setup failure and does not queue it earlier", async () => {
+    const { agentId, issueId, runId } =
       await seedStrandedIssueFixture({
         status: "in_progress",
         runStatus: "failed",
@@ -12657,39 +12760,46 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         runError:
           "Low-trust execution requires isolated workspaces to be enabled.",
       });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
     expect(result.continuationRequeued).toBe(0);
-    expect(result.escalated).toBe(1);
+    expect(result.escalated).toBe(0);
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.status).toBe("in_progress");
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs.map((row) => row.id)).toEqual([runId]);
+  });
+
+  it("retries a pre-adapter setup failure once after the ten minutes have passed", async () => {
+    const { agentId, issueId, runId } =
+      await seedStrandedIssueFixture({
+        status: "in_progress",
+        runStatus: "failed",
+        runErrorCode: "setup_failed",
+        runError:
+          "Low-trust execution requires isolated workspaces to be enabled.",
+      });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(heartbeatRuns.id, runId));
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.continuationRequeued).toBe(1);
+    expect(result.escalated).toBe(0);
     expect(result.issueIds).toEqual([issueId]);
 
-    const issue = await db
-      .select()
-      .from(issues)
-      .where(eq(issues.id, issueId))
-      .then((rows) => rows[0] ?? null);
-    expect(issue?.status).toBe("blocked");
-
-    await expectSourceScopedStrandedRecoveryAction({
-      companyId,
-      agentId,
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    const retry = runs.find((row) => row.id !== runId);
+    // Il nuovo tentativo passa dal ritento limitato delle run fallite (transient_failure), non da una continuazione immediata.
+    expect(retry?.contextSnapshot as Record<string, unknown> | undefined).toMatchObject({
       issueId,
-      runId,
-      previousStatus: "in_progress",
-      retryReason: null,
+      retryReason: "transient_failure",
     });
-
-    const runs = await db
-      .select()
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.agentId, agentId));
-    expect(
-      runs.find((row) => {
-        const context = row.contextSnapshot as Record<string, unknown> | null;
-        return context?.retryReason === "issue_continuation_needed";
-      }),
-    ).toBeUndefined();
+    for (const row of runs) {
+      if (row.id !== runId) await waitForRunToSettle(heartbeat, row.id);
+    }
   });
 
   it.each(["active", "waiting"] as const)(
@@ -14823,6 +14933,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         livenessState: "advanced",
         resultJson: localWaitEvidence,
       });
+    await seedThreeAgentWakesBeforeBoard({ companyId, agentId, issueId, legacyRunId: runId });
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
@@ -14957,6 +15068,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         runSource: "issue.productive_terminal_continuation_recovery",
         livenessState: "advanced",
       });
+    await seedThreeAgentWakesBeforeBoard({ companyId, agentId, issueId, legacyRunId: runId });
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
@@ -16793,6 +16905,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       authorAgentId: agentId,
       body: "frame 02/08 generated, attaching shortly",
     });
+    await seedThreeAgentWakesBeforeBoard({ companyId, agentId, issueId, legacyRunId: runId });
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
@@ -16804,7 +16917,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
   });
 
   it("still escalates stranded-recovery work when the recent comment is older than the exemption window (GGU-809)", async () => {
-    const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
+    const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
       status: "in_progress",
       runStatus: "succeeded",
       retryReason: "issue_continuation_needed",
@@ -16821,6 +16934,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       createdAt: stale,
       updatedAt: stale,
     });
+    await seedThreeAgentWakesBeforeBoard({ companyId, agentId, issueId, legacyRunId: runId });
     const heartbeat = heartbeatService(db);
 
     const result = await heartbeat.reconcileStrandedAssignedIssues();
