@@ -453,6 +453,7 @@ export type IssueBlockerAttentionReason =
   | "active_child"
   | "active_dependency"
   | "stalled_review"
+  | "explicit_wait"
   | "attention_required"
   | null;
 
@@ -468,6 +469,8 @@ export interface IssueBlockerAttention {
   unresolvedBlockerCount: number;
   coveredBlockerCount: number;
   stalledBlockerCount: number;
+  /** Blockers waiting on a person, interaction, approval or open recovery, with no live run. */
+  waitingBlockerCount?: number;
   attentionBlockerCount: number;
   pendingFinalizeBlockerIssueIds?: string[];
   sampleBlockerIdentifier: string | null;
