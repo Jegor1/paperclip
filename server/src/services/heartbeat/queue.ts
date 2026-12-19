@@ -38,6 +38,7 @@ import {
   readNativeReviewAssignmentContext,
 } from "../native-runtime/native-review-participant.js";
 import { claimQueuedNativeReviewRun } from "../native-runtime/native-review-dispatch.js";
+import { acquireGlobalRunAdmission, countGlobalRunningRuns, readGlobalRunLimit } from "./global-run-admission.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { executionFailureRetryCount } from "../execution-recovery-attempt.js";
 import {
@@ -340,7 +341,11 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 /** Queue admission and dispatch share the service lifecycle callbacks and execution ownership. */
+const GLOBAL_QUEUE_STARVATION_MS = 15 * 60_000;
+const GLOBAL_PROMOTION_MAX_ROUNDS = 128;
+
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
+  const globalPromotion: { inFlight: Promise<void> | null; requested: boolean } = { inFlight: null, requested: false };
   const {
     setRunStatus,
     setWakeupStatus,
@@ -1359,6 +1364,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // envelope. Preserve their established claim path; only an
                 // explicitly bound queued-message envelope is subject to the
                 // live-comment discard gate below.
+                if (!(await acquireGlobalRunAdmission(tx as unknown as Db)).admitted)
+                  return { kind: "stale" as const, run: null };
                 const [claimedRun] = await tx
                   .update(heartbeatRuns)
                   .set({
@@ -1446,6 +1453,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 };
               }
 
+              // Admit before the wake is marked claimed: a refusal leaves both
+              // the wake and the run queued for the next promotion.
+              if (!(await acquireGlobalRunAdmission(tx as unknown as Db)).admitted)
+                return { kind: "stale" as const, run: null };
               await tx
                 .update(agentWakeupRequests)
                 .set({
@@ -1548,6 +1559,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return tx.transaction(async (claimTx) => {
             const issueClaim = await lockIssueExecutionClaim(claimTx as unknown as Db);
             if (issueClaim.blocked) return null;
+            if (!(await acquireGlobalRunAdmission(claimTx as unknown as Db)).admitted) return null;
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
             )).returning().then((rows) => rows[0] ?? null);
@@ -1862,10 +1874,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ),
       );
 
-    const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
-    for (const agentId of agentIds) {
-      await startNextQueuedRunForAgent(agentId);
-    }
+    // Recovery and restart promote through the same global order and admission.
+    if (queuedRuns.length > 0) await promoteQueuedRunsGlobally();
   }
 
   // A 403 from claimQueuedRun comes from the run's own persisted identity
@@ -1907,7 +1917,109 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
   }
 
+  // Instance-wide promotion (AGE-6398). The claim transaction enforces the cap;
+  // this only decides which agents get the free slots: queued heads in issue
+  // priority then age order, with heads older than GLOBAL_QUEUE_STARVATION_MS
+  // ahead of any priority, and one claim per agent per round.
+  async function readGlobalQueueHeads(excluded: ReadonlySet<string> = new Set()) {
+    const cutoff = await getWorktreeExecutionCutoff();
+    // One row per (agent, issue priority) with its oldest queued run: the oldest
+    // run of a group always ranks best inside it, so this is exact and bounded by
+    // agents x priorities, never by backlog size. Agents that could not claim are
+    // filtered in SQL so a large backlog of theirs cannot hide eligible agents.
+    const excludedIds = [...excluded];
+    const rows = await db
+      .select({
+        agentId: heartbeatRuns.agentId,
+        priority: issues.priority,
+        createdAt: sql<Date | string>`min(${heartbeatRuns.createdAt})`,
+      })
+      .from(heartbeatRuns)
+      .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+      .leftJoin(issues, and(eq(issues.id, heartbeatRuns.issueId), eq(issues.companyId, heartbeatRuns.companyId)))
+      .where(and(
+        eq(heartbeatRuns.status, "queued"),
+        eq(companies.status, "active"),
+        cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+        excludedIds.length > 0 ? notInArray(heartbeatRuns.agentId, excludedIds) : undefined,
+      ))
+      .groupBy(heartbeatRuns.agentId, issues.priority);
+    const now = Date.now();
+    const best = new Map<string, { rank: number; createdAt: number }>();
+    for (const row of rows) {
+      const createdAt = new Date(row.createdAt).getTime();
+      const rank = now - createdAt >= GLOBAL_QUEUE_STARVATION_MS ? -1 : issueRunPriorityRank(row.priority);
+      const current = best.get(row.agentId);
+      if (!current || rank < current.rank || (rank === current.rank && createdAt < current.createdAt)) {
+        best.set(row.agentId, { rank, createdAt });
+      }
+    }
+    return [...best.entries()]
+      .sort(([, a], [, b]) => a.rank - b.rank || a.createdAt - b.createdAt)
+      .map(([agentId]) => agentId);
+  }
+
+  async function readGlobalFreeSlots() {
+    const [limit, running] = await Promise.all([readGlobalRunLimit(db), countGlobalRunningRuns(db)]);
+    return Math.max(0, limit - running);
+  }
+
+  async function promoteQueuedRunsGloballyOnce() {
+    const excluded = new Set<string>();
+    for (let round = 0; round < GLOBAL_PROMOTION_MAX_ROUNDS; round += 1) {
+      const free = await readGlobalFreeSlots();
+      if (free <= 0) return;
+      const heads = await readGlobalQueueHeads(excluded);
+      if (heads.length === 0) return;
+      for (const agentId of heads.slice(0, free)) {
+        const claimed = await startQueuedRunsForAgentLocal(agentId, 1);
+        if (claimed.length === 0) excluded.add(agentId);
+      }
+    }
+  }
+
+  // Single flight per process: a release during a pass asks for one more pass
+  // instead of starting a concurrent one. Other processes are serialized by the
+  // admission lock in the claim transaction.
+  function promoteQueuedRunsGlobally(): Promise<void> {
+    if (globalPromotion.inFlight) {
+      globalPromotion.requested = true;
+      return Promise.resolve();
+    }
+    const pass = (async () => {
+      try {
+        do {
+          globalPromotion.requested = false;
+          if ((await getSchedulingSuppression()).suppressed) return;
+          await promoteQueuedRunsGloballyOnce();
+        } while (globalPromotion.requested);
+      } finally {
+        globalPromotion.inFlight = null;
+      }
+    })();
+    globalPromotion.inFlight = pass;
+    return pass;
+  }
+
+  // Promotes this agent only where the global order lets it, then hands the
+  // remaining free slots to the global promotion. When the queue fits in the
+  // free slots there is no contention and the agent claims as before.
   async function startNextQueuedRunForAgent(agentId: string) {
+    if ((await getSchedulingSuppression()).suppressed) return [];
+    let claimed: Array<typeof heartbeatRuns.$inferSelect> = [];
+    const free = await readGlobalFreeSlots();
+    if (free > 0) {
+      const heads = await readGlobalQueueHeads();
+      const rank = heads.indexOf(agentId);
+      if (rank >= 0 && rank < free) {
+        claimed = await startQueuedRunsForAgentLocal(agentId, heads.length > free ? 1 : free);
+      }
+    }
+    await promoteQueuedRunsGlobally();
+    return claimed;
+  }
+
+  async function startQueuedRunsForAgentLocal(agentId: string, maxClaims: number) {
     if ((await getSchedulingSuppression()).suppressed) return [];
     const cutoff = await getWorktreeExecutionCutoff();
     // Cancelled after the start lock is released: cancelRunInternal promotes the
@@ -1930,7 +2042,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const runningCount = await countRunningRunsForAgent(agentId);
       const availableSlots = Math.max(
         0,
-        policy.maxConcurrentRuns - runningCount,
+        Math.min(maxClaims, policy.maxConcurrentRuns - runningCount),
       );
       if (availableSlots <= 0) return [];
 
