@@ -100,6 +100,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { recordSharedHumanRequestOutcomeInTx } from "./shared-human-request-outcomes.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -2273,6 +2274,9 @@ export function issueThreadInteractionService(
         tx,
         acceptedInteraction,
       );
+      // AGE-8349: the shared request behind this card gets its single
+      // outcome in the same transaction; past its deadline a yes is refused.
+      await recordSharedHumanRequestOutcomeInTx(tx as unknown as Db, updated, now, args.actor);
 
       let continuationIssue: IssueWakeTarget | null = null;
       const acceptedPlanTarget = readAcceptedPlanConfirmationTarget(
@@ -2558,6 +2562,7 @@ export function issueThreadInteractionService(
         tx,
         rejectedInteraction,
       );
+      await recordSharedHumanRequestOutcomeInTx(tx as unknown as Db, resolved, now, args.actor);
       const rejectedPlanNeedsRevision =
         lockedCurrent.kind === "request_confirmation" &&
         readAcceptedPlanConfirmationTarget(
@@ -3371,6 +3376,54 @@ export function issueThreadInteractionService(
         await emitResolvedInteractionsTelemetry(db, expired);
       }
       return { expired: expired.length };
+    },
+
+    /**
+     * AGE-8349: expire one pending confirmation whose application deadline
+     * has passed. The card closes as `deadline_expired` (never a yes) and
+     * `afterExpireInTransaction` records dependent state in the same
+     * transaction. Returns null when the card was already resolved.
+     */
+    expirePendingConfirmationForDeadline: async (
+      interactionId: string,
+      now: Date,
+      afterExpireInTransaction?: (tx: Db, expired: IssueThreadInteractionRow) => Promise<void>,
+    ) => {
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(eq(issueThreadInteractions.id, interactionId))
+          .for("update");
+        if (!row || row.status !== "pending" || !isRequestConfirmationLikeKind(row.kind)) return null;
+        const [updatedRow] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "expired",
+            result: { version: 1, outcome: "deadline_expired", reason: "Scadenza della richiesta superata: vale come no." },
+            resolvedByAgentId: null,
+            resolvedByUserId: null,
+            resolvedAt: now,
+            updatedAt: now,
+          })
+          .where(and(eq(issueThreadInteractions.id, row.id), eq(issueThreadInteractions.status, "pending")))
+          .returning();
+        if (!updatedRow) return null;
+        await resolveLinkedToolActionRequests(tx, updatedRow, {
+          status: "expired",
+          fromStatuses: ["pending", "approved"],
+          actor: {},
+          now,
+        });
+        await afterExpireInTransaction?.(tx as unknown as Db, updatedRow);
+        await enqueueTerminalIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(updatedRow));
+        return updatedRow;
+      });
+      if (!updated) return null;
+      const expired = hydrateInteraction(updated);
+      await touchIssue(db, expired.issueId);
+      await emitResolvedInteractionsTelemetry(db, [expired]);
+      return expired;
     },
 
     create: async (

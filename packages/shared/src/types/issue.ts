@@ -1538,7 +1538,9 @@ export interface RequestConfirmationResult {
     | "skipped"
     | "withdrawn"
     | "issue_closed"
-    | "addressee_deleted";
+    | "addressee_deleted"
+    // AGE-8349: a shared human request reached its deadline; never a yes.
+    | "deadline_expired";
   reason?: string | null;
   commentId?: string | null;
   supersededByInteractionId?: string | null;

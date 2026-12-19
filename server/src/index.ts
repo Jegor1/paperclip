@@ -1,3 +1,4 @@
+import { sharedHumanRequestService } from "./services/shared-human-requests.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
@@ -1875,6 +1876,15 @@ async function startServerWithDatabaseTeardown(
               const swept = await heartbeat.sweepStaleIssueLocks();
               if (swept.cleared > 0) {
                 logger.warn({ ...swept }, "periodic stale-lock sweeper cleared issue locks");
+              }
+            })
+            .then(async () => {
+              // AGE-8349: deadlines and single outcome of shared human requests.
+              const shared = await sharedHumanRequestService(db as any).sweep(new Date(), {
+                wake: (agentId, options) => heartbeat.wakeup(agentId, options),
+              });
+              if (shared.expired > 0 || shared.reconciled > 0 || shared.woken > 0) {
+                logger.info({ ...shared }, "shared human requests: deadlines and outcomes dispatched");
               }
             })
             .catch((err) => {

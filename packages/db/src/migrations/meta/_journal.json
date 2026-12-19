@@ -2339,6 +2339,20 @@
       "when": 1793370224505,
       "tag": "0335_issue_verifica_separata",
       "breakpoints": true
+    },
+    {
+      "idx": 336,
+      "version": "7",
+      "when": 1797350400000,
+      "tag": "0336_shared_human_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 337,
+      "version": "7",
+      "when": 1797436800000,
+      "tag": "0337_human_request_deadline_outcome",
+      "breakpoints": true
     }
   ]
 }

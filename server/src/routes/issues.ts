@@ -354,6 +354,7 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { sharedHumanRequestService } from "../services/shared-human-requests.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -16816,6 +16817,73 @@ export function issueRoutes(
       await issueThreadInteractionService(db).listForIssue(id);
     res.json(interactions);
   });
+
+  // AGE-8348: formal human request shared by exact perimeter. Agents ask on
+  // their own task; tasks with the same key subscribe to the same card.
+  const sharedHumanRequestSchema = z.object({
+    addresseeUserId: z.string().trim().min(1).max(255),
+    decisionKind: z.string().trim().min(1).max(64),
+    action: z.string().trim().min(1).max(160),
+    resources: z.array(z.string().trim().min(1).max(1000)).min(1).max(2000),
+    scope: z.record(z.unknown()).optional(),
+    title: z.string().trim().min(1).max(240),
+    prompt: z.string().trim().min(1).max(1000),
+    detailsMarkdown: z.string().max(8000).nullable().optional(),
+    // AGE-8349: application deadline (default 72 h) and the child task whose
+    // work depends on the answer (cancelled on no or expiry).
+    expiresAt: z.string().datetime({ offset: true }).optional(),
+    expiresInHours: z.number().positive().max(14 * 24).optional(),
+    dependentIssueId: z.string().uuid().nullable().optional(),
+  });
+
+  router.post(
+    "/issues/:id/human-requests",
+    validate(sharedHumanRequestSchema),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const issue = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
+      if (!issue) return;
+      if (req.actor.type === "agent") {
+        if (!(await assertAgentIssueMutationAllowed(req, res, issue, { allowVisibleIssueWrite: true }))) return;
+        if (await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return;
+      } else {
+        assertBoard(req);
+      }
+      const actor = getActorInfo(req);
+      const agentSourceRunId = req.actor.type === "agent" ? requireAgentRunId(req, res) : null;
+      if (req.actor.type === "agent" && !agentSourceRunId) return;
+      const body = req.body as z.infer<typeof sharedHumanRequestSchema>;
+      const result = await sharedHumanRequestService(db).requestOrSubscribe(
+        issue,
+        { ...body, sourceRunId: agentSourceRunId },
+        {
+          identityContextId: req.actor.identityContextId,
+          agentId: actor.agentId,
+          runId: agentSourceRunId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+        },
+      );
+      await logActivity(db, {
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: result.created ? "issue.human_request_created" : "issue.human_request_subscribed",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          requestId: result.request.id,
+          interactionId: result.request.interactionId,
+          decisionKind: result.request.decisionKind,
+          action: result.request.action,
+          scopeDigest: result.request.scopeDigest,
+        },
+      });
+      res.status(result.created ? 201 : 200).json(result);
+    },
+  );
 
   router.post(
     "/issues/:id/interactions",
