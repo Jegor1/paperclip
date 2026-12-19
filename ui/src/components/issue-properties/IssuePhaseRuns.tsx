@@ -10,14 +10,16 @@ const PHASES = [
   ["release", "Release"],
 ] as const;
 
+type PhaseRow = { label: string; run: RunForIssue | null };
+
 export function IssuePhaseRuns({ issueId }: { issueId: string }) {
   const { data: runs = [] } = useQuery({
     queryKey: queryKeys.issues.runs(issueId),
     queryFn: () => activityApi.runsForIssue(issueId),
   });
-  const rows = PHASES.flatMap(([phase, label]) => {
+  const rows: PhaseRow[] = PHASES.flatMap(([phase, label]): PhaseRow[] => {
     const phaseRuns = runs.filter((run) => run.taskPhase === phase);
-    return phaseRuns.length ? phaseRuns.map((run: RunForIssue) => ({ label, run })) : [{ label, run: null }];
+    return phaseRuns.length ? phaseRuns.map((run) => ({ label, run })) : [{ label, run: null }];
   });
   return (
     <div className="overflow-x-auto" data-testid="issue-phase-runs">
