@@ -4352,6 +4352,40 @@ describe("company portability", () => {
     );
   });
 
+  it("skips imported blockers that are in backlog with an actionable warning", async () => {
+    const { db, insertedRelationValues } = fakeImportDb();
+    const portability = companyPortabilityService(db);
+    mockTaskFidelityExportSources();
+    const sourceIssues = (await issueSvc.list()) as Array<Record<string, unknown>>;
+    issueSvc.list.mockClear();
+    issueSvc.list.mockResolvedValue(
+      sourceIssues.map((row) => (row.title === "Alpha task" ? { ...row, status: "backlog" } : row)),
+    );
+
+    const exported = await portability.exportBundle("company-1", {
+      include: { company: true, agents: false, projects: false, issues: true },
+    });
+
+    companySvc.create.mockResolvedValue({ id: "company-imported", name: "Imported" });
+    accessSvc.ensureMembership.mockResolvedValue(undefined);
+    agentSvc.list.mockResolvedValue([]);
+
+    const result = await portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files: exported.files },
+      include: { company: true, agents: false, projects: false, issues: true },
+      target: { mode: "new_company", newCompanyName: "Imported" },
+      agents: "all",
+      collisionStrategy: "rename",
+    }, "user-1");
+
+    const importedIssues = issueSvc.importIssues.mock.calls[0]![1] as Array<{ title: string; status: string }>;
+    expect(importedIssues.find((row) => row.title === "Alpha task")?.status).toBe("backlog");
+    expect(insertedRelationValues).toEqual([]);
+    expect(result.warnings).toContain(
+      "Task pap-2 blocker pap-1 was skipped because the blocker is in backlog; use a monitor on the active task or move the blocker to todo.",
+    );
+  });
+
   function mockTaskHierarchyExportSources() {
     projectSvc.list.mockResolvedValue([]);
     projectSvc.listWorkspaces.mockResolvedValue([]);

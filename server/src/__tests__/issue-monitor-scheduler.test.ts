@@ -28,6 +28,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { backlogBlockerMigrationService } from "../services/backlog-blocker-migration.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 
@@ -115,6 +116,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(workspaceRuntimeServices);
+    await db.delete(issueRelations);
     await db.delete(issues);
     await db.delete(costEvents);
     await db.delete(heartbeatRuns);
@@ -290,6 +292,36 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       .where(eq(activityLog.entityId, issueId))
       .then((rows) => rows.map((row) => row.action));
     expect(activity).toContain("issue.monitor_triggered");
+  });
+
+  it("wakes the assignee of a task whose backlog reminder was migrated to a monitor", async () => {
+    const { companyId, agentId, issueId: fixtureIssueId } = await seedFixture();
+    await db.delete(issues).where(eq(issues.id, fixtureIssueId));
+    const reminderId = randomUUID();
+    const blockedId = randomUUID();
+    await db.insert(issues).values([
+      { id: reminderId, companyId, title: "Promemoria 2026-12-05 · avviare build alle 12:45", status: "backlog", priority: "medium" },
+      { id: blockedId, companyId, title: "Build QA", status: "blocked", priority: "medium", assigneeAgentId: agentId },
+    ]);
+    await db.insert(issueRelations).values({ companyId, issueId: reminderId, relatedIssueId: blockedId, type: "blocks" });
+
+    const migratedAt = new Date();
+    const report = await backlogBlockerMigrationService(db).apply({ now: migratedAt });
+    expect(report.plan).toHaveLength(1);
+    const migrated = await db.select().from(issues).where(eq(issues.id, blockedId)).then((rows) => rows[0]!);
+    expect(migrated.status).toBe("in_progress");
+    expect(migrated.monitorNextCheckAt).not.toBeNull();
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.tickIssueMonitors(new Date(migrated.monitorNextCheckAt!.getTime() + 60_000));
+    expect(result.triggered).toBe(1);
+    const wakeup = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId))
+      .then((rows) => rows[0] ?? null);
+    expect(wakeup?.reason).toBe("issue_monitor_due");
+    expect(JSON.stringify(wakeup?.payload ?? {})).toContain(blockedId);
   });
 
   it("preserves a due monitor through native execution and dispatches once after release", async () => {
