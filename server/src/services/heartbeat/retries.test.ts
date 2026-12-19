@@ -247,6 +247,27 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(second.deps.appendRunEvent).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    "acpx_handshake_timeout",
+    "acpx_handshake_transport_lost",
+    "duplex_channel_lost",
+    "acpx_connection_close",
+  ])("waits 30 seconds before a second attempt for %s", async (errorCode) => {
+    const { run, agent } = await fixture();
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, agent.id));
+    await db.update(heartbeatRuns).set({ errorCode }).where(eq(heartbeatRuns.id, run.id));
+    const { retries } = boundRetries();
+    const scheduled = await retries.scheduleBoundedRetry(run.id, { now, random: () => 0.5 });
+    expect(scheduled.outcome).toBe("scheduled");
+    if (scheduled.outcome !== "scheduled") throw new Error("Expected a retry");
+    expect(scheduled.dueAt.getTime() - now.getTime()).toBe(30_000);
+    expect(await retries.promoteDueScheduledRetries(new Date(now.getTime() + 29_999))).toMatchObject({ promoted: 0 });
+    expect(await retries.promoteDueScheduledRetries(scheduled.dueAt)).toMatchObject({ promoted: 1, runIds: [scheduled.run.id] });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scheduled.run.id)).then(rows => rows[0])).toMatchObject({
+      status: "queued", retryOfRunId: run.id,
+    });
+  });
+
   it("promotes only due retries and publishes after commit", async () => {
     const { run } = await fixture();
     const { retries, deps } = boundRetries();
