@@ -4421,7 +4421,7 @@ async function listIssueBlockerAttentionMap(
     const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
       return (
-        blocker?.status !== "done" ||
+        (blocker?.status !== "done" && blocker?.status !== "cancelled") ||
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
@@ -4476,13 +4476,6 @@ async function listIssueBlockerAttentionMap(
       };
     }
 
-    const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
-      const blocker = nodesById.get(edge.blockerIssueId);
-      return (
-        (blocker?.status !== "done" && blocker?.status !== "cancelled") ||
-        pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
-      );
-    });
     if (downstream.length > 0) {
       const nextSeen = new Set(seen);
       nextSeen.add(nodeId);
