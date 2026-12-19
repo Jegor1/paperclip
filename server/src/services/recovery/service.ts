@@ -312,6 +312,8 @@ type LatestIssueRun =
     > & {
       resultJson?: unknown;
       rowVersion?: string;
+      runtimeMode?: typeof heartbeatRuns.$inferSelect.runtimeMode;
+      nativePreDispatchEvidence?: boolean;
     })
   | null;
 type SuccessfulLatestIssueRun = NonNullable<LatestIssueRun> & {
@@ -572,6 +574,8 @@ function isTerminalIssueRun(latestRun: LatestIssueRun) {
 
 const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
   "adapter_failed",
+  "acpx_turn_failed",
+  "process_lost",
   "codex_transient_upstream",
   "codex_harness_crash",
   "claude_transient_upstream",
@@ -831,6 +835,16 @@ export function classifyContinuationFailure(
   };
 }
 
+function nativeFailureMayBeRetried(latestRun: LatestIssueRun) {
+  if (latestRun?.runtimeMode !== "native") return true;
+  if (latestRun.nativePreDispatchEvidence === true) return true;
+  const recovery = parseObject(parseObject(latestRun.resultJson).executionRecovery);
+  // A terminal native run can have committed provider work. Only a recorded
+  // bootstrap failure proves that dispatch never began; replaying any other
+  // native failure could execute the task twice.
+  return recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
+}
+
 function successfulRunHandoffRecoveryEvidence(
   latestRun: LatestIssueRun,
 ): SuccessfulRunHandoffRecoveryEvidence | null {
@@ -1066,6 +1080,8 @@ export function recoveryService(
         status: heartbeatRuns.status,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
+        runtimeMode: heartbeatRuns.runtimeMode,
+        nativePreDispatchEvidence: sql<boolean>`(${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'bootstrap' and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb)`,
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
@@ -1097,6 +1113,8 @@ export function recoveryService(
         status: heartbeatRuns.status,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
+        runtimeMode: heartbeatRuns.runtimeMode,
+        nativePreDispatchEvidence: sql<boolean>`(${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'bootstrap' and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb)`,
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
@@ -2235,7 +2253,7 @@ export function recoveryService(
       ) {
         // Failure recovery shares the durable incident budget and delay. It
         // cannot fall through into the productive-work continuation queue.
-        if (predecessor.runtimeMode === "native") return null;
+        if (predecessor.runtimeMode === "native" && !nativeFailureMayBeRetried(predecessor)) return null;
         if (await legacyExecutionNeedsReconciliationWithEvidence(db, predecessor)) {
           await terminalizeLegacyExecution({
             db,
@@ -6422,6 +6440,28 @@ export function recoveryService(
             result.issueIds.push(issue.id);
           } else {
             recordSkip("recovery_write_not_applied");
+          }
+          continue;
+        }
+
+        if (!nativeFailureMayBeRetried(latestRun)) {
+          const updated = await escalateStrandedAssignedIssue({
+            issue,
+            previousStatus: "in_progress",
+            latestRun,
+            notice: {
+              body:
+                `Paperclip cannot safely replay the failed native run (\`${classification.errorCode ?? "unknown"}\`) because provider work may have started. ` +
+                "Moving it to `blocked` with the original assignee preserved for an explicit recovery decision.",
+              title: "Native run needs recovery decision",
+              tone: "danger",
+            },
+          });
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
           }
           continue;
         }
