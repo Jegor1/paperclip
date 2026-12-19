@@ -147,7 +147,7 @@ import {
 import { logActivity } from "../activity-log.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import {
-  ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+  DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS,
   isVerifiedIssueTreeControlInteractionWake,
 } from "../issue-tree-control.js";
 import {
@@ -1210,7 +1210,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         unresolvedBlockerCount > 0 &&
         !allowsIssueInteractionWake(
           context,
-          ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+          DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS,
         ) &&
         !(await allowsIssueBlockerCancelledWake(db, {
           companyId: run.companyId,
@@ -4051,7 +4051,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !dependencyReadiness.isDependencyReady &&
             (allowsIssueInteractionWake(
               enrichedContextSnapshot,
-              ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+              DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS,
             ) ||
               (await allowsIssueBlockerCancelledWake(tx as unknown as Db, {
                 companyId: issue.companyId,

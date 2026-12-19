@@ -2191,6 +2191,12 @@ async function startServerWithDatabaseTeardown(
               }
             })
             .then(async () => {
+              const alarms = await heartbeat.reconcileBacklogBlockerAlarms();
+              if (alarms.alarmed > 0 || alarms.failed > 0) {
+                logger.warn({ ...alarms }, "periodic backlog-blocker alarm warned blocked dependents");
+              }
+            })
+            .then(async () => {
               const reconciled = await heartbeat.reconcileTaskWatchdogs();
               reportIncompleteWatchdogScans(reconciled, "periodic");
               if (reconciled.triggered > 0) {
