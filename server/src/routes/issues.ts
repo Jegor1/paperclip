@@ -16825,7 +16825,7 @@ export function issueRoutes(
     decisionKind: z.string().trim().min(1).max(64),
     action: z.string().trim().min(1).max(160),
     resources: z.array(z.string().trim().min(1).max(1000)).min(1).max(2000),
-    scope: z.record(z.unknown()).optional(),
+    scope: z.record(z.string(), z.unknown()).optional(),
     title: z.string().trim().min(1).max(240),
     prompt: z.string().trim().min(1).max(1000),
     detailsMarkdown: z.string().max(8000).nullable().optional(),
