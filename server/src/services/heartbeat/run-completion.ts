@@ -966,7 +966,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         outcome === "failed" &&
         readTransientRecoveryContractFromRun(livenessRun)
       ) {
-        retryScheduled = (await scheduleBoundedRetryForRun(livenessRun, agent)).outcome === "scheduled";
+        retryScheduled = (await scheduleBoundedRetryForRun(livenessRun, agent))?.outcome === "scheduled";
       } else if (
         outcome === "failed" &&
         !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
