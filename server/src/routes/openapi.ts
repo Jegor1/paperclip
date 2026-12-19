@@ -5827,6 +5827,7 @@ const costSummaryPaths = [
   "window-spend",
   "quota-windows",
   "quota-history",
+  "subscription-trend",
   "subscriptions",
   "data-quality",
 ] as const;
@@ -5839,7 +5840,7 @@ for (const segment of costSummaryPaths) {
     summary: `Cost report: ${segment}`,
     request: {
       params: z.object({ companyId: z.string() }),
-      ...(!["window-spend", "quota-windows", "quota-history"].includes(segment) ? {
+      ...(!["window-spend", "quota-windows", "quota-history", "subscription-trend"].includes(segment) ? {
         query: segment === "finance-events" ? costReportQuerySchema.extend({ limit: z.coerce.number().int().min(1).max(500).optional() }) : costReportQuerySchema,
       } : {}),
     },
