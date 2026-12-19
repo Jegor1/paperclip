@@ -459,6 +459,7 @@ import {
 } from "./workspace-runtime.js";
 
 import { issueService } from "./issues.js";
+import { verificaDaScrivereNota } from "./issue-verification.js";
 import {
   failRunnerGoalAction,
 } from "./runner-goals.js";
@@ -2920,23 +2921,33 @@ export function heartbeatService(
       // Unlike the frozen initial communication preferences, live-call context
       // must also reach resumed turns. Rebuild it from server records each wake.
       const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
-      let taskMarkdown = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan }) + chatCompletionInstruction(context);
+      // AGE-9967: task nuovo senza «## Verifica» = la prima cosa che l'agente fa è scriverla.
+      const verificaNota = issueRef && !isConversation(issueContext)
+        ? (verificaDaScrivereNota({
+            identifier: issueRef.identifier,
+            description: issueRef.description,
+            createdAt: issueContext?.createdAt ?? new Date(0),
+            originKind: issueContext?.originKind ?? null,
+            status: issueContext?.status ?? "todo",
+          }) ?? "")
+        : "";
+      let taskMarkdown = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan }) + chatCompletionInstruction(context) + verificaNota;
       let taskMarkdownAssignment = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({
         ...taskMarkdownInput,
         taskPlan,
         includeWakeComments: false,
-      }) + chatCompletionInstruction(context);
+      }) + chatCompletionInstruction(context) + verificaNota;
       const taskMarkdownCompact = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({
         ...taskMarkdownInput,
         taskPlan,
         includeDescription: false,
-      }) + chatCompletionInstruction(context);
+      }) + chatCompletionInstruction(context) + verificaNota;
       const taskMarkdownAssignmentCompact = liveVoiceTaskPrefix + buildPaperclipTaskMarkdown({
         ...taskMarkdownInput,
         taskPlan,
         includeDescription: false,
         includeWakeComments: false,
-      }) + chatCompletionInstruction(context);
+      }) + chatCompletionInstruction(context) + verificaNota;
       if (issueRef) {
         context.paperclipIssue = {
           id: issueRef.id,

@@ -796,6 +796,23 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     });
   });
 
+  // AGE-9967: la run di un agente deve poter partire su un task nuovo senza «## Verifica»: sarà lui a scriverla.
+  it("il checkout di un agente riesce su un task regolato nuovo senza verifica (AGE-9967)", async () => {
+    const companyId = await seedAssignableAgentCompany();
+    const agentId = randomUUID();
+    await db.insert(agents).values(agentRow(companyId, { id: agentId, name: "CheckoutSenzaVerifica" }));
+    const issue = await svc.create(companyId, {
+      title: "Richiesta di Jegor senza verifica",
+      description: "Fai la cosa",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      originKind: "manual",
+    });
+    const checkedOut = await svc.checkout(issue.id, agentId, ["todo"], null);
+    expect(checkedOut).toMatchObject({ status: "in_progress", assigneeAgentId: agentId });
+  });
+
   it("expires a pending connection and its OAuth state when reassigned to a user without a status change", async () => {
     const companyId = await seedAssignableAgentCompany();
     const agentId = randomUUID();
@@ -1016,7 +1033,8 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     }));
     const issue = await svc.create(companyId, {
       title: "Do not restart after termination",
-      description: null,
+      // AGE-9967: lo spostamento a mano in lavorazione richiede la verifica; qui si prova l'altro blocco (agente terminato).
+      description: "Non riavviare\n\n## Verifica\n- l'agente terminato non riparte: l'aggiornamento è rifiutato\n",
       status: "todo",
       priority: "medium",
       assigneeAgentId,

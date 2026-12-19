@@ -10872,7 +10872,11 @@ export function issueService(db: Db) {
       if (!existing) return null;
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
       assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
-      if (data.status === "in_progress" && existing.status !== "in_progress") assertVerificaBeforeWork(existing);
+      // Il blocco vale per chi porta a mano un task in lavorazione senza verifica; se nella stessa richiesta la
+      // descrizione la porta, si passa (AGE-9967).
+      if (data.status === "in_progress" && existing.status !== "in_progress") {
+        assertVerificaBeforeWork(data.description !== undefined ? { ...existing, description: data.description } : existing);
+      }
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
       }
@@ -11740,7 +11744,8 @@ export function issueService(db: Db) {
         .where(eq(issues.id, id))
         .then((rows) => rows[0] ?? null);
       if (!issueCompany) throw notFound("Issue not found");
-      assertVerificaBeforeWork({ ...issueCompany, status: "todo" });
+      // AGE-9967: il checkout è sempre di un agente, e avviene nella preparazione della sua run: non si blocca qui
+      // per mancanza di «## Verifica», altrimenti l'agente non arriva mai a scriverla. Resta il blocco sulla chiusura.
       await assertAssignableAgent(db, issueCompany.companyId, agentId, {
         kind: "work",
       });

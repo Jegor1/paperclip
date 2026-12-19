@@ -2902,6 +2902,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         originIdentityContextId: issues.originIdentityContextId,
         continuationIdentityContextId: issues.continuationIdentityContextId,
         updatedAt: issues.updatedAt,
+        createdAt: issues.createdAt,
       })
       .from(issues)
       .leftJoin(chatConversations, and(
