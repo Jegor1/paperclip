@@ -20,6 +20,7 @@ import { listExpiredNativeRunnerAuthorities } from "../native-runtime/native-run
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { recordShutdownInterruptionProof } from "../legacy-execution-recovery.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
@@ -289,6 +290,47 @@ describePostgres("heartbeat recovery module ownership", () => {
       expect(deps.releaseEnvironmentLeasesForRun).toHaveBeenCalledOnce();
       expect(deps.classifyAndPersistRunLiveness).toHaveBeenCalledWith(expect.objectContaining({
         resultJson: expect.objectContaining(resultJson) }), expect.anything());
+    } finally {
+      control.finish();
+      adapterExecutionControls.delete(run.id);
+      await drain;
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    }
+  });
+
+  // AGE-8749: a clean graceful stop with settled actions resumes through the
+  // bounded retry; without that adapter proof the run stays held.
+  it.each(["settled", "forced", "no_proof"] as const)("resumes a clean shutdown interruption only with settled proof: %s", async proof => {
+    const run = await seedRun();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: run.issueId } }).where(eq(heartbeatRuns.id, run.id));
+    const deps = callbacks(db);
+    deps.setRunStatusIfRunning.mockImplementation(async (id, status, patch) => {
+      const [updated] = await db.update(heartbeatRuns).set({ ...patch, status }).where(eq(heartbeatRuns.id, id)).returning();
+      return { updated: true, run: updated };
+    });
+    deps.getRun.mockImplementation(async id => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0] ?? null);
+    deps.getAgent.mockImplementation(async id => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
+    const control = createAdapterExecutionControl();
+    adapterExecutionControls.set(run.id, control);
+    const drain = createHeartbeatRecovery(db, deps).drainRunningRunsForShutdown("SIGTERM", new Date(), [run.id]);
+    try {
+      await vi.waitFor(() => expect(control.controller.signal.aborted).toBe(true));
+      expect((await deps.getRun(run.id))?.status).toBe("interrupted");
+      // The adapter's late completion records its stop proof before settling.
+      if (proof !== "no_proof") await recordShutdownInterruptionProof(db, run.id, {
+        executionRecovery: { kind: "interrupted", providerStopped: true, sessionPreserved: true, actionOutcomes: "settled" },
+        resultJson: { executionCancellation: { state: "acknowledged", forced: proof === "forced" } },
+      });
+      control.finish();
+      await drain;
+      if (proof === "settled") {
+        expect(deps.scheduleBoundedRetryForRun).toHaveBeenCalledOnce();
+        expect(deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: run.id,
+          status: "interrupted", errorCode: "server_shutdown_interrupted" }), expect.anything(), expect.anything());
+      } else {
+        expect(deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+        expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledOnce();
+      }
     } finally {
       control.finish();
       adapterExecutionControls.delete(run.id);
