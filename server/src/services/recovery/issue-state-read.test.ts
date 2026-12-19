@@ -103,7 +103,16 @@ describe.skipIf(!support.supported)("recovery issue state reads", () => {
     const capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
     installDatabaseResponseCapture(db, { agents, issues, issueRecoveryActions }, capture);
     try {
-      expect(await service.reconcileStrandedAssignedIssues()).toMatchObject({ skipped: 1 });
+      const openIssues = await db.select({
+        id: issues.id, status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+      }).from(issues);
+      expect(openIssues.filter((row) =>
+        ["todo", "in_progress", "in_review"].includes(row.status) &&
+        !row.assigneeUserId && (row.assigneeAgentId || row.status === "in_review")
+      ).map((row) => row.id)).toEqual([issue.id]);
+      // The sweep also counts unrelated recovery work seeded by earlier cases.
+      expect((await service.reconcileStrandedAssignedIssues()).skipped).toBeGreaterThanOrEqual(1);
     } finally {
       capture.flush();
     }
