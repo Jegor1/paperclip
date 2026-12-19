@@ -71,6 +71,34 @@ describe("legacy continuation persisted authority", () => {
     await f.createRecovery().reconcileLegacyContinuation(second.id);
     expect(await f.runs()).toHaveLength(3);
   });
+  it("restarts disposition repair when a successful blocker wake supersedes a board escalation", async () => {
+    const f = await fixture();
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const first = (await f.runs()).find(r => r.id !== f.runId)!;
+    await f.finish(first);
+    await f.createRecovery().reconcileLegacyContinuation(first.id);
+    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
+    await f.finish(second);
+    expect(await f.createRecovery().reconcileLegacyContinuation(second.id)).toBe("escalated");
+    const oldAction = (await f.actions()).find(a => a.status === "active")!;
+    expect(oldAction.ownerType).toBe("board");
+
+    // A resolved blocker can legitimately admit a fresh run after escalation.
+    // Its successful result is a new episode even if the agent again omits a
+    // task disposition.
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    const newRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: newRunId, companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "automation", status: "succeeded", runtimeMode: "legacy",
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_blockers_resolved" },
+      livenessState: "advanced", createdAt: new Date(oldAction.updatedAt.getTime() + 1_000),
+    });
+
+    expect((await f.createRecovery().reconcileStrandedAssignedIssues()).issueIds).toContain(f.issueId);
+    expect((await f.actions()).find(a => a.id === oldAction.id)?.status).toBe("resolved");
+    expect((await f.runs()).filter(r => r.status === "queued")).toHaveLength(1);
+  });
   it.each(["silent", "comments", "tool-calls"])("ACCT-02 full recovery sweep cannot replenish an exhausted episode with %s", async noise => {
     const f = await fixture();
     await f.createRecovery().reconcileLegacyContinuation(f.runId);
