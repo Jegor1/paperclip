@@ -1,6 +1,6 @@
 # Ruolo DB per crea-task (AGE-6935)
 
-Questa procedura riguarda `verifica.issue_verifiche` della migrazione 0335. Il ruolo
+Questa procedura riguarda `verifica.issue_verifiche` della migrazione 0418. Il ruolo
 applicativo legge la Verifica; `paperclip_crea_task` la scrive tramite il servizio
 autorizzato. `paperclip_verifica_owner` possiede gli oggetti ed è `NOLOGIN`.
 Il ruolo dedicato non è membro del ruolo app, né il ruolo app è membro del ruolo
@@ -12,7 +12,7 @@ gestiscono un event trigger.
 
 1. Per i test isolati su agenzia-build, creare una copia di prova in
    `/home/agenzia/polmone/` o un container `prova-AGE-6935-*` con rimozione
-   automatica. Applicare la migrazione 0335 come ruolo app. Non usare dati o
+   automatica. Applicare la migrazione 0418 come ruolo app. Non usare dati o
    credenziali di produzione nel container. Per il collaudo integrato usare
    invece lo staging Paperclip condiviso; non crearne un secondo.
 2. Con il meccanismo DB dedicato dell'ambiente di prova, applicare
@@ -44,7 +44,7 @@ gestiscono un event trigger.
    connessione dell'app usi un login **non** superuser, distinto sia
    dall'amministratore delle migrazioni sia da `paperclip_crea_task`. Il solo
    login di bootstrap non soddisfa `verifica.stato_confine`.
-2. Applicare la 0336 del ramo AGE-6934 con una connessione amministrativa
+2. Applicare le migrazioni di develop (0418 e successive; la 0336 del ramo AGE-6934 non è in develop) con una connessione amministrativa
    separata (`DATABASE_MIGRATION_URL`), poi l'`irrigidisci.sql` compatibile con
    quella migrazione, indicando il vero `app_role`. Il ruolo crea-task deve avere
    soltanto i GRANT necessari alla transazione di creazione/approvazione provata
@@ -63,7 +63,7 @@ gestiscono un event trigger.
 
 ## Produzione e avvio
 
-L'applicazione della 0335, l'irrigidimento e la rotazione in produzione passano
+L'applicazione della 0418, l'irrigidimento e la rotazione in produzione passano
 solo dal tool/API DB dedicato del progetto e dal rilascio Merge & Deploy. **Non
 eseguire `psql`, SQL manuale o `ssh agenzia-db` in produzione.** Se il tool non
 esiste, registrare il blocco concreto al lead e far predisporre l'operazione

@@ -1,9 +1,8 @@
 # Verifica separata (AGE-5947, AGE-5536)
 
 Per il provisioning corrente e la rotazione usare [PROCEDURA-RUOLO.md](PROCEDURA-RUOLO.md).
-Le sezioni API/UI sotto descrivono il lavoro storico AGE-5951: su `develop` il
-servizio e il gate all'avvio sono ancora da integrare in AGE-6934. Non attivare
-la scrittura dedicata basandosi soltanto su questa descrizione storica.
+Le sezioni API/UI sotto descrivono il servizio di AGE-5951, già in `develop` (`server/src/services/verifica-store.ts`).
+Resta da integrare in AGE-6934 il gate all'avvio con `controlla-confine.sh` e la transazione unica task+Verifica.
 
 La Verifica di un task non sta più solo nella descrizione: la copia che conta è in `verifica.issue_verifiche`,
 e la scrive solo la sessione Postgres `paperclip_crea_task`.
