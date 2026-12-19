@@ -6,6 +6,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { openRunnerApiWorkspaceFile, openRunnerWorkspaceFile } from "./runner-api-files.js";
+import { prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
 const relativeFile = z.string().min(1).max(1000).refine(value => !value.includes("\\") && !value.includes("\0") && !path.isAbsolute(value) && value.split("/").every(part => part && part !== "." && part !== ".."), "Use a relative path without traversal");
 const specs = [
   ["get_identity", "Read your agent identity, responsible person, permissions and currently available tools.", z.object({}).strict(), "read"],
@@ -185,8 +186,8 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
   const args = ["--die-with-parent", "--unshare-all", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []), "--proc", "/proc", "--dev", "/dev", "--bind", cwd, cwd, ...masks, "--chdir", cwd, "--", input.program, ...input.args];
   await authorize();
   return new Promise<Record<string, unknown>>((resolve, reject) => {
-    const child = spawn(program, args, { cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: privateHome, TMPDIR: privateHome, LANG: "en_US.UTF-8" } });
+    const launch = prepareAgentProcessLaunch(program, args, { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: privateHome, TMPDIR: privateHome, LANG: "en_US.UTF-8" });
+    const child = spawn(launch.command, launch.args, { cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: launch.env });
     let output = "", outputBytes = 0, truncated = false, stopped: string | null = null, checking = false;
     const capture = (bytes: Buffer) => { const available = Math.max(0, PAGE_BYTES - outputBytes); output += bytes.subarray(0, available).toString("utf8"); outputBytes += Math.min(available, bytes.length); truncated ||= bytes.length > available; };
     child.stdout.on("data", capture); child.stderr.on("data", capture);

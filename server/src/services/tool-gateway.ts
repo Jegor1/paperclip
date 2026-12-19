@@ -44,6 +44,7 @@ import { logger } from "../middleware/logger.js";
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { spawn } from "node:child_process";
+import { prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -5310,8 +5311,9 @@ export function createToolGatewayService(
         },
       );
     }
-    const child = spawn(input.template.command, input.template.args, {
-      env: input.env,
+    const launch = prepareAgentProcessLaunch(input.template.command, input.template.args, input.env);
+    const child = spawn(launch.command, launch.args, {
+      env: launch.env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
