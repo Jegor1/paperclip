@@ -32,6 +32,11 @@ BEGIN
 END
 $$;
 
+-- Anche un ruolo preesistente deve rispettare il confine. Non si azzera la password:
+-- la rotazione avviene separatamente con password-crea-task.sh.
+ALTER ROLE paperclip_verifica_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+ALTER ROLE paperclip_crea_task LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+
 -- Nessun altro ruolo è membro di crea-task o del proprietario: SET ROLE verso di loro non è possibile.
 DO $$
 DECLARE r record;
@@ -51,11 +56,12 @@ DO $$
 DECLARE r record;
 BEGIN
 	EXECUTE 'ALTER SCHEMA verifica OWNER TO paperclip_verifica_owner';
-	FOR r IN SELECT c.relname, c.relkind FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind IN ('r', 'S') LOOP
-		EXECUTE format('ALTER %s verifica.%I OWNER TO paperclip_verifica_owner',
-			CASE r.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, r.relname);
+	-- Le sequenze OWNED BY passano insieme alla tabella: ALTER SEQUENCE OWNER separato è rifiutato.
+	FOR r IN SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind = 'r' LOOP
+		EXECUTE format('ALTER TABLE verifica.%I OWNER TO paperclip_verifica_owner', r.relname);
 	END LOOP;
-	FOR r IN SELECT p.oid::regprocedure AS firma FROM pg_proc p WHERE p.pronamespace = 'verifica'::regnamespace AND p.prorettype <> 'event_trigger'::regtype LOOP
+	FOR r IN SELECT p.oid::regprocedure AS firma FROM pg_proc p WHERE p.pronamespace = 'verifica'::regnamespace
+		AND p.prorettype <> 'event_trigger'::regtype AND p.proname <> 'stato_confine' LOOP
 		EXECUTE format('ALTER FUNCTION %s OWNER TO paperclip_verifica_owner', r.firma);
 	END LOOP;
 END
@@ -69,14 +75,21 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA verifica FROM PUBLIC;
 DO $$
 DECLARE app text := current_setting('verifica.app_role');
 BEGIN
+	EXECUTE format('REVOKE ALL ON SCHEMA verifica FROM %I', app);
 	EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA verifica FROM %I', app);
 	EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA verifica FROM %I', app);
+	EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA verifica FROM %I', app);
 	EXECUTE format('GRANT USAGE ON SCHEMA verifica TO %I', app);
 	EXECUTE format('GRANT SELECT ON verifica.issue_verifiche, verifica.revisioni, verifica.da_ricontrollare TO %I', app);
 	EXECUTE format('GRANT EXECUTE ON FUNCTION verifica.estrai_sezione(text) TO %I', app);
 	EXECUTE format('GRANT CONNECT ON DATABASE %I TO paperclip_crea_task', current_database());
 END
 $$;
+
+REVOKE ALL ON SCHEMA verifica FROM paperclip_crea_task;
+REVOKE ALL ON ALL TABLES IN SCHEMA verifica FROM paperclip_crea_task;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA verifica FROM paperclip_crea_task;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA verifica FROM paperclip_crea_task;
 
 GRANT USAGE ON SCHEMA verifica TO paperclip_crea_task;
 GRANT SELECT, INSERT, UPDATE ON verifica.issue_verifiche TO paperclip_crea_task;
@@ -131,6 +144,15 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
 		format('superuser=%s createrole=%s bypassrls=%s', rolsuper, rolcreaterole, rolbypassrls)
 	FROM pg_roles WHERE rolname = p_app_role
 	UNION ALL
+	SELECT 'schema e oggetti della Verifica del proprietario senza login',
+		(SELECT n.nspowner = o.oid FROM pg_namespace n WHERE n.nspname = 'verifica')
+		AND (SELECT NOT rolcanlogin AND NOT rolsuper AND NOT rolcreaterole FROM pg_roles WHERE rolname = 'paperclip_verifica_owner')
+		AND (SELECT bool_and(c.relowner = o.oid) FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind IN ('r', 'S'))
+		AND (SELECT bool_and(p.proowner = o.oid) FROM pg_proc p WHERE p.pronamespace = 'verifica'::regnamespace
+			AND p.prorettype <> 'event_trigger'::regtype AND p.proname <> 'stato_confine'),
+		'paperclip_verifica_owner'
+	FROM pg_roles o WHERE o.rolname = 'paperclip_verifica_owner'
+	UNION ALL
 	SELECT 'app non membro di crea-task o del proprietario',
 		NOT pg_has_role(p_app_role, 'paperclip_crea_task', 'USAGE') AND NOT pg_has_role(p_app_role, 'paperclip_verifica_owner', 'USAGE')
 		AND NOT pg_has_role(p_app_role, 'paperclip_crea_task', 'SET') AND NOT pg_has_role(p_app_role, 'paperclip_verifica_owner', 'SET'), ''
@@ -141,19 +163,33 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
 			OR has_table_privilege(p_app_role, 'verifica.issue_verifiche', 'DELETE')
 			OR has_table_privilege(p_app_role, 'verifica.revisioni', 'INSERT')), ''
 	UNION ALL
+	SELECT 'app legge ma non scrive le tabelle della Verifica',
+		has_schema_privilege(p_app_role, 'verifica', 'USAGE')
+		AND NOT has_schema_privilege(p_app_role, 'verifica', 'CREATE')
+		AND (SELECT bool_and(has_table_privilege(p_app_role, c.oid, 'SELECT')
+			AND NOT has_table_privilege(p_app_role, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE'))
+			FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind = 'r'), ''
+	UNION ALL
 	SELECT 'tabelle della Verifica non dell''app',
 		bool_and(c.relowner <> (SELECT oid FROM pg_roles WHERE rolname = p_app_role)), string_agg(c.relname || '=' || pg_get_userbyid(c.relowner), ' ')
 	FROM pg_class c WHERE c.relnamespace = 'verifica'::regnamespace AND c.relkind = 'r'
 	UNION ALL
+	SELECT 'crea-task senza privilegi amministrativi',
+		NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+		AND rolcanlogin AND NOT rolinherit, ''
+	FROM pg_roles WHERE rolname = 'paperclip_crea_task'
+	UNION ALL
 	SELECT 'crea-task può scrivere la Verifica',
 		has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'INSERT')
-		AND has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'UPDATE'), ''
+		AND has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'UPDATE')
+		AND NOT has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'DELETE, TRUNCATE'), ''
 	UNION ALL
 	SELECT 'guardia sui trigger attiva', EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'verifica_guardia_trigger' AND evtenabled <> 'D'), ''
 	UNION ALL
 	SELECT 'crea-task ha una password SCRAM (password-crea-task.sh)', coalesce(rolpassword LIKE 'SCRAM-SHA-256$%', false), ''
 	FROM pg_authid WHERE rolname = 'paperclip_crea_task'
 $$;
+DO $$ BEGIN EXECUTE format('ALTER FUNCTION verifica.stato_confine(name) OWNER TO %I', current_user); END $$;
 REVOKE ALL ON FUNCTION verifica.stato_confine(name) FROM PUBLIC;
 SELECT format('GRANT EXECUTE ON FUNCTION verifica.stato_confine(name) TO %I', :'app_role') \gexec
 
