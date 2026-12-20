@@ -3751,9 +3751,11 @@ export function recoveryService(
         const agent = await getAgent(agentId);
         return Boolean(agent && (await isAgentInvokable(agent)));
       },
-      hasLiveTarget: async (issue) => {
+      hasLiveTarget: async (issue, action) => {
         const state = await collectDispositionRepairSourceState(db, { issue });
         if (state.hasDurableWaitingPath) return true;
+        // The repair run the action itself scheduled is not a target: it is the repair in progress.
+        const ownRunId = readNonEmptyString(parseObject(action.wakePolicy).scheduledRunId);
         const running = await db
           .select({ id: heartbeatRuns.id })
           .from(heartbeatRuns)
@@ -3762,6 +3764,7 @@ export function recoveryService(
               eq(heartbeatRuns.companyId, issue.companyId),
               eq(heartbeatRuns.status, "running"),
               sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+              ownRunId ? not(eq(heartbeatRuns.id, ownRunId)) : undefined,
             ),
           )
           .limit(1);
@@ -4078,7 +4081,13 @@ export function recoveryService(
       ? await escalateDeliberateWaitAction(
           db,
           { action: parked, issue: input.issue, reason: input.terminalReason },
-          deliberateWaitDeadlineOptions(input.issue.companyId),
+          // AGE-9822: after the bounded owner wakes the task goes to the board, with no substitute wake. It
+          // still gets an internal deadline; only that deadline's sweep may hand it to the manager.
+          {
+            ...deliberateWaitDeadlineOptions(input.issue.companyId),
+            fallbackAgentId: null,
+            isAgentInvokable: async () => false,
+          },
         )
       : false;
 
@@ -4098,7 +4107,7 @@ export function recoveryService(
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
         routed
-          ? "- Recovery owner: the previous owner's manager (internal deadline set)"
+          ? "- Recovery owner: board (internal deadline set; the previous owner's manager takes over if it expires)"
           : "- Recovery owner: board",
         "- Source ownership: unchanged; reassignment requires an explicit decision or a policy-defined serious failure.",
         "",

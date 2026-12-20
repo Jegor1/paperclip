@@ -23,7 +23,7 @@ export type DeliberateWaitDeadlineOptions = {
   deadlineMs?: number;
   fallbackAgentId?: string | null;
   isAgentInvokable: (agentId: string) => Promise<boolean>;
-  hasLiveTarget: (issue: IssueRow) => Promise<boolean>;
+  hasLiveTarget: (issue: IssueRow, action: ActionRow) => Promise<boolean>;
   wakeOwner?: (agentId: string, input: { issue: IssueRow; action: ActionRow; level: number }) => Promise<void>;
 };
 
@@ -41,7 +41,7 @@ const NEXT_ACTION_AGENT =
   "The previous owner let the internal deadline expire without a valid target; do not replay an external effect whose outcome is uncertain.";
 const NEXT_ACTION_BOARD =
   "No invokable agent could take this action (no reportsTo and no configured fallback agent). " +
-  "Choose and record an explicit disposition for the source issue or reassign it.";
+  "Inspect the evidence, then choose and record an explicit disposition for the source issue: repair, retry the original owner, reassign it, or resolve it.";
 
 function readDate(value: unknown): Date | null {
   if (typeof value !== "string" && !(value instanceof Date)) return null;
@@ -222,12 +222,19 @@ export async function sweepDeliberateWaitDeadlines(
       if (await close(action, "source_terminal")) { result.resolved += 1; result.issueIds.push(issue.id); }
       continue;
     }
-    if (await options.hasLiveTarget(issue)) {
+    // Owner wake before the board (AGE-9822): the recovery flow counts the wakes itself and parks the task
+    // on the board when they run out; the sweep must not move it to the manager in between.
+    if (asRecord(action.wakePolicy).type === "agent_wake") continue;
+    if (await options.hasLiveTarget(issue, action)) {
       if (await close(action, "target_valid")) { result.covered += 1; result.issueIds.push(issue.id); }
       continue;
     }
     const deadline = internalDeadlineOf(action);
-    if (deadline && deadline.getTime() > now.getTime()) {
+    // A retry that has just come due (timeoutAt = retryAt) has not had time to start: it gets one window
+    // from its due time before it counts as expired. Only the persisted internal deadline is exact.
+    const hasInternalDeadline = Boolean(readDate(asRecord(action.evidence).internalDeadlineAt));
+    const effectiveDeadline = deadline && !hasInternalDeadline ? new Date(deadline.getTime() + windowMs) : deadline;
+    if (deadline && effectiveDeadline && effectiveDeadline.getTime() > now.getTime()) {
       if (!readDate(asRecord(action.evidence).internalDeadlineAt)) {
         const armedAt = new Date(Math.max(deadline.getTime(), now.getTime()) + windowMs);
         const [armed] = await db.update(issueRecoveryActions).set({
