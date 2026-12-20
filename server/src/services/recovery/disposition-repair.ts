@@ -87,9 +87,7 @@ export async function collectDispositionRepairSourceState(
   const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes] =
     await Promise.all([
       // Use the same readiness rule as wake admission: only a done (and
-      // finalized) blocker releases the dependent. A cancelled blocker keeps
-      // admission closed, so recovery must see it as a durable wait too —
-      // otherwise it schedules a repair that admission rejects, every pass.
+      // finalized) or cancelled (AGE-10241) blocker releases the dependent.
       listIssueDependencyReadinessMap(db, issue.companyId, [issue.id]).then(async (readiness) => {
         const unresolved = readiness.get(issue.id)?.unresolvedBlockerIssueIds ?? [];
         if (unresolved.length === 0) return [];
