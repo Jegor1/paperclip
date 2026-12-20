@@ -5168,7 +5168,22 @@ export function recoveryService(
         const [repairRun] = await db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id),
         ));
-        if (repairRun && await escalateExhaustedIssueReviewPathRecovery(db, { run: repairRun, issueId: issue.id })) {
+        let escalatedReviewPath = false;
+        try {
+          escalatedReviewPath = Boolean(repairRun)
+            && Boolean(await escalateExhaustedIssueReviewPathRecovery(db, { run: repairRun!, issueId: issue.id }));
+        } catch (err) {
+          // One issue whose state the escalation cannot write (for example an
+          // execution workspace from another project) must not abort recovery
+          // for every other issue, nor stop the server at startup.
+          logger.warn(
+            { err, issueId: issue.id, runId: repairRun?.id },
+            "review-path recovery escalation failed for one issue; skipping it",
+          );
+          result.skipped += 1;
+          continue;
+        }
+        if (escalatedReviewPath) {
           result.escalated += 1;
           result.issueIds.push(issue.id);
           continue;
