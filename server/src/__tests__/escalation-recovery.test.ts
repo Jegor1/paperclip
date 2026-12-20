@@ -14,6 +14,28 @@ const NOT_INVOKABLE = "Paperclip cannot safely continue automatic recovery becau
 const DISPATCH = "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, but it still has no live execution path. Moving it to `blocked` so it is visible for intervention.";
 const CONTINUATION = "Paperclip automatically retried continuation for this assigned `in_progress` issue and the retry made progress, but it still has no live execution path.";
 
+const RETRIED_RUN = "Paperclip retried this issue's run after it ended without finishing, but the bounded retry budget is spent and it still has no live execution path. Moving it to `blocked` so it is visible for intervention.";
+
+describe("classifyEscalation (AGE-6911)", () => {
+  const base = { cause: "stranded_assigned_issue", ownerType: "board", evidence: {} };
+  it("restarts a retried run only with proof that the provider never started", () => {
+    expect(classifyEscalation({ ...base, lastSystemComment: RETRIED_RUN, providerNeverStarted: true })).toBe("retried_run");
+    expect(classifyEscalation({ ...base, lastSystemComment: RETRIED_RUN, providerNeverStarted: false })).toBeNull();
+    expect(classifyEscalation({ ...base, lastSystemComment: RETRIED_RUN })).toBeNull();
+  });
+  it("treats an action followed by a successful run as stale, whatever the last comment says", () => {
+    expect(classifyEscalation({ ...base, lastSystemComment: "Some other comment", succeededAfter: true })).toBe("stale_after_success");
+    expect(classifyEscalation({ ...base, lastSystemComment: null, succeededAfter: true })).toBe("stale_after_success");
+    expect(classifyEscalation({ ...base, ownerType: "agent", lastSystemComment: null, succeededAfter: true })).toBeNull();
+    expect(classifyEscalation({ ...base, cause: "configuration_incomplete", lastSystemComment: null, succeededAfter: true })).toBeNull();
+  });
+  it("waits nothing for a stale action and once; 10/30/120 min for a retried run", () => {
+    expect(escalationRetryDelayMs("stale_after_success", 0)).toBe(0);
+    expect(escalationRetryLimit("stale_after_success")).toBe(1);
+    expect([0, 1, 2].map((n) => escalationRetryDelayMs("retried_run", n))).toEqual([10 * MIN, 30 * MIN, 120 * MIN]);
+  });
+});
+
 describe("classifyEscalation", () => {
   it("recognizes the four kinds", () => {
     expect(classifyEscalation({ cause: "stranded_assigned_issue", ownerType: "board", evidence: {}, lastSystemComment: NOT_INVOKABLE })).toBe("assignee_not_invokable");
