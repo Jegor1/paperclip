@@ -89,6 +89,8 @@ export const issues = pgTable(
     blockedOwnerNotifiedAt: timestamp("blocked_owner_notified_at", { withTimezone: true }),
     /** Set by a database trigger on entry into backlog, cleared on exit (AGE-7105). */
     backlogEnteredAt: timestamp("backlog_entered_at", { withTimezone: true }),
+    // AGE-9189: valorizzato quando una domanda pendente è passata al revisore di riserva dopo 3 giorni.
+    stalledAt: timestamp("stalled_at", { withTimezone: true }),
     startedAt: timestamp("started_at", { withTimezone: true }),
     completedAt: timestamp("completed_at", { withTimezone: true }),
     cancelledAt: timestamp("cancelled_at", { withTimezone: true }),

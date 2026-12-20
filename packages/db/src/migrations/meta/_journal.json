@@ -2374,6 +2374,13 @@
       "when": 1797696000000,
       "tag": "0340_issue_backlog_entered_at",
       "breakpoints": true
+    },
+    {
+      "idx": 341,
+      "version": "7",
+      "when": 1797782400000,
+      "tag": "0341_issue_stalled_at",
+      "breakpoints": true
     }
   ]
 }
