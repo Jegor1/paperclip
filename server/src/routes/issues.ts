@@ -15814,9 +15814,16 @@ export function issueRoutes(
 
         const becameDone =
           existing.status !== "done" && issue.status === "done";
-        if (becameDone) {
+        // AGE-10241: a cancelled blocker is resolved too.
+        const becameBlockerResolved =
+          becameDone ||
+          (existing.status !== "cancelled" && issue.status === "cancelled");
+        if (becameBlockerResolved) {
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
           for (const dependent of dependents) {
+            if (dependent.status === "blocked") {
+              await svc.update(dependent.id, { status: "todo" });
+            }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
               dependentIssueId: dependent.id,
@@ -19386,11 +19393,19 @@ export function issueRoutes(
         const becameDone =
           issueBeforeCommentDecision.status !== "done" &&
           currentIssue.status === "done";
-        if (becameDone) {
+        // AGE-10241: a cancelled blocker is resolved too.
+        const becameBlockerResolved =
+          becameDone ||
+          (issueBeforeCommentDecision.status !== "cancelled" &&
+            currentIssue.status === "cancelled");
+        if (becameBlockerResolved) {
           const dependents = await svc.listWakeableBlockedDependents(
             currentIssue.id,
           );
           for (const dependent of dependents) {
+            if (dependent.status === "blocked") {
+              await svc.update(dependent.id, { status: "todo" });
+            }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
               dependentIssueId: dependent.id,
