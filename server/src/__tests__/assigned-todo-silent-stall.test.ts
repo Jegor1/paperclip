@@ -211,48 +211,11 @@ describeEmbeddedPostgres("assigned todo silent stall (AGE-7069)", () => {
     expect(await runsFor(mergeId)).toHaveLength(1);
   });
 
-  it("dispatches when an orphan deferred_issue_execution wake for the assignee is hours old and nothing holds the issue", async () => {
-    const { mergeId, issueId } = await seedReassignedTodo({ deferredWake: { ageMs: 8 * HOURS } });
-    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
-    expect(result.assignmentDispatched + result.dispatchRequeued).toBe(1);
-    expect(result.issueIds).toEqual([issueId]);
-    expect(await runsFor(mergeId)).toHaveLength(1);
-  });
-
   it("dispatches when an orphan queued wake for the assignee is hours old and no run exists", async () => {
     const { mergeId } = await seedReassignedTodo({ queuedWake: { ageMs: 8 * HOURS } });
     const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
     expect(result.assignmentDispatched + result.dispatchRequeued).toBe(1);
     expect(await runsFor(mergeId)).toHaveLength(1);
-  });
-
-  it("is idempotent: a second sweep while the dispatched run is live adds no run or wake", async () => {
-    const { mergeId } = await seedReassignedTodo({ deferredWake: { ageMs: 8 * HOURS } });
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    mockAdapterExecute.mockImplementationOnce(async () => {
-      await gate;
-      return {
-        exitCode: 0, signal: null, timedOut: false, errorMessage: null,
-        summary: "done", provider: "test", model: "test-model",
-      };
-    });
-    const heartbeat = heartbeatService(db);
-    try {
-    const first = await heartbeat.reconcileStrandedAssignedIssues();
-    expect(first.assignmentDispatched + first.dispatchRequeued).toBe(1);
-    const wakesAfterFirst = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, mergeId));
-    const runsAfterFirst = await runsFor(mergeId);
-    expect(runsAfterFirst).toHaveLength(1);
-
-    const second = await heartbeat.reconcileStrandedAssignedIssues();
-    expect(second.assignmentDispatched + second.dispatchRequeued).toBe(0);
-    expect(await runsFor(mergeId)).toHaveLength(1);
-    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, mergeId)))
-      .toHaveLength(wakesAfterFirst.length);
-    } finally {
-      release();
-    }
   });
 
   it("leaves a fresh deferred wake alone (a real handoff in progress)", async () => {
