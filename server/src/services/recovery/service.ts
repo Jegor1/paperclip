@@ -5187,6 +5187,8 @@ export function recoveryService(
     }
 
     for (const issue of candidates) {
+      // AGE-10245: one candidate that throws must not abort the pass for the rest.
+      try {
       if (issue.originKind === "chat_channel") {
         await settleSlackConversation(db, issue.companyId, issue.id);
         const [current] = await db.select({ externalConversationState: externalConversationStateSql() })
@@ -6526,6 +6528,13 @@ export function recoveryService(
         }
       } else {
         result.skipped += 1;
+      }
+      } catch (err) {
+        result.skipped += 1;
+        logger.error(
+          { err, issueId: issue.id, companyId: issue.companyId },
+          "stranded assigned issue recovery failed for one issue; continuing with the next",
+        );
       }
     }
 
