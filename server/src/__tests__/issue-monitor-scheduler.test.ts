@@ -310,8 +310,8 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(migrated.monitorNextCheckAt).not.toBeNull();
 
     const heartbeat = heartbeatService(db);
-    const result = await heartbeat.tickIssueMonitors(new Date(migrated.monitorNextCheckAt!.getTime() + 60_000));
-    expect(result.triggered).toBe(1);
+    const result = await heartbeat.tickTimers(new Date(migrated.monitorNextCheckAt!.getTime() + 60_000));
+    expect(result.enqueued).toBe(1);
     const wakeup = await db
       .select()
       .from(agentWakeupRequests)
