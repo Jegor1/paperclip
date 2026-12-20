@@ -17,6 +17,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueRelations,
   issueRecoveryActions,
   issueDocuments,
   issues,

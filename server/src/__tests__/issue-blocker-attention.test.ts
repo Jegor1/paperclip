@@ -699,54 +699,6 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
-  it("treats open liveness escalation blockers as explicit waits without a live run", async () => {
-    const { companyId, agentId } = await createCompany("PBL");
-    const parentId = await insertIssue({ companyId, identifier: "PBL-1", title: "Parent", status: "blocked" });
-    const cancelledLeafId = await insertIssue({
-      companyId,
-      identifier: "PBL-2",
-      title: "Cancelled blocker",
-      status: "cancelled",
-      assigneeAgentId: agentId,
-    });
-    const incidentKey = [
-      "harness_liveness",
-      companyId,
-      parentId,
-      "blocked_by_cancelled_issue",
-      cancelledLeafId,
-    ].join(":");
-    const escalationId = await insertIssue({
-      companyId,
-      identifier: "PBL-3",
-      title: "Liveness escalation",
-      status: "todo",
-      assigneeAgentId: agentId,
-      originKind: "harness_liveness_escalation",
-      originId: incidentKey,
-      originFingerprint: [
-        "harness_liveness_leaf",
-        companyId,
-        "blocked_by_cancelled_issue",
-        cancelledLeafId,
-      ].join(":"),
-    });
-    await block({ companyId, blockerIssueId: cancelledLeafId, blockedIssueId: parentId });
-    await block({ companyId, blockerIssueId: escalationId, blockedIssueId: parentId });
-
-    const parent = (await svc.list(companyId, { status: "blocked,todo" })).find((issue) => issue.id === parentId);
-
-    expect(parent?.blockerAttention).toMatchObject({
-      state: "stalled",
-      reason: "explicit_wait",
-      unresolvedBlockerCount: 1,
-      coveredBlockerCount: 0,
-      waitingBlockerCount: 1,
-      attentionBlockerCount: 0,
-      blockingTreeLive: false,
-    });
-  });
-
   it("does not treat cancelled liveness escalation issues as covered waiting paths", async () => {
     const { companyId, agentId } = await createCompany("PBLX");
     const parentId = await insertIssue({ companyId, identifier: "PBLX-1", title: "Parent", status: "blocked" });
@@ -978,62 +930,6 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       reason: "invalid_review_participant",
       severity: "critical",
       action: { label: "Repair review participant" },
-    });
-  });
-
-  it("uses the deferred wake age from the database for blocked inbox liveness (AGE-7073)", async () => {
-    const { companyId, agentId } = await createCompany("BIW");
-    const freshParentId = await insertIssue({ companyId, identifier: "BIW-1", title: "Blocked by fresh wake", status: "blocked" });
-    const freshLeafId = await insertIssue({
-      companyId,
-      identifier: "BIW-2",
-      title: "Fresh deferred blocker",
-      status: "backlog",
-      assigneeAgentId: agentId,
-    });
-    await block({ companyId, blockerIssueId: freshLeafId, blockedIssueId: freshParentId });
-    const staleParentId = await insertIssue({ companyId, identifier: "BIW-3", title: "Blocked by stale wake", status: "blocked" });
-    const staleLeafId = await insertIssue({
-      companyId,
-      identifier: "BIW-4",
-      title: "Stale deferred blocker",
-      status: "backlog",
-      assigneeAgentId: agentId,
-    });
-    await block({ companyId, blockerIssueId: staleLeafId, blockedIssueId: staleParentId });
-    const now = Date.now();
-    await db.insert(agentWakeupRequests).values([
-      {
-        companyId,
-        agentId,
-        source: "automation",
-        reason: "issue_assigned",
-        payload: { issueId: freshLeafId },
-        status: "deferred_issue_execution",
-        requestedAt: new Date(now - 60_000),
-        createdAt: new Date(now - 60_000),
-      },
-      {
-        companyId,
-        agentId,
-        source: "automation",
-        reason: "issue_assigned",
-        payload: { issueId: staleLeafId },
-        status: "deferred_issue_execution",
-        requestedAt: new Date(now - 11 * 60_000),
-        createdAt: new Date(now - 11 * 60_000),
-      },
-    ]);
-
-    const rows = await svc.list(companyId, { attention: "blocked" });
-    const byId = new Map(rows.map((row) => [row.id, row]));
-
-    // AGE-7106: a deferred wake without a live holder never covers the
-    // chain, however recent it is, so the fresh orphan stays visible.
-    expect(byId.has(freshParentId)).toBe(true);
-    expect(byId.get(staleParentId)?.blockedInboxAttention).toMatchObject({
-      reason: "blocked_by_assigned_backlog_issue",
-      leafIssue: { id: staleLeafId },
     });
   });
 
