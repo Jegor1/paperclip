@@ -297,8 +297,8 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const reminderId = randomUUID();
     const blockedId = randomUUID();
     await db.insert(issues).values([
-      { id: reminderId, companyId, title: "Promemoria 2026-12-05 · avviare build alle 12:45", status: "backlog", priority: "medium" },
-      { id: blockedId, companyId, title: "Build QA", status: "blocked", priority: "medium", assigneeAgentId: agentId },
+      { id: reminderId, companyId, title: "Promemoria 2026-12-05 · avviare build alle 12:45", status: "backlog", priority: "medium", description: "## Verifica\n- il promemoria migrato sveglia l'assegnatario" },
+      { id: blockedId, companyId, title: "Build QA", status: "blocked", priority: "medium", assigneeAgentId: agentId, description: "## Verifica\n- il promemoria migrato sveglia l'assegnatario" },
     ]);
     await db.insert(issueRelations).values({ companyId, issueId: reminderId, relatedIssueId: blockedId, type: "blocks" });
 
