@@ -453,6 +453,7 @@ export type IssueBlockerAttentionReason =
   | "active_child"
   | "active_dependency"
   | "stalled_review"
+  | "explicit_wait"
   | "attention_required"
   | null;
 
@@ -468,6 +469,8 @@ export interface IssueBlockerAttention {
   unresolvedBlockerCount: number;
   coveredBlockerCount: number;
   stalledBlockerCount: number;
+  /** Blockers waiting on a person, interaction, approval or open recovery, with no live run. */
+  waitingBlockerCount?: number;
   attentionBlockerCount: number;
   pendingFinalizeBlockerIssueIds?: string[];
   sampleBlockerIdentifier: string | null;
@@ -831,6 +834,15 @@ export interface IssueChangeReceiptEntry {
 export type IssueChanges = Record<string, IssueChangeReceiptEntry>;
 
 export interface Issue {
+  /** Verifica separata (AGE-5951): solo nelle risposte di dettaglio; si scrive solo da crea-task. */
+  verifica?: {
+    testo: string;
+    fonte: "tabella" | "descrizione";
+    versione: number | null;
+    origine: string | null;
+    scrittaIl: string | null;
+    aggiornataIl: string | null;
+  } | null;
   /** True only while the title is the provisional slice of the initial prompt. */
   titleNeedsGeneration?: boolean;
   conversationAgentId?: string | null;
@@ -909,6 +921,7 @@ export interface Issue {
   unblockDescriptor?: IssueUnblockDescriptor | null;
   blockedTransitionAt?: Date | null;
   blockedOwnerNotifiedAt?: Date | null;
+  stalledAt?: Date | null;
   activeRecoveryAction?: IssueRecoveryAction | null;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   executionBlocker?: ExecutionBlocker | null;

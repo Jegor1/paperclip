@@ -1,4 +1,5 @@
 import { selectHeartbeatEnvironment } from "./heartbeat/environment-selection.js";
+import { isHotRestartAdmissionClosed } from "./hot-restart.js";
 import { prepareHeartbeatWorkspace } from "./heartbeat/workspace-preparation.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { selectHeartbeatRuntime } from "./heartbeat/runtime-selection.js";
@@ -517,6 +518,7 @@ import {
 import { recoveryService } from "./recovery/service.js";
 import { aiConnectionRecoveryService } from "./recovery/ai-connection-recovery.js";
 import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
+import { recoveryGapsService } from "./recovery/recovery-gaps.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -915,7 +917,7 @@ export function resolveHeartbeatSchedulingSuppression(
 ): {
   suppressed: boolean;
   reason:
-    "worktree_instance" | "database_restore_in_progress" | "task_drain" | null;
+    "worktree_instance" | "database_restore_in_progress" | "task_drain" | "hot_restart_pending" | null;
 } {
   if (
     isTruthyRuntimeEnvValue(env.PAPERCLIP_IN_WORKTREE) &&
@@ -1028,6 +1030,8 @@ export function heartbeatService(
     return cachedWorktreeRunExecutionOverride;
   };
   const getSchedulingSuppression = async () => {
+    // AGE-7480: close admission as soon as a restart intent targets this process.
+    if (await isHotRestartAdmissionClosed()) return { suppressed: true, reason: "hot_restart_pending" as const };
     const override = await resolveWorktreeRunExecutionOverride();
     return resolveHeartbeatSchedulingSuppression(runtimeEnv, {
       allowWorktreeRunExecution: override.allowed,
@@ -1776,6 +1780,13 @@ export function heartbeatService(
     return escalationRecovery.reconcile(opts);
   }
 
+  // AGE-6911: holds nobody lists, blocked tasks without an action, board escalations nobody classified; uncertain outcomes go to the manager.
+  let recoveryGaps: ReturnType<typeof recoveryGapsService> | null = null;
+  async function reconcileRecoveryGaps(opts?: Parameters<ReturnType<typeof recoveryGapsService>["reconcile"]>[0]) {
+    recoveryGaps ??= recoveryGapsService(db, { enqueueWakeup });
+    return recoveryGaps.reconcile(opts);
+  }
+
   async function sweepStaleIssueLocks() {
     return recovery.sweepStaleIssueLocks();
   }
@@ -1840,6 +1851,13 @@ export function heartbeatService(
     companyId?: string | null;
   }) {
     return recovery.reconcileResolvedDependencyWakeBackstop(opts);
+  }
+
+  async function reconcileBacklogBlockerAlarms(opts?: {
+    now?: Date;
+    companyId?: string | null;
+  }) {
+    return recovery.reconcileBacklogBlockerAlarms(opts);
   }
 
   // Await every background heartbeat execution that is currently in flight. A
@@ -5301,6 +5319,7 @@ export function heartbeatService(
     reconcileStrandedAssignedIssues,
     reconcileAiConnectionBlockedIssues,
     reconcileEscalationBlockedIssues,
+    reconcileRecoveryGaps,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 
@@ -5314,6 +5333,8 @@ export function heartbeatService(
     sweepStaleIssueLocks,
 
     reconcileResolvedDependencyWakes,
+
+    reconcileBacklogBlockerAlarms,
 
     scanSilentActiveRuns,
 

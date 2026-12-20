@@ -2353,6 +2353,34 @@
       "when": 1797436800000,
       "tag": "0337_human_request_deadline_outcome",
       "breakpoints": true
+    },
+    {
+      "idx": 338,
+      "version": "7",
+      "when": 1797523200000,
+      "tag": "0338_global_run_admission_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 339,
+      "version": "7",
+      "when": 1797609600000,
+      "tag": "0339_run_model_snapshot",
+      "breakpoints": true
+    },
+    {
+      "idx": 340,
+      "version": "7",
+      "when": 1797696000000,
+      "tag": "0340_issue_backlog_entered_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 341,
+      "version": "7",
+      "when": 1797782400000,
+      "tag": "0341_issue_stalled_at",
+      "breakpoints": true
     }
   ]
 }

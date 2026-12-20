@@ -1,5 +1,6 @@
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate } from "./issue-verification.js";
+import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate, parseVerifica } from "./issue-verification.js";
+import { withAuthoritativeVerifica, writeFirstVerifica } from "./verifica-store.js";
 import { recordChatHandoff, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -192,6 +193,10 @@ import {
   type IssueGraphLivenessInput,
   type IssueLivenessFinding,
 } from "./recovery/issue-graph-liveness.js";
+import {
+  DEFERRED_WAKE_HOLDER_RUN_STATUSES,
+  isDeferredWakeLiveExecutionPath,
+} from "./recovery/deferred-wake-liveness.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { finalizeStatusCardsForStalledGeneration } from "./status-card-finalization.js";
 import { finalizeSummarySlotsForTerminalIssue } from "./summary-slot-finalization.js";
@@ -3554,6 +3559,7 @@ function createIssueBlockerAttention(
     unresolvedBlockerCount: input.unresolvedBlockerCount ?? 0,
     coveredBlockerCount: input.coveredBlockerCount ?? 0,
     stalledBlockerCount: input.stalledBlockerCount ?? 0,
+    waitingBlockerCount: input.waitingBlockerCount ?? 0,
     attentionBlockerCount: input.attentionBlockerCount ?? 0,
     pendingFinalizeBlockerIssueIds: input.pendingFinalizeBlockerIssueIds ?? [],
     sampleBlockerIdentifier: input.sampleBlockerIdentifier ?? null,
@@ -3564,6 +3570,24 @@ function createIssueBlockerAttention(
     terminalBlockerIssueId: input.terminalBlockerIssueId ?? null,
     terminalBlocker: input.terminalBlocker ?? null,
   };
+}
+
+/**
+ * Paperclip never wakes backlog work, so a backlog blocker parks the whole
+ * dependent chain forever. The message names the supported alternatives.
+ */
+export function backlogBlockerRejectionMessage(
+  blockers: ReadonlyArray<{ id: string; identifier: string | null }>,
+) {
+  const labels = blockers.map((row) => row.identifier ?? row.id).join(", ");
+  return (
+    `Cannot add blocker ${labels}: it is in backlog and Paperclip never wakes backlog work, ` +
+    "so the dependent chain would stop forever. Use one of: " +
+    "(1) a timed wait: schedule a monitor (monitorNextCheckAt) on the active in_progress/in_review task, " +
+    "which wakes its agent assignee with issue_monitor_due; " +
+    "(2) a human decision: open a formal interaction/approval instead of a parked task; " +
+    "(3) a real prerequisite: move the blocker to todo with an assignee, then add the blocker again."
+  );
 }
 
 function blockerSampleIdentifier(
@@ -3934,6 +3958,11 @@ async function listIssueBlockerAttentionMap(
   }
   if (frontier.length > 0) truncated = true;
 
+  // A chain is covered only by a live execution path on the node itself: its
+  // current run (queued/running, same issue, current agent assignee), a queued
+  // wake not yet taken, or a deferred wake that still has a live holder
+  // (shared AGE-7073 criterion). Status, human owners and explicit waits are
+  // not execution and are classified separately.
   const nodeIds = [...nodesById.keys()];
   const activeIssueIds = new Set<string>();
   const agentIds = new Set<string>();
@@ -3943,14 +3972,26 @@ async function listIssueBlockerAttentionMap(
     if (node.executionRunId)
       issueIdByExecutionRunId.set(node.executionRunId, node.id);
   }
+  const executionAgentMatches = (
+    node: IssueBlockerAttentionNode,
+    agentId: string | null,
+  ) => !node.assigneeAgentId || agentId === node.assigneeAgentId;
 
   for (const chunk of chunkList(
     [...issueIdByExecutionRunId.keys()],
     ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
   )) {
-    const runRows: Array<{ id: string }> = await dbOrTx
+    const runRows: Array<{
+      id: string;
+      agentId: string | null;
+      issueId: string | null;
+    }> = await dbOrTx
       .select({
         id: heartbeatRuns.id,
+        agentId: heartbeatRuns.agentId,
+        issueId: sql<
+          string | null
+        >`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
       })
       .from(heartbeatRuns)
       .where(
@@ -3963,17 +4004,39 @@ async function listIssueBlockerAttentionMap(
 
     for (const row of runRows) {
       const issueId = issueIdByExecutionRunId.get(row.id);
-      if (issueId) activeIssueIds.add(issueId);
+      const node = issueId ? nodesById.get(issueId) : null;
+      if (!node) continue;
+      // The run must name this issue; a run without issueId proves nothing.
+      if (row.issueId !== node.id) continue;
+      if (!executionAgentMatches(node, row.agentId)) continue;
+      activeIssueIds.add(node.id);
     }
   }
 
+  const nowMs = Date.now();
   for (const chunk of chunkList(nodeIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-    const wakeRowsPromise: Promise<IssueBlockerAttentionActivePathRow[]> =
+    const [wakeRows, holderRuns]: [
+      Array<{
+        issueId: string | null;
+        agentId: string | null;
+        status: string;
+        createdAt: Date | null;
+      }>,
+      Array<{
+        companyId: string;
+        issueId: string | null;
+        agentId: string | null;
+        status: string;
+      }>,
+    ] = await Promise.all([
       dbOrTx
         .select({
           issueId: sql<
             string | null
           >`${agentWakeupRequests.payload} ->> 'issueId'`,
+          agentId: agentWakeupRequests.agentId,
+          status: agentWakeupRequests.status,
+          createdAt: agentWakeupRequests.createdAt,
         })
         .from(agentWakeupRequests)
         .where(
@@ -3989,10 +4052,45 @@ async function listIssueBlockerAttentionMap(
               chunk,
             ),
           ),
-        );
-    const wakeRows = await wakeRowsPromise;
+        ),
+      dbOrTx
+        .select({
+          companyId: heartbeatRuns.companyId,
+          issueId: sql<
+            string | null
+          >`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+          agentId: heartbeatRuns.agentId,
+          status: heartbeatRuns.status,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            inArray(heartbeatRuns.status, [
+              ...DEFERRED_WAKE_HOLDER_RUN_STATUSES,
+            ]),
+            inArray(
+              sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+              chunk,
+            ),
+          ),
+        ),
+    ]);
     for (const row of wakeRows) {
-      if (row.issueId) activeIssueIds.add(row.issueId);
+      const node = row.issueId ? nodesById.get(row.issueId) : null;
+      if (!node || activeIssueIds.has(node.id)) continue;
+      const live =
+        row.status === "deferred_issue_execution"
+          ? // Only a live holder counts here: the freshness grace of the
+            // shared criterion would let an orphaned deferred wake cover.
+            isDeferredWakeLiveExecutionPath({
+              wake: { ...row, companyId, createdAt: null },
+              issue: node,
+              holderRuns,
+              now: nowMs,
+            })
+          : executionAgentMatches(node, row.agentId);
+      if (live) activeIssueIds.add(node.id);
     }
   }
 
@@ -4171,6 +4269,8 @@ async function listIssueBlockerAttentionMap(
   type PathClassification = {
     covered: boolean;
     stalled: boolean;
+    /** Waiting on a person, interaction, approval or open recovery; not live. */
+    waiting?: boolean;
     sampleBlockerIdentifier: string | null;
     sampleStalledBlockerIdentifier: string | null;
     terminalBlockerIssueId?: string | null;
@@ -4209,7 +4309,16 @@ async function listIssueBlockerAttentionMap(
         sampleStalledBlockerIdentifier: null,
       };
     }
-    if (explicitWaitingIssueIds.has(node.id)) {
+    const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
+      const blocker = nodesById.get(edge.blockerIssueId);
+      return (
+        blocker?.status !== "done" ||
+        pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
+      );
+    });
+    // Execution counts only on the final link: a run on an intermediate
+    // blocker does not cover a stopped blocker further down the chain.
+    if (downstream.length === 0 && activeIssueIds.has(node.id)) {
       return {
         covered: true,
         stalled: false,
@@ -4217,39 +4326,26 @@ async function listIssueBlockerAttentionMap(
         sampleStalledBlockerIdentifier: null,
       };
     }
-    if (node.assigneeUserId && node.status !== "cancelled") {
+    if (
+      explicitWaitingIssueIds.has(node.id) ||
+      (node.assigneeUserId && node.status !== "cancelled")
+    ) {
       return {
-        covered: true,
+        covered: false,
         stalled: false,
+        waiting: true,
         sampleBlockerIdentifier: nodeSample,
         sampleStalledBlockerIdentifier: null,
+        terminalBlockerIssueId: node.id,
       };
     }
     if (node.status === "in_review") {
-      const hasWaitingPath =
-        activeIssueIds.has(node.id) || Boolean(node.assigneeUserId);
-      if (hasWaitingPath) {
-        return {
-          covered: true,
-          stalled: false,
-          sampleBlockerIdentifier: nodeSample,
-          sampleStalledBlockerIdentifier: null,
-        };
-      }
       return {
         covered: false,
         stalled: true,
         sampleBlockerIdentifier: nodeSample,
         sampleStalledBlockerIdentifier: nodeSample,
         terminalBlockerIssueId: node.id,
-      };
-    }
-    if (activeIssueIds.has(node.id)) {
-      return {
-        covered: true,
-        stalled: false,
-        sampleBlockerIdentifier: nodeSample,
-        sampleStalledBlockerIdentifier: null,
       };
     }
     if (node.status === "cancelled") {
@@ -4271,13 +4367,6 @@ async function listIssueBlockerAttentionMap(
       };
     }
 
-    const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
-      const blocker = nodesById.get(edge.blockerIssueId);
-      return (
-        blocker?.status !== "done" ||
-        pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
-      );
-    });
     if (downstream.length > 0) {
       const nextSeen = new Set(seen);
       nextSeen.add(nodeId);
@@ -4289,11 +4378,12 @@ async function listIssueBlockerAttentionMap(
       );
       const sampleStalled =
         stalledChild?.sampleStalledBlockerIdentifier ?? null;
+      const needsAttention = (result: PathClassification) =>
+        !result.covered && !result.stalled && !result.waiting;
       const hardAttention =
         classified.find(
-          (result) =>
-            !result.covered && !result.stalled && result.terminalBlockerIssueId,
-        ) ?? classified.find((result) => !result.covered && !result.stalled);
+          (result) => needsAttention(result) && result.terminalBlockerIssueId,
+        ) ?? classified.find(needsAttention);
       if (hardAttention) {
         return {
           covered: false,
@@ -4311,6 +4401,17 @@ async function listIssueBlockerAttentionMap(
           sampleBlockerIdentifier: stalledEntry.sampleBlockerIdentifier,
           sampleStalledBlockerIdentifier: sampleStalled,
           terminalBlockerIssueId: stalledEntry.terminalBlockerIssueId ?? null,
+        };
+      }
+      const waitingEntry = classified.find((result) => result.waiting);
+      if (waitingEntry) {
+        return {
+          covered: false,
+          stalled: false,
+          waiting: true,
+          sampleBlockerIdentifier: waitingEntry.sampleBlockerIdentifier,
+          sampleStalledBlockerIdentifier: null,
+          terminalBlockerIssueId: waitingEntry.terminalBlockerIssueId ?? null,
         };
       }
       return {
@@ -4352,25 +4453,21 @@ async function listIssueBlockerAttentionMap(
     if (seen.has(nodeId)) return false;
     const node = nodesById.get(nodeId);
     if (!node || node.companyId !== companyId) return false;
-    if (
-      node.status === "in_progress" ||
-      activeIssueIds.has(node.id) ||
-      explicitWaitingIssueIds.has(node.id) ||
-      Boolean(node.assigneeUserId)
-    )
-      return true;
+
+    const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
+      const blocker = nodesById.get(edge.blockerIssueId);
+      return (
+        blocker?.status !== "done" ||
+        pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
+      );
+    });
+    if (downstream.length === 0) return activeIssueIds.has(node.id);
 
     const nextSeen = new Set(seen);
     nextSeen.add(nodeId);
-    return (edgesByIssueId.get(node.id) ?? []).some((edge) => {
-      const blocker = nodesById.get(edge.blockerIssueId);
-      if (
-        blocker?.status === "done" &&
-        !pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
-      )
-        return false;
-      return pathHasLiveWork(edge.blockerIssueId, nextSeen);
-    });
+    return downstream.some((edge) =>
+      pathHasLiveWork(edge.blockerIssueId, nextSeen),
+    );
   };
 
   const issueIdForSample = (sample: string | null | undefined) => {
@@ -4411,24 +4508,32 @@ async function listIssueBlockerAttentionMap(
     const stalledBlockerCount = classified.filter(
       (entry) => entry.result.stalled,
     ).length;
+    const waitingBlockerCount = classified.filter(
+      (entry) => entry.result.waiting,
+    ).length;
     const attentionBlockerCount =
-      classified.length - coveredBlockerCount - stalledBlockerCount;
+      classified.length -
+      coveredBlockerCount -
+      stalledBlockerCount -
+      waitingBlockerCount;
+    const entryNeedsAttention = (entry: (typeof classified)[number]) =>
+      !entry.result.covered && !entry.result.stalled && !entry.result.waiting;
     const hardAttentionEntry =
       classified.find(
         (entry) =>
-          !entry.result.covered &&
-          !entry.result.stalled &&
-          entry.result.terminalBlockerIssueId,
-      ) ??
-      classified.find(
-        (entry) => !entry.result.covered && !entry.result.stalled,
-      );
+          entryNeedsAttention(entry) && entry.result.terminalBlockerIssueId,
+      ) ?? classified.find(entryNeedsAttention);
     const stalledEntry =
       classified.find(
         (entry) => entry.result.stalled && entry.result.terminalBlockerIssueId,
       ) ?? classified.find((entry) => entry.result.stalled);
+    const waitingEntry = classified.find((entry) => entry.result.waiting);
     const sampleEntry =
-      hardAttentionEntry ?? stalledEntry ?? classified[0] ?? null;
+      hardAttentionEntry ??
+      stalledEntry ??
+      waitingEntry ??
+      classified[0] ??
+      null;
     const sampleNode = sampleEntry
       ? nodesById.get(sampleEntry.edge.blockerIssueId)
       : null;
@@ -4455,6 +4560,9 @@ async function listIssueBlockerAttentionMap(
     } else if (stalledBlockerCount > 0) {
       state = "stalled";
       reason = "stalled_review";
+    } else if (waitingBlockerCount > 0) {
+      state = "stalled";
+      reason = "explicit_wait";
     } else {
       state = "covered";
       reason = topLevelEdges.every(
@@ -4472,6 +4580,7 @@ async function listIssueBlockerAttentionMap(
         unresolvedBlockerCount: topLevelEdges.length,
         coveredBlockerCount,
         stalledBlockerCount,
+        waitingBlockerCount,
         attentionBlockerCount,
         pendingFinalizeBlockerIssueIds: topLevelEdges
           .map((edge) => edge.blockerIssueId)
@@ -5005,6 +5114,7 @@ const issueListSelect = {
   unblockDescriptor: issues.unblockDescriptor,
   blockedTransitionAt: issues.blockedTransitionAt,
   blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
+  stalledAt: issues.stalledAt,
   startedAt: issues.startedAt,
   completedAt: issues.completedAt,
   cancelledAt: issues.cancelledAt,
@@ -7533,16 +7643,46 @@ export function issueService(db: Db) {
             ORDER BY ${issues.id}
             FOR UPDATE`,
       );
-      const relatedIssues = await dbOrTx
-        .select({ id: issues.id })
+      const relatedIssues = (await dbOrTx
+        .select({
+          id: issues.id,
+          identifier: issues.identifier,
+          status: issues.status,
+        })
         .from(issues)
         .where(
           and(eq(issues.companyId, companyId), inArray(issues.id, deduped)),
-        );
+        )) as Array<{ id: string; identifier: string | null; status: string }>;
       if (relatedIssues.length !== deduped.length) {
         throw unprocessable(
           "Blocked-by issues must belong to the same company",
         );
+      }
+      const backlogBlockers = relatedIssues
+        .filter((related) => related.status === "backlog");
+      if (backlogBlockers.length > 0) {
+        // Existing backlog blockers stay untouched until the one-shot
+        // migration converts them; only newly added ones are rejected.
+        const existingBlockerIds = new Set(
+          (await dbOrTx
+            .select({ issueId: issueRelations.issueId })
+            .from(issueRelations)
+            .where(
+              and(
+                eq(issueRelations.companyId, companyId),
+                eq(issueRelations.relatedIssueId, issueId),
+                eq(issueRelations.type, "blocks"),
+                inArray(issueRelations.issueId, backlogBlockers.map((row) => row.id)),
+              ),
+            ) as Array<{ issueId: string }>).map((row) => row.issueId),
+        );
+        const newBacklogBlockers = backlogBlockers.filter((row) => !existingBlockerIds.has(row.id));
+        if (newBacklogBlockers.length > 0) {
+          throw unprocessable(backlogBlockerRejectionMessage(newBacklogBlockers), {
+            code: "blocker_in_backlog",
+            backlogBlockerIssueIds: newBacklogBlockers.map((row) => row.id),
+          });
+        }
       }
       await assertNoBlockingCycles(companyId, issueId, deduped, dbOrTx);
     }
@@ -10483,10 +10623,23 @@ export function issueService(db: Db) {
           [enriched],
           tx,
         );
+        // Verifica separata (AGE-5951): la scrive crea-task con la sua connessione esclusiva, per ultima prima del
+        // commit. Se non riesce l'errore annulla la transazione: nessun task senza la sua Verifica autorevole. Una
+        // riga rimasta da un tentativo non arrivato al commit vale solo con lo stesso testo (altrimenti 409).
+        const verifica = parseVerifica(issue.description);
+        if (verifica.count === 1 && verifica.text) {
+          await writeFirstVerifica({
+            issueId: issue.id,
+            companyId,
+            testo: verifica.text,
+            agentId: issueData.createdByAgentId ?? null,
+            userId: issueData.createdByUserId ?? null,
+          });
+        }
         return withRelations;
       };
-      if (dbOrTx === db) return db.transaction(persist);
-      return persist(dbOrTx as DbTransaction);
+      const created = dbOrTx === db ? await db.transaction(persist) : await persist(dbOrTx as DbTransaction);
+      return created;
     },
 
     /**
@@ -10871,7 +11024,8 @@ export function issueService(db: Db) {
         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
       if (!existing) return null;
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
-      assertVerificaOnUpdate(existing, { description: data.description, status: data.status });
+      // Verifica separata (AGE-5951): il confronto si fa con la riga in tabella, se c'è.
+      assertVerificaOnUpdate(await withAuthoritativeVerifica(dbOrTx as Db, existing), { description: data.description, status: data.status });
       // Il blocco vale per chi porta a mano un task in lavorazione senza verifica; se nella stessa richiesta la
       // descrizione la porta, si passa (AGE-9967).
       if (data.status === "in_progress" && existing.status !== "in_progress") {

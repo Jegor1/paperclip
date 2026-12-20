@@ -1,5 +1,6 @@
 import { sharedHumanRequestService } from "./services/shared-human-requests.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
+import { configureVerificaWriterFromEnv } from "./services/verifica-store.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { isIdleTaskDrainActive, beginIdleTrackedWork, trackIdleWork } from "./services/task-admission.js";
@@ -97,6 +98,7 @@ import {
 import { questionResponseDeliveryService } from "./services/question-response-delivery.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
 import { queueIssueAssignmentWakeup } from "./services/issue-assignment-wakeup.js";
+import { verificationApproverWork } from "./services/verification-approver-work.js";
 import { createSecretProposalsService } from "./services/secret-proposals.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { createDbAdapterAuthSessionStore } from "./services/device-login-service.js";
@@ -142,6 +144,8 @@ import type {
   InstanceDatabaseBackupRunResult,
   InstanceDatabaseBackupTrigger,
 } from "./routes/instance-database-backups.js";
+import type { Db } from "@paperclipai/db";
+import { reconcileStaleInteractions } from "./services/recovery/stale-interaction-escalation.js";
 
 type BetterAuthSessionUser = {
   id: string;
@@ -186,6 +190,31 @@ export interface StartedServer {
 // failed generation can exhaust `max_connections` before the next boot even
 // gets a connection.
 type StartupDatabaseTeardown = { close: (() => Promise<void>) | null };
+
+async function runStaleInteractionEscalation(db: Db, heartbeat: ReturnType<typeof heartbeatService>) {
+  const stale = await reconcileStaleInteractions(db, (input) =>
+    heartbeat.wakeup(input.agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "interaction_pending",
+      payload: { issueId: input.issueId, interactionId: input.interactionId, interactionKind: input.interactionKind, mutation: "interaction" },
+      idempotencyKey: input.idempotencyKey,
+      requestedByActorType: "system",
+      requestedByActorId: "stale_interaction_escalation",
+      contextSnapshot: {
+        issueId: input.issueId,
+        taskId: input.issueId,
+        interactionId: input.interactionId,
+        interactionKind: input.interactionKind,
+        wakeReason: "interaction_pending",
+        source: `recovery.stale_interaction.level_${input.level}`,
+      },
+    }));
+  if (stale.escalated > 0 || stale.failed > 0) {
+    logger.warn(stale, "stale interaction escalation moved pending questions to the fallback reviewer");
+  }
+  return stale;
+}
 
 // Ends the pool behind a drizzle client. Tolerates a client without `$client`
 // (test doubles) and never throws, so it is safe on every exit path.
@@ -645,6 +674,8 @@ async function startServerWithDatabaseTeardown(
     resolvedEmbeddedPostgresPort = port;
     startupDbInfo = { mode: "embedded-postgres", dataDir, port };
   }
+  // Verifica separata (AGE-5951): connessione esclusiva di crea-task, da file, distinta da quella dell'app.
+  configureVerificaWriterFromEnv();
 
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and
@@ -1357,6 +1388,9 @@ async function startServerWithDatabaseTeardown(
     const routines = routineService(db as any, { pluginWorkerManager });
     const statusCards = statusCardService(db as any);
     const issues = issueService(db as any);
+    const verificationApprovers = verificationApproverWork(db as any, { issues: issues as any, wakeup: heartbeat.wakeup as any });
+    const VERIFICATION_APPROVER_SWEEP_MS = 10 * 60_000;
+    let lastVerificationApproverSweepAt = 0;
     const mergedPullRequestConfirmations = issueThreadInteractionService(db as any, {
       wakeup: heartbeat.wakeup,
     });
@@ -1586,7 +1620,20 @@ async function startServerWithDatabaseTeardown(
         if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
           logger.warn({ ...escalationRestored }, "startup recovery restarted tasks blocked by a board escalation");
         }
+        const gapsHandled = await heartbeat.reconcileRecoveryGaps().catch((err: unknown) => {
+          logger.error({ err }, "startup recovery-gaps pass failed");
+          return null;
+        });
+        if (gapsHandled && (gapsHandled.released > 0 || gapsHandled.escalated > 0 || gapsHandled.owned > 0 || gapsHandled.reowned > 0 || gapsHandled.closed > 0)) {
+          logger.warn({ ...gapsHandled }, "startup recovery closed gaps in internal recovery");
+        }
         const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
+        // AGE-9189: domande aperte da oltre 3 giorni passano al revisore di riserva (controllo orario, leggero).
+        const staleTimer = setInterval(() => {
+          void runStaleInteractionEscalation(db, heartbeat).catch((err: unknown) => logger.error({ err }, "stale interaction escalation failed"));
+        }, 60 * 60 * 1000);
+        staleTimer.unref?.();
+        void runStaleInteractionEscalation(db, heartbeat).catch((err: unknown) => logger.error({ err }, "startup stale interaction escalation failed"));
         if (
           promotion.promoted > 0 ||
           reconciled.assignmentDispatched > 0 ||
@@ -1594,6 +1641,8 @@ async function startServerWithDatabaseTeardown(
           reconciled.continuationRequeued > 0 ||
           reconciled.successfulRunHandoffEscalated > 0 ||
           reconciled.successfulRunHandoffRetried > 0 ||
+          reconciled.reviewWaitVerificationsCreated > 0 ||
+          reconciled.reviewWaitsUnroutable > 0 ||
           reconciled.escalated > 0
         ) {
           logger.warn(
@@ -1732,6 +1781,19 @@ async function startServerWithDatabaseTeardown(
         scheduleSetupTokenReaperSweep();
         scheduleEnvironmentLeaseCleanupSweep();
 
+        // Richieste di modifica della Verifica il cui approvatore non è stato svegliato (AGE-6371): al massimo
+        // ogni 10 minuti, 10 per giro, le più vecchie prima.
+        if (!isIdleTaskDrainActive() && !heartbeatSchedulerStopped
+          && Date.now() - lastVerificationApproverSweepAt >= VERIFICATION_APPROVER_SWEEP_MS) {
+          lastVerificationApproverSweepAt = Date.now();
+          trackHeartbeatSchedulerWork(verificationApprovers
+            .retryPending({ now: new Date(), limit: 10 })
+            .then((result) => {
+              if (result.esaminate > 0) logger.info({ ...result }, "giro di risveglio degli approvatori della verifica");
+            })
+            .catch((err) => logger.error({ err }, "giro di risveglio degli approvatori della verifica non riuscito")));
+        }
+
         if (isIdleTaskDrainActive() || heartbeatSchedulerStopped) return;
         trackHeartbeatSchedulerWork(routines
           .tickScheduledTriggers(new Date())
@@ -1838,6 +1900,13 @@ async function startServerWithDatabaseTeardown(
               if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
                 logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
               }
+              const gapsHandled = await heartbeat.reconcileRecoveryGaps().catch((err: unknown) => {
+                logger.error({ err }, "periodic recovery-gaps pass failed");
+                return null;
+              });
+              if (gapsHandled && (gapsHandled.released > 0 || gapsHandled.escalated > 0 || gapsHandled.owned > 0 || gapsHandled.reowned > 0 || gapsHandled.closed > 0)) {
+                logger.warn({ ...gapsHandled }, "periodic recovery closed gaps in internal recovery");
+              }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
               if (
                 promotion.promoted > 0 ||
@@ -1846,6 +1915,8 @@ async function startServerWithDatabaseTeardown(
                 reconciled.continuationRequeued > 0 ||
                 reconciled.successfulRunHandoffEscalated > 0 ||
                 reconciled.successfulRunHandoffRetried > 0 ||
+                reconciled.reviewWaitVerificationsCreated > 0 ||
+                reconciled.reviewWaitsUnroutable > 0 ||
                 reconciled.escalated > 0
               ) {
                 logger.warn(
@@ -1858,6 +1929,12 @@ async function startServerWithDatabaseTeardown(
               const reconciled = await heartbeat.reconcileResolvedDependencyWakes();
               if (reconciled.healed > 0) {
                 logger.warn({ ...reconciled }, "periodic dependency-wake reconciliation restored task execution paths");
+              }
+            })
+            .then(async () => {
+              const alarms = await heartbeat.reconcileBacklogBlockerAlarms();
+              if (alarms.alarmed > 0 || alarms.failed > 0) {
+                logger.warn({ ...alarms }, "periodic backlog-blocker alarm warned blocked dependents");
               }
             })
             .then(async () => {

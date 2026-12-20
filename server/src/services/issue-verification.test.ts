@@ -6,6 +6,7 @@ import {
   verificaDaScrivereNota,
   assertVerificaOnCreate,
   assertVerificaOnUpdate,
+  evaluateVerificaPatch,
   parseVerifica,
   replaceVerificaSection,
   validateVerificaText,
@@ -206,5 +207,33 @@ describe("alternative nella Verifica (AGE-8925)", () => {
   it("rifiuta la condizione congiuntiva obbligatoria senza PROVA 3", () => {
     expect(missingClosingProofs(`${first}\n${second}\n${mandatory}`, proof1)).toEqual([3]);
     expect(() => assertClosingProofs(issue(`${first}\n${second}\n${mandatory}`), proof1)).toThrow(/3/);
+  });
+});
+
+
+describe("PATCH con Verifica separata (AGE-5951)", () => {
+  const existing = { description: DESC };
+  it("una descrizione senza sezione non tocca la Verifica: il server la rimette uguale", () => {
+    const out = evaluateVerificaPatch(existing, DESC, { description: "Fai un'altra cosa." });
+    expect(out.kind).toBe("ok");
+    expect(out.kind === "ok" && parseVerifica(out.description).text).toBe(parseVerifica(DESC).text);
+  });
+  it("la sezione uguale passa, quella cambiata o doppia è un tentativo", () => {
+    expect(evaluateVerificaPatch(existing, DESC, { description: DESC.replace("Fai la cosa.", "Altro.") }).kind).toBe("ok");
+    expect(evaluateVerificaPatch(existing, DESC, { description: DESC.replace("0.4.8", "0.4.9") })).toMatchObject({ kind: "tamper", campo: "descrizione" });
+    expect(evaluateVerificaPatch(existing, DESC, { description: `${DESC}\n## Verifica\n- un'altra condizione lunga abbastanza` }).kind).toBe("tamper");
+  });
+  it("il campo verifica nel corpo è un tentativo se cambia il testo", () => {
+    expect(evaluateVerificaPatch(existing, DESC, { verifica: "- versione 0.4.9 per tutti i sistemi operativi" })).toMatchObject({ kind: "tamper", campo: "verifica" });
+    expect(evaluateVerificaPatch({ description: "senza" }, "senza", { verifica: "- qualsiasi cosa scritta qui lunga" }).kind).toBe("tamper");
+  });
+  it("la tabella vince: chi rimanda la sezione salvata (vecchia) non è punito, e la sezione torna quella autorevole", () => {
+    const authoritative = { description: replaceVerificaSection(DESC, "- nuova condizione approvata e precisa qui") };
+    const out = evaluateVerificaPatch(authoritative, DESC, { description: DESC });
+    expect(out.kind).toBe("ok");
+    expect(out.kind === "ok" && parseVerifica(out.description).text).toBe("- nuova condizione approvata e precisa qui");
+  });
+  it("prima Verifica su un task che non ce l'ha", () => {
+    expect(evaluateVerificaPatch({ description: "senza" }, "senza", { description: `senza\n\n${OK}` }).kind).toBe("first");
   });
 });
