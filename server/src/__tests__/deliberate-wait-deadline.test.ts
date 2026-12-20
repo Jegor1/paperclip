@@ -62,7 +62,7 @@ describeEmbeddedPostgres("deliberate wait deadline monitor", () => {
     await db.insert(agents).values({ ...base, id: workerId, name: "Dev", role: "engineer", reportsTo: managerId });
     await db.insert(issues).values({
       id: issueId, companyId, title: "Task", status: "todo", priority: "medium",
-      assigneeAgentId: workerId, issueNumber: 1, identifier: "T-1",
+      assigneeAgentId: workerId, issueNumber: 1, identifier: `T-${randomUUID().slice(0, 8)}`,
     });
     return { companyId, directionId, managerId, workerId, fallbackId, issueId };
   }
