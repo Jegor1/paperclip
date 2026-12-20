@@ -66,6 +66,8 @@ export async function sweepOrphanRunScopes(
     ctx,
     keepRunIds: options.keepRunIds,
     isRunActive: async (runId) => {
+      // Non-UUID scopes (e.g. model probes) are not heartbeat runs: leave them to their caller.
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) return true;
       const row = await db
         .select({ status: heartbeatRuns.status })
         .from(heartbeatRuns)
