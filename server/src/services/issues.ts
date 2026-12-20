@@ -5114,6 +5114,7 @@ const issueListSelect = {
   unblockDescriptor: issues.unblockDescriptor,
   blockedTransitionAt: issues.blockedTransitionAt,
   blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
+  backlogEnteredAt: issues.backlogEnteredAt,
   stalledAt: issues.stalledAt,
   startedAt: issues.startedAt,
   completedAt: issues.completedAt,
