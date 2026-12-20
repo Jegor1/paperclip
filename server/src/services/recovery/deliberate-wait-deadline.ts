@@ -100,6 +100,13 @@ async function audit(db: Db, action: ActionRow, name: string, details: Record<st
   });
 }
 
+/** An escalation target must belong to the action's company (no cross-company owners or wakes). */
+async function sameCompanyAgent(db: Db, agentId: string, companyId: string): Promise<boolean> {
+  const [row] = await db.select({ id: agents.id }).from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).limit(1);
+  return Boolean(row);
+}
+
 async function resolveEscalationTarget(
   db: Db,
   input: { companyId: string; fromAgentId: string | null; path: string[]; fallbackAgentId?: string | null },
@@ -113,11 +120,11 @@ async function resolveEscalationTarget(
       .where(and(eq(agents.id, current), eq(agents.companyId, input.companyId))).limit(1);
     const manager = agent?.reportsTo ?? null;
     if (!manager) break;
-    if (!seen.has(manager) && (await isAgentInvokable(manager))) return { agentId: manager, via: "reports_to" };
+    if (!seen.has(manager) && (await sameCompanyAgent(db, manager, input.companyId)) && (await isAgentInvokable(manager))) return { agentId: manager, via: "reports_to" };
     current = manager;
   }
   const fallback = input.fallbackAgentId ?? null;
-  if (fallback && !seen.has(fallback) && (await isAgentInvokable(fallback))) {
+  if (fallback && !seen.has(fallback) && (await sameCompanyAgent(db, fallback, input.companyId)) && (await isAgentInvokable(fallback))) {
     return { agentId: fallback, via: "fallback" };
   }
   return null;

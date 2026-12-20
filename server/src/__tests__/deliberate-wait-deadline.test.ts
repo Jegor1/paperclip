@@ -220,4 +220,17 @@ describeEmbeddedPostgres("deliberate wait deadline monitor", () => {
     expect((await sweep(s)).escalated).toBe(1);
     expectEscalatedTo(await reload(action.id), s.managerId);
   });
+
+  it("never takes a fallback agent from another company: no owner change, no wake", async () => {
+    const a = await seed({ managerReportsToNull: true });
+    const b = await seed();
+    const action = await seedAction(a, { ownerAgentId: a.managerId });
+    const woken: string[] = [];
+    await sweep(a, { fallbackAgentId: b.directionId, wakeOwner: async (id: string) => { woken.push(id); } });
+    const row = await reload(action.id);
+    expect(row.ownerAgentId).not.toBe(b.directionId);
+    expect(row.ownerType).toBe("board");
+    expect(woken).toEqual([]);
+    expect(new Date((row.evidence as { internalDeadlineAt: string }).internalDeadlineAt).getTime()).toBeGreaterThan(NOW.getTime());
+  });
 });
