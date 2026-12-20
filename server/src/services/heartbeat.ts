@@ -479,6 +479,7 @@ import { recoveryService } from "./recovery/service.js";
 import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
 import { aiConnectionRecoveryService } from "./recovery/ai-connection-recovery.js";
 import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
+import { recoveryGapsService } from "./recovery/recovery-gaps.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -1664,6 +1665,13 @@ export function heartbeatService(
   async function reconcileEscalationBlockedIssues(opts?: Parameters<ReturnType<typeof escalationRecoveryService>["reconcile"]>[0]) {
     escalationRecovery ??= escalationRecoveryService(db, { enqueueWakeup });
     return escalationRecovery.reconcile(opts);
+  }
+
+  // AGE-6911: holds nobody lists, blocked tasks without an action, board escalations nobody classified; uncertain outcomes go to the manager.
+  let recoveryGaps: ReturnType<typeof recoveryGapsService> | null = null;
+  async function reconcileRecoveryGaps(opts?: Parameters<ReturnType<typeof recoveryGapsService>["reconcile"]>[0]) {
+    recoveryGaps ??= recoveryGapsService(db, { enqueueWakeup });
+    return recoveryGaps.reconcile(opts);
   }
 
   async function sweepStaleIssueLocks() {
@@ -4320,6 +4328,7 @@ export function heartbeatService(
     reconcileStrandedAssignedIssues,
     reconcileAiConnectionBlockedIssues,
     reconcileEscalationBlockedIssues,
+    reconcileRecoveryGaps,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 
