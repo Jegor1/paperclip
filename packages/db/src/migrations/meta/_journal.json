@@ -2969,6 +2969,20 @@
       "when": 1797696000000,
       "tag": "0425_issue_backlog_entered_at",
       "breakpoints": true
+    },
+    {
+      "idx": 426,
+      "version": "7",
+      "when": 1797970299274,
+      "tag": "0426_minor_gideon",
+      "breakpoints": true
+    },
+    {
+      "idx": 427,
+      "version": "7",
+      "when": 1797970303143,
+      "tag": "0427_clipcity_ledger_append_only",
+      "breakpoints": true
     }
   ]
 }
