@@ -5436,6 +5436,24 @@ export function recoveryService(
             ),
           );
         if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
+          // AGE-10350: this run was already escalated once (its action exists,
+          // open with an owner or already closed). Do not rewrite the run, bump
+          // the action or count it as escalated again on every pass.
+          const [alreadyEscalated] = await db
+            .select({ id: issueRecoveryActions.id })
+            .from(issueRecoveryActions)
+            .where(
+              and(
+                eq(issueRecoveryActions.companyId, issue.companyId),
+                eq(issueRecoveryActions.sourceIssueId, issue.id),
+                eq(issueRecoveryActions.fingerprint, `legacy-execution:${source.id}`),
+              ),
+            )
+            .limit(1);
+          if (alreadyEscalated) {
+            result.skipped += 1;
+            continue;
+          }
           await terminalizeLegacyExecution({
             db,
             run: source,

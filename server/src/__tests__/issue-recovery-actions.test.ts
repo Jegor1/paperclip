@@ -1164,6 +1164,49 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     })]);
   });
 
+  it.each([
+    ["moved to a manager", { ownerType: "agent" as const, useManager: true, status: "active" as const }],
+    ["resolved", { ownerType: "board" as const, useManager: false, status: "resolved" as const }],
+  ])("AGE-10350: does not escalate the same interrupted run again once its action is %s", async (_label, change) => {
+    const { companyId, coderId, managerId, sourceIssueId } = await seedCompany();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: coderId,
+      invocationSource: "manual",
+      status: "interrupted",
+      error: "Server restarted while the run was active",
+      errorCode: "process_lost",
+      startedAt: new Date("2026-07-15T20:00:00.000Z"),
+      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const first = await recovery.reconcileStrandedAssignedIssues();
+    expect(first.escalated).toBe(1);
+    const [action] = await db.select().from(issueRecoveryActions);
+    expect(action).toMatchObject({ fingerprint: `legacy-execution:${runId}` });
+    await db.update(issueRecoveryActions).set({
+      ownerType: change.ownerType,
+      ownerAgentId: change.useManager ? managerId : null,
+      status: change.status,
+      ...(change.status === "resolved" ? { resolvedAt: new Date(), outcome: "blocked" } : {}),
+    }).where(eq(issueRecoveryActions.id, action!.id));
+    const [runBefore] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+
+    const second = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(second.escalated).toBe(0);
+    const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(runAfter?.executionStatusDeliveryId).toBe(runBefore?.executionStatusDeliveryId);
+    const actions = await db.select().from(issueRecoveryActions);
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ attemptCount: action!.attemptCount, status: change.status });
+  });
+
   it("schedules a provider-quota monitor for the original assignee without creating recovery work", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     const runId = randomUUID();
