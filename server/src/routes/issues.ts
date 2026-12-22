@@ -15612,6 +15612,7 @@ export function issueRoutes(
           blockedTransitionAt?: Date | string | null;
           source: string;
           mutation: string;
+          resolvedBlockerOutcome?: "done" | "cancelled";
         }) => {
           const idempotencyKey = buildIssueBlockersResolvedWakeStateKey({
             dependentIssueId: input.dependentIssueId,
@@ -15642,6 +15643,9 @@ export function issueRoutes(
               resolvedBlockerIssueId: input.resolvedBlockerIssueId,
               blockerIssueIds: input.blockerIssueIds,
               mutation: input.mutation,
+              ...(input.resolvedBlockerOutcome
+                ? { resolvedBlockerOutcome: input.resolvedBlockerOutcome }
+                : {}),
             },
             idempotencyKey,
             requestedByActorType: actor.actorType,
@@ -15653,6 +15657,9 @@ export function issueRoutes(
               source: input.source,
               resolvedBlockerIssueId: input.resolvedBlockerIssueId,
               blockerIssueIds: input.blockerIssueIds,
+              ...(input.resolvedBlockerOutcome
+                ? { resolvedBlockerOutcome: input.resolvedBlockerOutcome }
+                : {}),
             },
           });
         };
@@ -15831,7 +15838,11 @@ export function issueRoutes(
               blockerIssueIds: dependent.blockerIssueIds,
               blockedTransitionAt: dependent.blockedTransitionAt,
               source: "issue.blockers_resolved",
-              mutation: "blocker_done",
+              // AGE-10350: tell the assignee whether the blocker was done or cancelled.
+              mutation:
+                issue.status === "cancelled" ? "blocker_cancelled" : "blocker_done",
+              resolvedBlockerOutcome:
+                issue.status === "cancelled" ? "cancelled" : "done",
             });
           }
         }
@@ -19227,6 +19238,7 @@ export function issueRoutes(
           resolvedBlockerIssueId: string;
           blockerIssueIds: string[];
           blockedTransitionAt?: Date | string | null;
+          resolvedBlockerOutcome?: "done" | "cancelled";
         }) => {
           const idempotencyKey = buildIssueBlockersResolvedWakeStateKey({
             dependentIssueId: input.dependentIssueId,
@@ -19257,6 +19269,9 @@ export function issueRoutes(
               resolvedBlockerIssueId: input.resolvedBlockerIssueId,
               blockerIssueIds: input.blockerIssueIds,
               mutation: "comment",
+              ...(input.resolvedBlockerOutcome
+                ? { resolvedBlockerOutcome: input.resolvedBlockerOutcome }
+                : {}),
             },
             idempotencyKey,
             requestedByActorType: actor.actorType,
@@ -19268,6 +19283,9 @@ export function issueRoutes(
               source: "issue.blockers_resolved",
               resolvedBlockerIssueId: input.resolvedBlockerIssueId,
               blockerIssueIds: input.blockerIssueIds,
+              ...(input.resolvedBlockerOutcome
+                ? { resolvedBlockerOutcome: input.resolvedBlockerOutcome }
+                : {}),
             },
           });
         };
@@ -19412,6 +19430,8 @@ export function issueRoutes(
               resolvedBlockerIssueId: currentIssue.id,
               blockerIssueIds: dependent.blockerIssueIds,
               blockedTransitionAt: dependent.blockedTransitionAt,
+              resolvedBlockerOutcome:
+                currentIssue.status === "cancelled" ? "cancelled" : "done",
             });
           }
         }
