@@ -1,4 +1,10 @@
-type RunProofInput = { status: string; resultJson: unknown; usageJson: unknown } | null | undefined;
+type RunProofInput = {
+  status: string;
+  resultJson: unknown;
+  usageJson: unknown;
+  startedAt?: Date | string | null;
+  processPid?: number | null;
+} | null | undefined;
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -13,5 +19,16 @@ const TERMINAL_RUN_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"
 export function providerNeverStarted(run: RunProofInput): boolean {
   if (!run || !TERMINAL_RUN_STATUSES.includes(run.status)) return false;
   return record(record(run.resultJson)?.executionRecovery)?.providerWorkStarted === false
-    || record(run.usageJson)?.accountingProviderWorkStarted === false;
+    || record(run.usageJson)?.accountingProviderWorkStarted === false
+    || runNeverClaimed(run);
+}
+
+/**
+ * AGE-10350: a cancelled or failed run that was never claimed (no start time) and never had a process never reached the
+ * provider either. The claim writes startedAt before any adapter runs, so this needs the row's real fields, not a missing key.
+ */
+function runNeverClaimed(run: NonNullable<RunProofInput>): boolean {
+  return (run.status === "cancelled" || run.status === "failed")
+    && "startedAt" in run && run.startedAt == null
+    && (run.processPid ?? null) === null;
 }

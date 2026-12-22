@@ -27,6 +27,15 @@ describe("providerNeverStarted", () => {
     expect(providerNeverStarted({ status: "failed", resultJson: null, usageJson: null })).toBe(false);
     expect(providerNeverStarted(null)).toBe(false);
   });
+
+  it("AGE-10350: a cancelled or failed run that never got a start time nor a process is proof of no start", () => {
+    expect(providerNeverStarted({ status: "cancelled", resultJson: null, usageJson: null, startedAt: null, processPid: null })).toBe(true);
+    expect(providerNeverStarted({ status: "failed", resultJson: null, usageJson: null, startedAt: null, processPid: null })).toBe(true);
+    expect(providerNeverStarted({ status: "failed", resultJson: null, usageJson: null, startedAt: new Date(), processPid: null })).toBe(false);
+    expect(providerNeverStarted({ status: "cancelled", resultJson: null, usageJson: null, startedAt: null, processPid: 4242 })).toBe(false);
+    expect(providerNeverStarted({ status: "timed_out", resultJson: null, usageJson: null, startedAt: null, processPid: null })).toBe(false);
+    expect(providerNeverStarted({ status: "queued", resultJson: null, usageJson: null, startedAt: null, processPid: null })).toBe(false);
+  });
 });
 
 describeEmbeddedPostgres("recoveryGapsService", () => {
@@ -75,7 +84,8 @@ describeEmbeddedPostgres("recoveryGapsService", () => {
   async function seedRun(team: Team, issueId: string, extra: Record<string, unknown> = {}) {
     const id = randomUUID();
     await db.insert(heartbeatRuns).values({ id, companyId: team.companyId, agentId: team.workerId, invocationSource: "automation",
-      status: "failed", contextSnapshot: { issueId }, finishedAt: new Date(now.getTime() - 3 * 60 * MIN), ...extra } as never);
+      status: "failed", contextSnapshot: { issueId }, startedAt: new Date(now.getTime() - 4 * 60 * MIN),
+      finishedAt: new Date(now.getTime() - 3 * 60 * MIN), ...extra } as never);
     return id;
   }
   async function comment(team: Team, issueId: string, body: string, agoMin: number, author: "system" | "user" = "system") {
@@ -179,6 +189,47 @@ describeEmbeddedPostgres("recoveryGapsService", () => {
       expect(await comments(issueId)).toHaveLength(1);
       expect(await svc.reconcile({ now, env: {} })).toMatchObject({ escalated: 0 });
       expect(await comments(issueId)).toHaveLength(1);
+    });
+
+    it("AGE-10350: a closed hold on a run that never started stops blocking, even after the gap escalation", async () => {
+      const team = await seedTeam();
+      const issueId = await seedIssue(team, "todo");
+      const runId = await seedRun(team, issueId, { status: "cancelled", startedAt: null, processPid: null });
+      const holdId = await seedHiddenHold(team, issueId, runId);
+      await db.update(issueRecoveryActions).set({
+        evidence: { runId, automaticRecovery: { replay: "blocked" }, gapEscalation: { to: team.managerId, at: now.toISOString() } },
+      }).where(eq(issueRecoveryActions.id, holdId));
+      expect(await getExecutionBlocker(db, team.companyId, issueId)).toBeNull();
+      expect(await listExecutionHolds(db, team.companyId, issueId)).toEqual([]);
+    });
+
+    it("AGE-10350: lane 1 releases a hold whose run never started (no start time, no process)", async () => {
+      const team = await seedTeam();
+      const issueId = await seedIssue(team, "todo");
+      const holdId = await seedHiddenHold(team, issueId, await seedRun(team, issueId, { status: "cancelled", startedAt: null }));
+      const { svc, enqueueWakeup } = build();
+      expect(await svc.reconcile({ now, env: {} })).toMatchObject({ released: 1, escalated: 0 });
+      expect((await actionRow(holdId)).evidence).toMatchObject({ automaticRecovery: { replay: "allowed" } });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    });
+
+    it("AGE-10350: a closed hold of another agent's run does not block the new assignee", async () => {
+      const team = await seedTeam();
+      const issueId = await seedIssue(team, "todo");
+      const holdId = await seedHiddenHold(team, issueId, await seedRun(team, issueId));
+      expect(await getExecutionBlocker(db, team.companyId, issueId)).toMatchObject({ recoveryActionId: holdId });
+      await db.update(issues).set({ assigneeAgentId: team.managerId }).where(eq(issues.id, issueId));
+      expect(await getExecutionBlocker(db, team.companyId, issueId)).toBeNull();
+    });
+
+    it("AGE-10350: an open recovery action still blocks after a reassignment", async () => {
+      const team = await seedTeam();
+      const issueId = await seedIssue(team, "todo");
+      const runId = await seedRun(team, issueId);
+      const holdId = await seedHiddenHold(team, issueId, runId);
+      await db.update(issueRecoveryActions).set({ status: "active", resolvedAt: null }).where(eq(issueRecoveryActions.id, holdId));
+      await db.update(issues).set({ assigneeAgentId: team.managerId }).where(eq(issues.id, issueId));
+      expect(await getExecutionBlocker(db, team.companyId, issueId)).toMatchObject({ recoveryActionId: holdId });
     });
 
     it("a done task is left alone", async () => {
