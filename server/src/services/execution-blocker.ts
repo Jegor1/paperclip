@@ -17,12 +17,17 @@ export function executionBlockerPredicate() {
     inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
     // Literal statuses (not bind parameters) so a cached generic plan can still
     // prove the partial index on open/blocked recovery actions applies.
-    // AGE-10350: a closed action with replay=blocked stops holding the task when its run
-    // provably never started (explicit flag, or cancelled/failed with no start time and no
-    // process), or when the run belongs to an agent that is no longer the assignee.
+    // AGE-10350: a closed legacy-reconciliation action with replay=blocked stops holding the
+    // task when its run carries the explicit proof that the provider never started, or when
+    // the run belongs to an agent that is no longer the assignee. Workspace-restore holds and
+    // other causes keep holding as before. A missing start time alone is not proof: a remote
+    // sandbox can be running before the run records it.
     sql`(${issueRecoveryActions.status} in ('active', 'escalated')
       or (${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
-        and not exists (select 1 from heartbeat_runs hold_run
+        and not (${issueRecoveryActions.cause} = 'legacy_execution_requires_reconciliation'
+          and ${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' is distinct from 'restore_unsafe_archive'
+          and ${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null
+          and exists (select 1 from heartbeat_runs hold_run
           where hold_run.company_id = ${issueRecoveryActions.companyId}
             and hold_run.id = (case when ${holdRunId} ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
               then (${holdRunId})::uuid end)
@@ -30,13 +35,12 @@ export function executionBlockerPredicate() {
               (hold_run.status in ('failed', 'timed_out', 'interrupted', 'cancelled', 'succeeded')
                 and (hold_run.result_json->'executionRecovery'->>'providerWorkStarted' = 'false'
                   or hold_run.usage_json->>'accountingProviderWorkStarted' = 'false'))
-              or (hold_run.status in ('cancelled', 'failed') and hold_run.started_at is null and hold_run.process_pid is null)
               or exists (select 1 from issues hold_issue
                 where hold_issue.company_id = hold_run.company_id
                   and hold_issue.id = ${issueRecoveryActions.sourceIssueId}
                   and hold_issue.assignee_agent_id is not null
                   and hold_issue.assignee_agent_id <> hold_run.agent_id)
-            ))))`,
+            )))))`,
   );
 }
 

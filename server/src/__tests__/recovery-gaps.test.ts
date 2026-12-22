@@ -28,13 +28,8 @@ describe("providerNeverStarted", () => {
     expect(providerNeverStarted(null)).toBe(false);
   });
 
-  it("AGE-10350: a cancelled or failed run that never got a start time nor a process is proof of no start", () => {
-    expect(providerNeverStarted({ status: "cancelled", resultJson: null, usageJson: null, startedAt: null, processPid: null })).toBe(true);
-    expect(providerNeverStarted({ status: "failed", resultJson: null, usageJson: null, startedAt: null, processPid: null })).toBe(true);
-    expect(providerNeverStarted({ status: "failed", resultJson: null, usageJson: null, startedAt: new Date(), processPid: null })).toBe(false);
-    expect(providerNeverStarted({ status: "cancelled", resultJson: null, usageJson: null, startedAt: null, processPid: 4242 })).toBe(false);
-    expect(providerNeverStarted({ status: "timed_out", resultJson: null, usageJson: null, startedAt: null, processPid: null })).toBe(false);
-    expect(providerNeverStarted({ status: "queued", resultJson: null, usageJson: null, startedAt: null, processPid: null })).toBe(false);
+  it("AGE-10350: a missing start time alone is not proof of no start", () => {
+    expect(providerNeverStarted({ status: "cancelled", resultJson: null, usageJson: null })).toBe(false);
   });
 });
 
@@ -191,26 +186,22 @@ describeEmbeddedPostgres("recoveryGapsService", () => {
       expect(await comments(issueId)).toHaveLength(1);
     });
 
-    it("AGE-10350: a closed hold on a run that never started stops blocking, even after the gap escalation", async () => {
+    it("AGE-10350: a closed hold with proof of no start stops blocking, even after the gap escalation", async () => {
       const team = await seedTeam();
       const issueId = await seedIssue(team, "todo");
-      const runId = await seedRun(team, issueId, { status: "cancelled", startedAt: null, processPid: null });
+      const runId = await seedRun(team, issueId, { resultJson: NOT_STARTED });
       const holdId = await seedHiddenHold(team, issueId, runId);
       await db.update(issueRecoveryActions).set({
         evidence: { runId, automaticRecovery: { replay: "blocked" }, gapEscalation: { to: team.managerId, at: now.toISOString() } },
       }).where(eq(issueRecoveryActions.id, holdId));
       expect(await getExecutionBlocker(db, team.companyId, issueId)).toBeNull();
-      expect(await listExecutionHolds(db, team.companyId, issueId)).toEqual([]);
     });
 
-    it("AGE-10350: lane 1 releases a hold whose run never started (no start time, no process)", async () => {
+    it("AGE-10350: a closed hold on a cancelled run without start time keeps blocking (no explicit proof)", async () => {
       const team = await seedTeam();
       const issueId = await seedIssue(team, "todo");
       const holdId = await seedHiddenHold(team, issueId, await seedRun(team, issueId, { status: "cancelled", startedAt: null }));
-      const { svc, enqueueWakeup } = build();
-      expect(await svc.reconcile({ now, env: {} })).toMatchObject({ released: 1, escalated: 0 });
-      expect((await actionRow(holdId)).evidence).toMatchObject({ automaticRecovery: { replay: "allowed" } });
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      expect(await getExecutionBlocker(db, team.companyId, issueId)).toMatchObject({ recoveryActionId: holdId });
     });
 
     it("AGE-10350: a closed hold of another agent's run does not block the new assignee", async () => {
