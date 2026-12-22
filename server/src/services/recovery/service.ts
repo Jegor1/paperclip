@@ -1831,6 +1831,33 @@ export function recoveryService(
       .then((rows) => Boolean(rows[0]));
   }
 
+  /**
+   * AGE-10350: one automatic dispatch per source run and target agent. The mark
+   * is written on the run before the wake, so a wake that is skipped or fails is
+   * not retried on every recovery tick; a newer run gives a new chance.
+   */
+  async function claimRunDispatchMark(
+    runId: string,
+    marker: "ownerChangedTodoDispatch" | "providerQuotaTodoDispatch",
+    agentId: string,
+  ) {
+    const mark = { [marker]: { agentId, at: new Date().toISOString() } };
+    const claimed = await db
+      .update(heartbeatRuns)
+      .set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(mark)}::jsonb`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(heartbeatRuns.id, runId),
+          sql`${heartbeatRuns.resultJson} -> ${marker} ->> 'agentId' is distinct from ${agentId}`,
+        ),
+      )
+      .returning({ id: heartbeatRuns.id });
+    return claimed.length > 0;
+  }
+
   async function hasQueuedIssueWake(
     companyId: string,
     issueId: string,
@@ -2141,8 +2168,10 @@ export function recoveryService(
   async function enqueueInitialAssignedTodoDispatch(
     issue: typeof issues.$inferSelect,
     agentId: string,
+    idempotencyKey?: string,
   ) {
     return deps.enqueueWakeup(agentId, {
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       source: "assignment",
       triggerDetail: "system",
       reason: "issue_assigned",
@@ -5202,6 +5231,10 @@ export function recoveryService(
         continue;
       }
 
+      // AGE-10350: a todo handed to another agent after a successful run of the
+      // previous owner. The legacy continuation skips it (owner_changed), so the
+      // current assignee gets the normal initial dispatch below, once per handover.
+      let ownerChangedTodoDispatchKey: string | null = null;
       if (latestRun?.status === "succeeded" && issue.status !== "in_review") {
         const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
         if (source?.runtimeMode !== "native") {
@@ -5213,8 +5246,16 @@ export function recoveryService(
           } else if (outcome === "escalated") {
             result.escalated += 1;
             result.issueIds.push(issue.id);
+          } else if (
+            outcome === "skipped" &&
+            issue.status === "todo" &&
+            !issue.assigneeUserId &&
+            latestRun.agentId !== agentId
+          ) {
+            ownerChangedTodoDispatchKey =
+              `assigned_todo_owner_changed:${issue.id}:${latestRun.id}:${agentId}`;
           } else result.skipped += 1;
-          continue;
+          if (!ownerChangedTodoDispatchKey) continue;
         }
       }
 
@@ -5851,6 +5892,33 @@ export function recoveryService(
       }
 
       if (issue.status === "todo") {
+        if (ownerChangedTodoDispatchKey) {
+          if (
+            !latestRun ||
+            (await hasQueuedIssueWake(issue.companyId, issue.id)) ||
+            (await isInvocationBudgetBlocked(issue, agentId)) ||
+            !(await claimRunDispatchMark(
+              latestRun.id,
+              "ownerChangedTodoDispatch",
+              agentId,
+            ))
+          ) {
+            result.skipped += 1;
+            continue;
+          }
+          const queued = await enqueueInitialAssignedTodoDispatch(
+            issue,
+            agentId,
+            ownerChangedTodoDispatchKey,
+          );
+          if (queued) {
+            result.assignmentDispatched += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
         if (!latestRun) {
           // The onboarding first task is deliberately created without a wake:
           // nothing runs and no token is spent until the user types. It is not
