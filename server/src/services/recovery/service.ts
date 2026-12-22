@@ -1101,6 +1101,7 @@ export function recoveryService(
         resultJson: heartbeatRuns.resultJson,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
+        finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
       .where(
@@ -1858,6 +1859,30 @@ export function recoveryService(
       )
       .returning({ id: heartbeatRuns.id });
     return claimed.length > 0;
+  }
+
+  async function hasIssueCommentSince(
+    companyId: string,
+    issueId: string,
+    since: Date,
+  ) {
+    return db
+      .select({ id: issueComments.id })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.companyId, companyId),
+          eq(issueComments.issueId, issueId),
+          isNull(issueComments.deletedAt),
+          or(
+            isNotNull(issueComments.authorUserId),
+            isNotNull(issueComments.authorAgentId),
+          ),
+          gt(issueComments.createdAt, since),
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
   }
 
   async function hasQueuedIssueWake(
@@ -5377,7 +5402,20 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
-      if (isOperatorCancelledRun(executionRecoverySource, agentId)) {
+      // AGE-10350: the operator's stop holds only until something newer happens on
+      // the task: a reassignment (the cancelled run belongs to another agent) or a
+      // person's or agent's comment written after the cancel.
+      if (
+        isOperatorCancelledRun(executionRecoverySource, agentId) &&
+        executionRecoverySource?.agentId === agentId &&
+        !(await hasIssueCommentSince(
+          issue.companyId,
+          issue.id,
+          executionRecoverySource.finishedAt ??
+            executionRecoverySource.startedAt ??
+            executionRecoverySource.createdAt,
+        ))
+      ) {
         result.operatorCancelExempted += 1;
         continue;
       }

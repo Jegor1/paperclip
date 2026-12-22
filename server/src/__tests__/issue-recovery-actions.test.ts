@@ -1040,6 +1040,80 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
+  async function seedOperatorCancelledRun(companyId: string, agentId: string, issueId: string) {
+    const finishedAt = new Date("2026-07-15T20:01:00.000Z");
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "manual",
+      status: "cancelled",
+      error: "Cancelled by a board operator",
+      errorCode: "cancelled",
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" },
+      startedAt: new Date("2026-07-15T20:00:00.000Z"),
+      finishedAt,
+      contextSnapshot: { issueId },
+    });
+    return finishedAt;
+  }
+
+  it("AGE-10350: an operator cancel stops exempting the task after a newer comment", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const cancelledAt = await seedOperatorCancelledRun(companyId, coderId, sourceIssueId);
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: sourceIssueId,
+      authorType: "user",
+      authorUserId: "board-user",
+      body: "Please continue from where you stopped.",
+      createdAt: new Date(cancelledAt.getTime() + 60_000),
+      updatedAt: new Date(cancelledAt.getTime() + 60_000),
+    } as never);
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.operatorCancelExempted).toBe(0);
+  });
+
+  it("AGE-10350: an operator cancel stops exempting the task after it is reassigned", async () => {
+    const { companyId, coderId, managerId, sourceIssueId } = await seedCompany();
+    await seedOperatorCancelledRun(companyId, coderId, sourceIssueId);
+    await db.update(issues).set({ status: "todo", assigneeAgentId: managerId }).where(eq(issues.id, sourceIssueId));
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.operatorCancelExempted).toBe(0);
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
+      payload: expect.objectContaining({ issueId: sourceIssueId }),
+    }));
+  });
+
+  it("AGE-10350: an operator cancel keeps exempting the task when only older comments exist", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const cancelledAt = await seedOperatorCancelledRun(companyId, coderId, sourceIssueId);
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: sourceIssueId,
+      authorType: "user",
+      authorUserId: "board-user",
+      body: "Older note.",
+      createdAt: new Date(cancelledAt.getTime() - 60 * 60_000),
+      updatedAt: new Date(cancelledAt.getTime() - 60 * 60_000),
+    } as never);
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.operatorCancelExempted).toBe(1);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
   it("stands down after an operator interrupt cancellation", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     await db.insert(heartbeatRuns).values({
