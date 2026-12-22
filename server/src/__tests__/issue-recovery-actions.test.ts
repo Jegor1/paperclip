@@ -1170,37 +1170,60 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
-  it("skips provider-quota monitor scheduling for todo issues without aborting reconciliation", async () => {
-    const { companyId, coderId, sourceIssueId } = await seedCompany();
-    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, sourceIssueId));
+  async function seedTodoQuotaRun(finishedAt: Date) {
+    const seeded = await seedCompany();
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, seeded.sourceIssueId));
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: runId,
-      companyId,
-      agentId: coderId,
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
       invocationSource: "manual",
       status: "failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
       error: "Provider quota exceeded for this model.",
       errorCode: "adapter_failed",
-      startedAt: new Date("2026-07-15T20:00:00.000Z"),
-      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
-      contextSnapshot: { issueId: sourceIssueId },
+      startedAt: new Date(finishedAt.getTime() - 60_000),
+      finishedAt,
+      contextSnapshot: { issueId: seeded.sourceIssueId },
     });
+    return { ...seeded, runId };
+  }
+
+  it("AGE-10350: dispatches a provider-quota todo to its assignee once the backoff window has passed", async () => {
+    const { coderId, sourceIssueId, runId } = await seedTodoQuotaRun(new Date("2026-07-15T20:01:00.000Z"));
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result).toMatchObject({ providerQuotaMonitored: 0, assignmentDispatched: 1 });
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup).toHaveBeenCalledWith(coderId, expect.objectContaining({
+      reason: "issue_assigned",
+      idempotencyKey: `provider_quota_todo_dispatch:${sourceIssueId}:${runId}`,
+      payload: expect.objectContaining({ issueId: sourceIssueId }),
+    }));
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(updatedIssue).toMatchObject({ status: "todo", assigneeAgentId: coderId, monitorNextCheckAt: null });
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+
+    // One dispatch per failed run: the next ticks do not wake again.
+    const second = await recovery.reconcileStrandedAssignedIssues();
+    expect(second.assignmentDispatched).toBe(0);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("AGE-10350: leaves a provider-quota todo alone while the backoff window is still open", async () => {
+    const { sourceIssueId } = await seedTodoQuotaRun(new Date(Date.now() - 60_000));
     const enqueueWakeup = vi.fn(async () => null);
     const recovery = recoveryService(db, { enqueueWakeup });
 
     const result = await recovery.reconcileStrandedAssignedIssues();
 
-    expect(result).toMatchObject({ providerQuotaMonitored: 0, skipped: 1 });
+    expect(result).toMatchObject({ providerQuotaMonitored: 0, assignmentDispatched: 0, skipped: 1 });
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
-    expect(updatedIssue).toMatchObject({
-      status: "todo",
-      assigneeAgentId: coderId,
-      monitorNextCheckAt: null,
-    });
-    const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    expect(updatedRun?.errorCode).toBe("adapter_failed");
+    expect(updatedIssue).toMatchObject({ status: "todo", monitorNextCheckAt: null });
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });

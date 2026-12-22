@@ -277,6 +277,7 @@ type LatestIssueRun =
       | "createdAt"
     > & {
       resultJson?: unknown;
+      finishedAt?: Date | null;
     })
   | null;
 type SuccessfulLatestIssueRun = NonNullable<LatestIssueRun> & {
@@ -1069,6 +1070,7 @@ export function recoveryService(
         resultJson: heartbeatRuns.resultJson,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
+        finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
       .where(
@@ -5519,6 +5521,44 @@ export function recoveryService(
         }
 
         if (adapterFailureClassification.kind === "provider_quota") {
+          if (issue.status === "todo") {
+            // AGE-10350: a todo cannot carry the quota monitor (that lane is for
+            // in_progress/in_review), so it was skipped forever. Once the quota
+            // window of the failed run has passed, dispatch the assignee again,
+            // once per failed run (mark on the run first).
+            const runEndedAt =
+              latestRun.finishedAt ?? latestRun.startedAt ?? latestRun.createdAt;
+            const windowEndsAt = classifyAdapterFailureForRecovery(
+              latestRun,
+              runEndedAt,
+            );
+            if (
+              windowEndsAt?.kind !== "provider_quota" ||
+              windowEndsAt.retryAt.getTime() > recoveryNow.getTime() ||
+              (await hasQueuedIssueWake(issue.companyId, issue.id)) ||
+              (await isInvocationBudgetBlocked(issue, agentId)) ||
+              !(await claimRunDispatchMark(
+                latestRun.id,
+                "providerQuotaTodoDispatch",
+                agentId,
+              ))
+            ) {
+              result.skipped += 1;
+              continue;
+            }
+            const queued = await enqueueInitialAssignedTodoDispatch(
+              issue,
+              agentId,
+              `provider_quota_todo_dispatch:${issue.id}:${latestRun.id}`,
+            );
+            if (queued) {
+              result.assignmentDispatched += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              result.skipped += 1;
+            }
+            continue;
+          }
           const monitored = await scheduleProviderQuotaRecoveryMonitor({
             issue,
             latestRun,
