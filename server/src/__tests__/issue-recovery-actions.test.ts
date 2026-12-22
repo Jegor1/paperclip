@@ -1040,6 +1040,80 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
+  async function seedOperatorCancelledRun(companyId: string, agentId: string, issueId: string) {
+    const finishedAt = new Date("2026-07-15T20:01:00.000Z");
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "manual",
+      status: "cancelled",
+      error: "Cancelled by a board operator",
+      errorCode: "cancelled",
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" },
+      startedAt: new Date("2026-07-15T20:00:00.000Z"),
+      finishedAt,
+      contextSnapshot: { issueId },
+    });
+    return finishedAt;
+  }
+
+  it("AGE-10350: an operator cancel stops exempting the task after a newer comment", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const cancelledAt = await seedOperatorCancelledRun(companyId, coderId, sourceIssueId);
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: sourceIssueId,
+      authorType: "user",
+      authorUserId: "board-user",
+      body: "Please continue from where you stopped.",
+      createdAt: new Date(cancelledAt.getTime() + 60_000),
+      updatedAt: new Date(cancelledAt.getTime() + 60_000),
+    } as never);
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.operatorCancelExempted).toBe(0);
+  });
+
+  it("AGE-10350: an operator cancel stops exempting the task after it is reassigned", async () => {
+    const { companyId, coderId, managerId, sourceIssueId } = await seedCompany();
+    await seedOperatorCancelledRun(companyId, coderId, sourceIssueId);
+    await db.update(issues).set({ status: "todo", assigneeAgentId: managerId }).where(eq(issues.id, sourceIssueId));
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.operatorCancelExempted).toBe(0);
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
+      payload: expect.objectContaining({ issueId: sourceIssueId }),
+    }));
+  });
+
+  it("AGE-10350: an operator cancel keeps exempting the task when only older comments exist", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const cancelledAt = await seedOperatorCancelledRun(companyId, coderId, sourceIssueId);
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: sourceIssueId,
+      authorType: "user",
+      authorUserId: "board-user",
+      body: "Older note.",
+      createdAt: new Date(cancelledAt.getTime() - 60 * 60_000),
+      updatedAt: new Date(cancelledAt.getTime() - 60 * 60_000),
+    } as never);
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result.operatorCancelExempted).toBe(1);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
   it("stands down after an operator interrupt cancellation", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     await db.insert(heartbeatRuns).values({
@@ -1088,6 +1162,49 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await db.select().from(issueRecoveryActions)).toEqual([expect.objectContaining({
       cause: "legacy_execution_requires_reconciliation", ownerType: "board", returnOwnerAgentId: coderId,
     })]);
+  });
+
+  it.each([
+    ["moved to a manager", { ownerType: "agent" as const, useManager: true, status: "active" as const }],
+    ["resolved", { ownerType: "board" as const, useManager: false, status: "resolved" as const }],
+  ])("AGE-10350: does not escalate the same interrupted run again once its action is %s", async (_label, change) => {
+    const { companyId, coderId, managerId, sourceIssueId } = await seedCompany();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: coderId,
+      invocationSource: "manual",
+      status: "interrupted",
+      error: "Server restarted while the run was active",
+      errorCode: "process_lost",
+      startedAt: new Date("2026-07-15T20:00:00.000Z"),
+      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const first = await recovery.reconcileStrandedAssignedIssues();
+    expect(first.escalated).toBe(1);
+    const [action] = await db.select().from(issueRecoveryActions);
+    expect(action).toMatchObject({ fingerprint: `legacy-execution:${runId}` });
+    await db.update(issueRecoveryActions).set({
+      ownerType: change.ownerType,
+      ownerAgentId: change.useManager ? managerId : null,
+      status: change.status,
+      ...(change.status === "resolved" ? { resolvedAt: new Date(), outcome: "blocked" } : {}),
+    }).where(eq(issueRecoveryActions.id, action!.id));
+    const [runBefore] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+
+    const second = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(second.escalated).toBe(0);
+    const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(runAfter?.executionStatusDeliveryId).toBe(runBefore?.executionStatusDeliveryId);
+    const actions = await db.select().from(issueRecoveryActions);
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ attemptCount: action!.attemptCount, status: change.status });
   });
 
   it("schedules a provider-quota monitor for the original assignee without creating recovery work", async () => {
@@ -1170,37 +1287,60 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
-  it("skips provider-quota monitor scheduling for todo issues without aborting reconciliation", async () => {
-    const { companyId, coderId, sourceIssueId } = await seedCompany();
-    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, sourceIssueId));
+  async function seedTodoQuotaRun(finishedAt: Date) {
+    const seeded = await seedCompany();
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, seeded.sourceIssueId));
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: runId,
-      companyId,
-      agentId: coderId,
+      companyId: seeded.companyId,
+      agentId: seeded.coderId,
       invocationSource: "manual",
       status: "failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
       error: "Provider quota exceeded for this model.",
       errorCode: "adapter_failed",
-      startedAt: new Date("2026-07-15T20:00:00.000Z"),
-      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
-      contextSnapshot: { issueId: sourceIssueId },
+      startedAt: new Date(finishedAt.getTime() - 60_000),
+      finishedAt,
+      contextSnapshot: { issueId: seeded.sourceIssueId },
     });
+    return { ...seeded, runId };
+  }
+
+  it("AGE-10350: dispatches a provider-quota todo to its assignee once the backoff window has passed", async () => {
+    const { coderId, sourceIssueId, runId } = await seedTodoQuotaRun(new Date("2026-07-15T20:01:00.000Z"));
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues();
+
+    expect(result).toMatchObject({ providerQuotaMonitored: 0, assignmentDispatched: 1 });
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup).toHaveBeenCalledWith(coderId, expect.objectContaining({
+      reason: "issue_assigned",
+      idempotencyKey: `provider_quota_todo_dispatch:${sourceIssueId}:${runId}`,
+      payload: expect.objectContaining({ issueId: sourceIssueId }),
+    }));
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(updatedIssue).toMatchObject({ status: "todo", assigneeAgentId: coderId, monitorNextCheckAt: null });
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+
+    // One dispatch per failed run: the next ticks do not wake again.
+    const second = await recovery.reconcileStrandedAssignedIssues();
+    expect(second.assignmentDispatched).toBe(0);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("AGE-10350: leaves a provider-quota todo alone while the backoff window is still open", async () => {
+    const { sourceIssueId } = await seedTodoQuotaRun(new Date(Date.now() - 60_000));
     const enqueueWakeup = vi.fn(async () => null);
     const recovery = recoveryService(db, { enqueueWakeup });
 
     const result = await recovery.reconcileStrandedAssignedIssues();
 
-    expect(result).toMatchObject({ providerQuotaMonitored: 0, skipped: 1 });
+    expect(result).toMatchObject({ providerQuotaMonitored: 0, assignmentDispatched: 0, skipped: 1 });
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
-    expect(updatedIssue).toMatchObject({
-      status: "todo",
-      assigneeAgentId: coderId,
-      monitorNextCheckAt: null,
-    });
-    const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    expect(updatedRun?.errorCode).toBe("adapter_failed");
+    expect(updatedIssue).toMatchObject({ status: "todo", monitorNextCheckAt: null });
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });

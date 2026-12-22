@@ -477,6 +477,72 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     expect(parent?.blockerAttention?.sampleBlockerIdentifier).not.toBe("PBD-4");
   });
 
+  it("counts a cancelled blocker as resolved in blocker attention (AGE-10350)", async () => {
+    const { companyId, agentId } = await createCompany("PBK");
+    const parentId = await insertIssue({ companyId, identifier: "PBK-1", title: "Parent", status: "blocked" });
+    const activeBlockerId = await insertIssue({
+      companyId,
+      identifier: "PBK-2",
+      title: "Running dependency",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    const cancelledBlockerId = await insertIssue({
+      companyId,
+      identifier: "PBK-3",
+      title: "Cancelled dependency",
+      status: "cancelled",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: activeBlockerId, blockedIssueId: parentId });
+    await block({ companyId, blockerIssueId: cancelledBlockerId, blockedIssueId: parentId });
+    await activeRun({ companyId, agentId, issueId: activeBlockerId });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: "active_dependency",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 1,
+      attentionBlockerCount: 0,
+      blockingTreeLive: true,
+    });
+  });
+
+  it("does not let a cancelled link keep a chain alive or stalled (AGE-10350)", async () => {
+    const { companyId, agentId } = await createCompany("PBL");
+    const parentId = await insertIssue({ companyId, identifier: "PBL-1", title: "Parent", status: "blocked" });
+    const middleId = await insertIssue({
+      companyId,
+      identifier: "PBL-2",
+      title: "Middle",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    const cancelledLeafId = await insertIssue({
+      companyId,
+      identifier: "PBL-3",
+      title: "Cancelled leaf",
+      status: "cancelled",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: middleId, blockedIssueId: parentId });
+    await block({ companyId, blockerIssueId: cancelledLeafId, blockedIssueId: middleId });
+    await activeRun({ companyId, agentId, issueId: middleId });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    // The middle link has no unresolved blocker left, so its own run covers it.
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 1,
+      attentionBlockerCount: 0,
+      blockingTreeLive: true,
+    });
+  });
+
   it("covers recursive blocker chains when the downstream leaf has active work", async () => {
     const { companyId, agentId } = await createCompany("PBR");
     const parentId = await insertIssue({ companyId, identifier: "PBR-1", title: "Parent", status: "blocked" });
@@ -677,15 +743,14 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       status: "in_review",
       assigneeAgentId: agentId,
     });
-    const cancelledLeafId = await insertIssue({
+    const unassignedLeafId = await insertIssue({
       companyId,
       identifier: "PBQ-3",
-      title: "Cancelled blocker",
-      status: "cancelled",
-      assigneeAgentId: agentId,
+      title: "Unassigned blocker",
+      status: "todo",
     });
     await block({ companyId, blockerIssueId: reviewLeafId, blockedIssueId: parentId });
-    await block({ companyId, blockerIssueId: cancelledLeafId, blockedIssueId: parentId });
+    await block({ companyId, blockerIssueId: unassignedLeafId, blockedIssueId: parentId });
 
     const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
 
@@ -699,7 +764,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
-  it("does not treat cancelled liveness escalation issues as covered waiting paths", async () => {
+  it("does not report a cancelled blocker as the blocked-inbox leaf (AGE-10350)", async () => {
     const { companyId, agentId } = await createCompany("PBLX");
     const parentId = await insertIssue({ companyId, identifier: "PBLX-1", title: "Parent", status: "blocked" });
     const cancelledLeafId = await insertIssue({
@@ -728,11 +793,9 @@ describeEmbeddedPostgres("issue blocker attention", () => {
 
     const parent = (await svc.list(companyId, { attention: "blocked" })).find((issue) => issue.id === parentId);
 
-    expect(parent?.blockedInboxAttention).toMatchObject({
-      state: "needs_attention",
-      reason: "blocked_by_cancelled_issue",
-      leafIssue: { id: cancelledLeafId, identifier: "PBLX-2" },
-    });
+    // AGE-10350: a cancelled blocker is resolved, so it is never the leaf of a blocked-inbox finding.
+    expect(parent?.blockedInboxAttention?.reason).not.toBe("blocked_by_cancelled_issue");
+    expect(parent?.blockedInboxAttention?.leafIssue?.id).not.toBe(cancelledLeafId);
   });
 
   it("does not treat an expired scheduled retry as actively covered work", async () => {
@@ -799,7 +862,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     await expect(svc.count(companyId, { attention: "blocked" })).resolves.toBe(1);
   });
 
-  it("surfaces cancelled-blocker attention on an assigned todo source", async () => {
+  it("does not surface a cancelled dependency as blocked attention on a todo source (AGE-10350)", async () => {
     const { companyId, agentId } = await createCompany("BICX");
     const sourceId = await insertIssue({
       companyId,
@@ -820,14 +883,8 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     const rows = await svc.list(companyId, { attention: "blocked" });
     const source = rows.find((issue) => issue.id === sourceId);
 
-    expect(source?.blockedInboxAttention).toMatchObject({
-      kind: "blocked",
-      state: "needs_attention",
-      reason: "blocked_by_cancelled_issue",
-      owner: { type: "agent", agentId },
-      action: { label: "Replace blocker" },
-      leafIssue: { id: blockerId, identifier: "BICX-2" },
-    });
+    // AGE-10350: the cancelled dependency is resolved; the todo source is not blocked.
+    expect(source).toBeUndefined();
   });
 
   it("redacts external wait details from blocked inbox payloads and search", async () => {

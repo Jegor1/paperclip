@@ -269,7 +269,14 @@ describe("issue dependency wakeups in issue routes", () => {
         "agent-2",
         expect.objectContaining({
           reason: "issue_blockers_resolved",
-          payload: expect.objectContaining({ issueId: "issue-2", resolvedBlockerIssueId: "issue-1" }),
+          payload: expect.objectContaining({
+            issueId: "issue-2",
+            resolvedBlockerIssueId: "issue-1",
+            // AGE-10350: the wake says the blocker was cancelled, not completed.
+            resolvedBlockerOutcome: "cancelled",
+            mutation: "blocker_cancelled",
+          }),
+          contextSnapshot: expect.objectContaining({ resolvedBlockerOutcome: "cancelled" }),
         }),
       );
     });
