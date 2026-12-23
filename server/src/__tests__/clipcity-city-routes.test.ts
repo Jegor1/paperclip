@@ -125,6 +125,26 @@ describe("clipcity /city and /tiles (T027)", () => {
     expect(validateLayout(layoutFromPayload(after))).toEqual([]);
   });
 
+  it("reports the entities left without a lot when the city is full, and stops retrying the write", async () => {
+    await addAgents(1, "seed");
+    const before = (await city()).body;
+    expect(before.unplaced).toEqual([]);
+    await addAgents(100, "crowd");
+    const full = (await city()).body;
+    expect(full.unplaced.length).toBeGreaterThan(0);
+    expect(full.objects.length - before.objects.length + full.unplaced.length).toBe(100);
+    for (const o of before.objects) expect(full.objects).toContainEqual(o);
+    expect(validateLayout(layoutFromPayload(full))).toEqual([]);
+    const placed = new Set(full.objects.map((o: { entityId: string }) => o.entityId));
+    for (const u of full.unplaced) expect(placed.has(u.entityId)).toBe(false);
+    // a later call with the same inventory writes nothing: same version, same list of entities left out
+    const again = (await city()).body;
+    expect(again.layoutVersion).toBe(full.layoutVersion);
+    expect(again.unplaced).toEqual(full.unplaced);
+    const [row] = await db.select({ v: clipcityCities.layoutVersion, u: clipcityCities.updatedAt }).from(clipcityCities).where(eq(clipcityCities.companyId, companyId));
+    expect(row!.v).toBe(full.layoutVersion);
+  });
+
   it("serves a 16×16 tile with only the objects and roads that touch it", async () => {
     await addAgents(6, "a");
     const full = (await city()).body;

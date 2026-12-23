@@ -65,6 +65,11 @@ export interface CityPayload {
   roads: RoadPayload[];
   containerLinks: { fromObjectId: string; toObjectId: string; reason: string }[];
   layoutVersion: number;
+  /**
+   * Entities in the inventory that found no free lot: the grid is full. They are not saved, the buildings already
+   * in the DB never move, and the next calls with the same inventory write nothing until the grid can grow.
+   */
+  unplaced: { entityType: string; entityId: string; kind: string }[];
 }
 
 export interface TilePayload {
@@ -211,6 +216,7 @@ export function clipcityService(db: Db, options: ClipcityServiceOptions = {}) {
       roads,
       containerLinks: links,
       layoutVersion: city.layoutVersion,
+      unplaced: [],
     };
   }
 
@@ -260,9 +266,13 @@ export function clipcityService(db: Db, options: ClipcityServiceOptions = {}) {
   }
 
   /** FR-015: new entities take a free lot near their zone; the buildings already in the DB never move. */
-  async function extend(tx: Tx, companyId: string, current: CityPayload, fresh: EntityInput[]) {
-    const { layout, added } = addNewEntities(layoutFromPayload(current), fresh);
-    if (added.length === 0) return;
+  const unplacedRefs = (list: readonly EntityInput[]): CityPayload["unplaced"] =>
+    list.map((e) => ({ entityType: e.entityType, entityId: e.entityId, kind: e.kind }));
+
+  /** Returns the entities that found no lot (city full): they are reported, never saved. */
+  async function extend(tx: Tx, companyId: string, current: CityPayload, fresh: EntityInput[]): Promise<EntityInput[]> {
+    const { layout, added, unplaced } = addNewEntities(layoutFromPayload(current), fresh);
+    if (added.length === 0) return unplaced;
     const cityId = current.city.id;
     await tx.insert(clipcityObjects).values(added.map(objectRow(companyId, cityId)));
     const known = new Set(current.roads.map((r) => `${r.fromCol},${r.fromRow},${r.toCol},${r.toRow}`));
@@ -272,22 +282,30 @@ export function clipcityService(db: Db, options: ClipcityServiceOptions = {}) {
       .update(clipcityCities)
       .set({ layoutVersion: sql`${clipcityCities.layoutVersion} + 1`, gridCols: Math.max(layout.gridCols, current.city.gridCols), gridRows: Math.max(layout.gridRows, current.city.gridRows), updatedAt: new Date() })
       .where(eq(clipcityCities.id, cityId));
+    return unplaced;
   }
 
   /** GET /city: generates and saves the city the first time (idempotent under concurrent calls), then reads it. */
   async function getOrCreateCity(companyId: string): Promise<CityPayload> {
     const existing = await load(db, companyId);
-    if (existing && (await missing(db, existing.city.id, await inventory(db, companyId))).length === 0) return existing;
+    if (existing) {
+      const fresh = await missing(db, existing.city.id, await inventory(db, companyId));
+      if (fresh.length === 0) return existing;
+      // city full: nothing would be written, so no transaction and no lock on every call
+      const { added, unplaced } = addNewEntities(layoutFromPayload(existing), fresh);
+      if (added.length === 0) return { ...existing, unplaced: unplacedRefs(unplaced) };
+    }
     return db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${citySeed(companyId)}, 0))`);
       const entities = await inventory(tx, companyId);
       const current = await load(tx, companyId);
+      let unplaced: EntityInput[] = [];
       if (!current) await create(tx, companyId, entities);
       else {
         const fresh = await missing(tx, current.city.id, entities);
-        if (fresh.length) await extend(tx, companyId, current, fresh);
+        if (fresh.length) unplaced = await extend(tx, companyId, current, fresh);
       }
-      return (await load(tx, companyId))!;
+      return { ...(await load(tx, companyId))!, unplaced: unplacedRefs(unplaced) };
     });
   }
 
