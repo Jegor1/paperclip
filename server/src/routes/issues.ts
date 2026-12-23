@@ -116,6 +116,7 @@ import {
   restoreIssueDocumentRevisionSchema,
   respondIssueThreadInteractionSchema,
   stalledReviewDecisionSchema,
+  rerouteEscalatedReviewSchema,
   submitIssueThreadInteractionVerdictsSchema,
   updateIssueWorkProductSchema,
   updateDocumentAnnotationThreadSchema,
@@ -308,6 +309,7 @@ import {
   projectReadSqlCondition,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
+import { reviewEscalationRerouteService } from "../services/review-escalation-reroute.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
@@ -3452,6 +3454,11 @@ export function issueRoutes(
       agentId: string,
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
     ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
+    /** wake of the target of a rerouted escalated review (AGE-9024); replaced in tests */
+    reviewEscalationRerouteEnqueueWakeup?: (
+      agentId: string,
+      options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
+    ) => ReturnType<ReturnType<typeof heartbeatService>["wakeup"]>;
     /** risveglio dell'approvatore di una richiesta di verifica (AGE-6371); nei test si sostituisce */
     verificationApproverWakeup?: (
       agentId: string,
@@ -3509,6 +3516,8 @@ export function issueRoutes(
     opts.stalledReviewDecisionEnqueueWakeup ?? heartbeat.wakeup;
   const enqueueRecoveryActionWakeup =
     opts.recoveryActionEnqueueWakeup ?? heartbeat.wakeup;
+  const enqueueReviewEscalationRerouteWakeup =
+    opts.reviewEscalationRerouteEnqueueWakeup ?? heartbeat.wakeup;
   const feedback = feedbackService(db);
   const companiesSvc = companyService(db);
   let searchSvc = opts.searchService ?? null;
@@ -13538,6 +13547,71 @@ export function issueRoutes(
     },
   );
 
+  // Reroute a review escalated to a human after maxReviewRounds back to a
+  // configured agent reviewer of the same stage (AGE-9024, verdict AGE-9008).
+  // Authorization, preconditions and audit live in the service transaction;
+  // the generic PATCH keeps rejecting this move during the escalated hold.
+  router.post(
+    "/issues/:id/review-escalation/reroute",
+    validate(rerouteEscalatedReviewSchema),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const issue = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
+      if (!issue) return;
+      const actor = getActorInfo(req);
+      const result = await reviewEscalationRerouteService(db).reroute({
+        issueId: issue.id,
+        companyId: issue.companyId,
+        targetAgentId: req.body.targetAgentId,
+        reason: req.body.reason,
+        expectedStatusVersion: req.body.expectedStatusVersion,
+        idempotencyKey: req.body.idempotencyKey,
+        actor: actor.actorType === "agent"
+          ? { type: "agent", agentId: actor.actorId, runId: actor.runId }
+          : { type: "board", userId: actor.actorId, localImplicit: actor.actorSource === "local_implicit", runId: actor.runId },
+      });
+
+      if (result.comment) {
+        try {
+          await issueReferencesSvc.syncComment(result.comment.id);
+          await externalObjectsSvc.syncCommentSafely(result.comment.id);
+        } catch (err) {
+          logger.warn({ err, issueId: result.issue.id, commentId: result.comment.id }, "failed to sync review reroute comment");
+        }
+      }
+
+      // Wake only the new reviewer, after commit. A replay does not wake again.
+      let wakeQueued = false;
+      if (!result.replayed && result.issue.assigneeAgentId) {
+        try {
+          await enqueueReviewEscalationRerouteWakeup(result.issue.assigneeAgentId, {
+            source: "assignment",
+            triggerDetail: "system",
+            reason: "issue_assigned",
+            idempotencyKey: `review-escalation-reroute:${result.issue.id}:${req.body.idempotencyKey}`,
+            requestedByActorType: actor.actorType,
+            requestedByActorId: actor.actorId,
+            payload: {
+              issueId: result.issue.id,
+              mutation: "review_escalation_rerouted",
+              ...(result.comment ? { wakeCommentId: result.comment.id } : {}),
+            },
+            contextSnapshot: {
+              issueId: result.issue.id,
+              source: "issue.review_escalation_reroute",
+              ...(result.comment ? { wakeCommentId: result.comment.id } : {}),
+            },
+          });
+          wakeQueued = true;
+        } catch (err) {
+          logger.warn({ err, issueId: result.issue.id }, "failed to wake rerouted reviewer");
+        }
+      }
+
+      res.json({ issue: result.issue, commentId: result.comment?.id ?? null, replayed: result.replayed, wakeQueued });
+    },
+  );
+
   router.post(
     "/issues/:id/stalled-review-decision",
     validate(stalledReviewDecisionSchema),
@@ -15612,6 +15686,7 @@ export function issueRoutes(
           blockedTransitionAt?: Date | string | null;
           source: string;
           mutation: string;
+          resolvedBlockerOutcome?: "done" | "cancelled";
         }) => {
           const idempotencyKey = buildIssueBlockersResolvedWakeStateKey({
             dependentIssueId: input.dependentIssueId,
@@ -15642,6 +15717,9 @@ export function issueRoutes(
               resolvedBlockerIssueId: input.resolvedBlockerIssueId,
               blockerIssueIds: input.blockerIssueIds,
               mutation: input.mutation,
+              ...(input.resolvedBlockerOutcome
+                ? { resolvedBlockerOutcome: input.resolvedBlockerOutcome }
+                : {}),
             },
             idempotencyKey,
             requestedByActorType: actor.actorType,
@@ -15653,6 +15731,9 @@ export function issueRoutes(
               source: input.source,
               resolvedBlockerIssueId: input.resolvedBlockerIssueId,
               blockerIssueIds: input.blockerIssueIds,
+              ...(input.resolvedBlockerOutcome
+                ? { resolvedBlockerOutcome: input.resolvedBlockerOutcome }
+                : {}),
             },
           });
         };
@@ -15814,9 +15895,16 @@ export function issueRoutes(
 
         const becameDone =
           existing.status !== "done" && issue.status === "done";
-        if (becameDone) {
+        // AGE-10241: a cancelled blocker is resolved too.
+        const becameBlockerResolved =
+          becameDone ||
+          (existing.status !== "cancelled" && issue.status === "cancelled");
+        if (becameBlockerResolved) {
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
           for (const dependent of dependents) {
+            if (dependent.status === "blocked") {
+              await svc.update(dependent.id, { status: "todo" });
+            }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
               dependentIssueId: dependent.id,
@@ -15824,7 +15912,11 @@ export function issueRoutes(
               blockerIssueIds: dependent.blockerIssueIds,
               blockedTransitionAt: dependent.blockedTransitionAt,
               source: "issue.blockers_resolved",
-              mutation: "blocker_done",
+              // AGE-10350: tell the assignee whether the blocker was done or cancelled.
+              mutation:
+                issue.status === "cancelled" ? "blocker_cancelled" : "blocker_done",
+              resolvedBlockerOutcome:
+                issue.status === "cancelled" ? "cancelled" : "done",
             });
           }
         }
@@ -19220,6 +19312,7 @@ export function issueRoutes(
           resolvedBlockerIssueId: string;
           blockerIssueIds: string[];
           blockedTransitionAt?: Date | string | null;
+          resolvedBlockerOutcome?: "done" | "cancelled";
         }) => {
           const idempotencyKey = buildIssueBlockersResolvedWakeStateKey({
             dependentIssueId: input.dependentIssueId,
@@ -19250,6 +19343,9 @@ export function issueRoutes(
               resolvedBlockerIssueId: input.resolvedBlockerIssueId,
               blockerIssueIds: input.blockerIssueIds,
               mutation: "comment",
+              ...(input.resolvedBlockerOutcome
+                ? { resolvedBlockerOutcome: input.resolvedBlockerOutcome }
+                : {}),
             },
             idempotencyKey,
             requestedByActorType: actor.actorType,
@@ -19261,6 +19357,9 @@ export function issueRoutes(
               source: "issue.blockers_resolved",
               resolvedBlockerIssueId: input.resolvedBlockerIssueId,
               blockerIssueIds: input.blockerIssueIds,
+              ...(input.resolvedBlockerOutcome
+                ? { resolvedBlockerOutcome: input.resolvedBlockerOutcome }
+                : {}),
             },
           });
         };
@@ -19386,17 +19485,27 @@ export function issueRoutes(
         const becameDone =
           issueBeforeCommentDecision.status !== "done" &&
           currentIssue.status === "done";
-        if (becameDone) {
+        // AGE-10241: a cancelled blocker is resolved too.
+        const becameBlockerResolved =
+          becameDone ||
+          (issueBeforeCommentDecision.status !== "cancelled" &&
+            currentIssue.status === "cancelled");
+        if (becameBlockerResolved) {
           const dependents = await svc.listWakeableBlockedDependents(
             currentIssue.id,
           );
           for (const dependent of dependents) {
+            if (dependent.status === "blocked") {
+              await svc.update(dependent.id, { status: "todo" });
+            }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
               dependentIssueId: dependent.id,
               resolvedBlockerIssueId: currentIssue.id,
               blockerIssueIds: dependent.blockerIssueIds,
               blockedTransitionAt: dependent.blockedTransitionAt,
+              resolvedBlockerOutcome:
+                currentIssue.status === "cancelled" ? "cancelled" : "done",
             });
           }
         }

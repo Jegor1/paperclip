@@ -2662,9 +2662,11 @@ export async function listIssueDependencyReadinessMap(
       readinessMap.get(row.issueId) ??
       createIssueDependencyReadiness(row.issueId);
     current.blockerIssueIds.push(row.blockerIssueId);
-    // Only done blockers resolve dependents; cancelled blockers stay unresolved
-    // until an operator removes or replaces the blocker relationship explicitly.
-    if (row.blockerStatus !== "done") {
+    // Both terminal outcomes close the blocker (AGE-10241): a cancelled blocker
+    // no longer keeps the dependent blocked, otherwise the chain stays stuck forever.
+    if (row.blockerStatus === "cancelled") {
+      current.allBlockersDone = false;
+    } else if (row.blockerStatus !== "done") {
       current.unresolvedBlockerIssueIds.push(row.blockerIssueId);
       current.unresolvedBlockerCount += 1;
       current.allBlockersDone = false;
@@ -4311,8 +4313,9 @@ async function listIssueBlockerAttentionMap(
     }
     const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
+      // AGE-10350: a cancelled blocker is resolved like a done one (AGE-10241).
       return (
-        blocker?.status !== "done" ||
+        (blocker?.status !== "done" && blocker?.status !== "cancelled") ||
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
@@ -4456,8 +4459,9 @@ async function listIssueBlockerAttentionMap(
 
     const downstream = (edgesByIssueId.get(node.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
+      // AGE-10350: a cancelled blocker is resolved like a done one (AGE-10241).
       return (
-        blocker?.status !== "done" ||
+        (blocker?.status !== "done" && blocker?.status !== "cancelled") ||
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
@@ -4481,8 +4485,9 @@ async function listIssueBlockerAttentionMap(
   for (const root of roots) {
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
+      // AGE-10350: a cancelled blocker is resolved like a done one (AGE-10241).
       return (
-        blocker?.status !== "done" ||
+        (blocker?.status !== "done" && blocker?.status !== "cancelled") ||
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
@@ -9431,6 +9436,7 @@ export function issueService(db: Db) {
         .map(({ candidate, readiness }) => ({
           id: candidate.id,
           assigneeAgentId: candidate.assigneeAgentId!,
+          status: candidate.status,
           blockerIssueIds: readiness.blockerIssueIds,
           blockedTransitionAt: candidate.blockedTransitionAt,
         }));

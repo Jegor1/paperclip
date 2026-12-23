@@ -7481,10 +7481,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     );
   });
 
-  it("treats a cancelled blocker as a durable wait, like wake admission does", async () => {
-    // Wake admission keeps a dependent closed until every blocker is done; a
-    // cancelled blocker stays unresolved. Recovery used to ignore it, scheduled
-    // a repair, saw admission reject it and repeated that every pass (AGE-2676).
+  it("does not treat a cancelled blocker as a durable wait, like wake admission (AGE-10241)", async () => {
+    // A cancelled blocker is resolved for wake admission (AGE-10241), so
+    // recovery must not see it as a durable wait either.
     const { companyId, issueId } = await seedStrandedIssueFixture({
       status: "todo",
       runStatus: "succeeded",
@@ -7534,13 +7533,10 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       type: "blocks",
     });
     const withCancelled = await collectDispositionRepairSourceState(db, { issue: sourceIssue });
-    expect(withCancelled).toMatchObject({
-      hasDurableWaitingPath: true,
-      durablePathReason: "blocker",
-    });
-    expect(withCancelled.dependencyIssueIds).toEqual([cancelledBlockerId]);
+    expect(withCancelled.hasDurableWaitingPath).toBe(false);
+    expect(withCancelled.dependencyIssueIds).toEqual([]);
     const admission = await issueService(db).listDependencyReadiness(companyId, [issueId]);
-    expect(admission.get(issueId)?.unresolvedBlockerIssueIds).toEqual([cancelledBlockerId]);
+    expect(admission.get(issueId)?.unresolvedBlockerIssueIds).toEqual([]);
   });
 
   it("folds a persisted disposition-repair action when a current typed wait appears", async () => {

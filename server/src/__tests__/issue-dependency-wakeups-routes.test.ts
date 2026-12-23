@@ -68,6 +68,7 @@ vi.mock("../services/index.js", () => ({
   heartbeatService: () => ({
     wakeup: mockWakeup,
     reportRunActivity: vi.fn(async () => undefined),
+    getActiveRunForAgent: vi.fn(async () => null),
   }),
   getIssueContinuationSummaryDocument: vi.fn(async () => null),
   instanceSettingsService: () => ({
@@ -127,6 +128,7 @@ async function createApp() {
   const emptyRows: unknown[] = [];
   const whereResult = {
     limit: vi.fn(async () => emptyRows),
+    orderBy: vi.fn(async () => emptyRows),
     then: async (resolve: (rows: unknown[]) => unknown) => resolve(emptyRows),
   };
   const query: Record<string, unknown> = {};
@@ -246,6 +248,39 @@ describe("issue dependency wakeups in issue routes", () => {
         }),
       );
     });
+  });
+
+  it("cancelling the final blocker moves the blocked dependent to todo and wakes it (AGE-10241)", async () => {
+    mockIssueService.getById.mockResolvedValue(issueRecord({ id: "issue-1", status: "in_progress" }));
+    mockIssueService.update.mockResolvedValue(issueRecord({ id: "issue-1", status: "cancelled" }));
+    mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
+      {
+        id: "issue-2",
+        assigneeAgentId: "agent-2",
+        status: "blocked",
+        blockerIssueIds: ["issue-1", "issue-3"],
+      },
+    ]);
+
+    const res = await request(await createApp()).patch("/api/issues/issue-1").send({ status: "cancelled" });
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(mockWakeup).toHaveBeenCalledWith(
+        "agent-2",
+        expect.objectContaining({
+          reason: "issue_blockers_resolved",
+          payload: expect.objectContaining({
+            issueId: "issue-2",
+            resolvedBlockerIssueId: "issue-1",
+            // AGE-10350: the wake says the blocker was cancelled, not completed.
+            resolvedBlockerOutcome: "cancelled",
+            mutation: "blocker_cancelled",
+          }),
+          contextSnapshot: expect.objectContaining({ resolvedBlockerOutcome: "cancelled" }),
+        }),
+      );
+    });
+    expect(mockIssueService.update).toHaveBeenCalledWith("issue-2", { status: "todo" });
   });
 
   it("wakes an assigned blocked issue when blockers are applied after the blocker is already done", async () => {

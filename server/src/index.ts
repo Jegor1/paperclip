@@ -1677,8 +1677,9 @@ async function startServerWithDatabaseTeardown(
           logger.warn({ ...swept }, "startup stale-lock sweeper cleared issue locks");
         }
       })().catch((err) => {
+        // Periodic recovery retries this work; a failure here must not keep
+        // the whole server down.
         logger.error({ err }, "startup heartbeat recovery failed");
-        throw err;
       });
       trackHeartbeatSchedulerWork(startupHeartbeatRecovery);
       await startupHeartbeatRecovery;

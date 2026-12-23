@@ -5077,6 +5077,31 @@ describeEmbeddedPostgres("issueService blockers and dependency wake readiness", 
     });
   });
 
+  it("treats a cancelled blocker as resolved and lists its blocked dependent as wakeable (AGE-10241)", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    const blockerId = randomUUID();
+    const doneId = randomUUID();
+    const dependentId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "A", role: "engineer", status: "active", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} } as never);
+    await db.insert(issues).values([
+      { id: blockerId, companyId, title: "Cancelled blocker", status: "cancelled", priority: "medium" },
+      { id: doneId, companyId, title: "Done blocker", status: "done", priority: "medium" },
+      { id: dependentId, companyId, title: "Dependent", status: "blocked", priority: "medium", assigneeAgentId: agentId },
+    ]);
+    await svc.update(dependentId, { blockedByIssueIds: [blockerId, doneId] });
+
+    await expect(svc.getDependencyReadiness(dependentId)).resolves.toMatchObject({
+      unresolvedBlockerCount: 0,
+      isDependencyReady: true,
+    });
+    const dependents = await svc.listWakeableBlockedDependents(blockerId);
+    expect(dependents.map((d) => ({ id: d.id, status: d.status }))).toEqual([
+      { id: dependentId, status: "blocked" },
+    ]);
+  });
+
   it("unblocks a source issue when a liveness escalation recovery issue is marked done", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({
