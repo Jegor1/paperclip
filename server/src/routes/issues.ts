@@ -7080,7 +7080,12 @@ export function issueRoutes(
     activeRecoveryAction: Awaited<
       ReturnType<typeof recoveryActionsSvc.getActiveForIssue>
     >,
-    input: { source: "issue_update" | "recovery_action_resolution"; reassignmentTargetAgentId?: string | null },
+    input: {
+      source: "issue_update" | "recovery_action_resolution";
+      reassignmentTargetAgentId?: string | null;
+      /** PATCH that only releases the source (status todo or new blockers): see AGE-10652. */
+      releasesSource?: boolean;
+    },
   ) {
     if (req.actor.type !== "agent") return true;
     if (!activeRecoveryAction) return true;
@@ -7101,6 +7106,28 @@ export function issueRoutes(
       return true;
     }
     if (activeRecoveryAction.ownerAgentId === actorAgentId) return true;
+    if (activeRecoveryAction.returnOwnerAgentId === actorAgentId) return true;
+    // AGE-10652: a board-parked deliberate-wait repair must not freeze the task for the people who run it
+    // (assignee, its managers, the unblocker agent) when the PATCH only releases it.
+    if (
+      input.source === "issue_update" &&
+      input.releasesSource &&
+      activeRecoveryAction.kind === "deliberate_wait_without_target" &&
+      activeRecoveryAction.ownerType === "board"
+    ) {
+      if (
+        activeRecoveryAction.returnOwnerAgentId &&
+        (await hasActiveCheckoutManagementOverride(
+          actorAgentId,
+          issue.companyId,
+          activeRecoveryAction.returnOwnerAgentId,
+        ))
+      ) {
+        return true;
+      }
+      const actorAgent = await agentsSvc.getById(actorAgentId);
+      if (actorAgent?.companyId === issue.companyId && actorAgent.name === "Sbloccatore") return true;
+    }
     if (input.source === "issue_update" && issue.assigneeUserId == null &&
         input.reassignmentTargetAgentId && input.reassignmentTargetAgentId !== issue.assigneeAgentId) {
       const decision = await access.decide({ actor: req.actor, action: "tasks:break_delegation_cycle",
@@ -14052,6 +14079,8 @@ export function issueRoutes(
               existing.id,
             )
           : null;
+      // AGE-10652: recovery authority already vetted a release of a board-parked deliberate wait.
+      let deliberateWaitReleaseAuthorized = false;
       if (recoveryRelevantSourceMutationRequested) {
         const delegatedReassignmentTarget = normalizedAssigneeAgentId !== undefined &&
           req.body.status === undefined && req.body.assigneeUserId === undefined &&
@@ -14062,8 +14091,23 @@ export function issueRoutes(
           req,
           existing,
           activeRecoveryActionBeforeUpdate,
-          { source: "issue_update", reassignmentTargetAgentId: delegatedReassignmentTarget },
+          {
+            source: "issue_update",
+            reassignmentTargetAgentId: delegatedReassignmentTarget,
+            releasesSource:
+              (req.body.status === "todo" || explicitMoveToTodoRequested ||
+                (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0)) &&
+              normalizedAssigneeAgentId === undefined &&
+              req.body.assigneeUserId === undefined,
+          },
         );
+        deliberateWaitReleaseAuthorized =
+          activeRecoveryActionBeforeUpdate?.kind === "deliberate_wait_without_target" &&
+          activeRecoveryActionBeforeUpdate.ownerType === "board" &&
+          normalizedAssigneeAgentId === undefined &&
+          req.body.assigneeUserId === undefined &&
+          (req.body.status === "todo" || explicitMoveToTodoRequested ||
+            (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0));
         const recoveryRestrictedSourceMutationRequested =
           activeRecoveryActionBeforeUpdate != null &&
           (updateFields.status === "done" ||
@@ -14080,6 +14124,7 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
+        !deliberateWaitReleaseAuthorized &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing))
       ) {
         return;
