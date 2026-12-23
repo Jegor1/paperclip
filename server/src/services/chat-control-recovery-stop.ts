@@ -281,7 +281,10 @@ export async function readChatControlRecoveryStop(
             wake.reason ?? "",
           ));
       if (!automatic) return { kind: "clear" };
-      if (!id(run.retryOfRunId)) return { kind: "unresolved" };
+      // AGE-10829/AGE-10833: an automatic continuation wake without retryOfRunId
+      // has no ancestor run to verify, so it is new work: treat it as clear
+      // instead of unresolved, which previously left the run queued forever.
+      if (!id(run.retryOfRunId)) return { kind: "clear" };
       runId = run.retryOfRunId;
       continue;
     }
