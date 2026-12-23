@@ -12,11 +12,10 @@ import {
 import {
   BUILD_GAP,
   addNewEntities,
-  blocksFromCols,
-  cityStructure,
   generateCity,
   inventoryFromPaperclip,
   objectId,
+  structureFromRoads,
   type BuildInput,
   type CityLayout,
   type CityObject,
@@ -122,16 +121,20 @@ export const citySeed = (companyId: string) => `clipcity:${companyId}`;
 const stableId = (o: Pick<CityObjectPayload, "entityType" | "entityId" | "id">) =>
   o.entityId === null ? `none:${o.id}` : `${o.entityType}:${o.entityId}`;
 
+function terrainOf(p: Pick<CityPayload, "city" | "roads">) {
+  try {
+    return structureFromRoads(p.roads.map((r) => ({ ...r, kind: r.kind as RoadKind })));
+  } catch {
+    throw new Error(`stored city ${p.city.id} has an invalid road grid`);
+  }
+}
+
 /**
- * Rebuilds the generator's view of a stored city: the terrain comes back from (seed, blocks), the blocks from the
- * width of the road grid (gate roads excluded), the buildings from their rows.
+ * Rebuilds the generator's view of a stored city: the terrain (lines, blocks, river) comes back from the stored
+ * roads, gate roads excluded, so it still holds after the city has grown (FR-015a); the buildings from their rows.
  */
 export function layoutFromPayload(p: Pick<CityPayload, "city" | "objects" | "roads">): CityLayout {
-  const cityRoads = p.roads.filter((r) => r.kind !== "gate_road");
-  const cityCols = Math.max(...cityRoads.map((r) => Math.max(r.fromCol, r.toCol))) + 1;
-  const blocks = blocksFromCols(cityCols);
-  if (!Number.isInteger(blocks) || blocks < 1) throw new Error(`stored city ${p.city.id} has an invalid road grid`);
-  const s = cityStructure(p.city.seed, blocks);
+  const s = terrainOf(p);
   const objects: CityObject[] = p.objects.map((o) => ({
     id: stableId(o),
     kind: o.kind as ObjectKind,

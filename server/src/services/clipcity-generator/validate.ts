@@ -1,4 +1,4 @@
-// Vendored from Jegor1/clipcity packages/generator/src/validate.ts @ 7f2e67e. Do not edit here: change it in clipcity and copy it again.
+// Vendored from Jegor1/clipcity packages/generator/src/validate.ts @ 7b41c7c. Do not edit here: change it in clipcity and copy it again.
 import { isRoadNetworkConnected, roadCells } from "./roads.js";
 import type { CityLayout, CityObject } from "./types.js";
 

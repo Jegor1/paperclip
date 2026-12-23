@@ -1,4 +1,4 @@
-// Vendored from Jegor1/clipcity packages/generator/src/build-area.ts @ 7f2e67e. Do not edit here: change it in clipcity and copy it again.
+// Vendored from Jegor1/clipcity packages/generator/src/build-area.ts @ 7b41c7c. Do not edit here: change it in clipcity and copy it again.
 /**
  * Build area (FR-019): a fenced yard east of the city, with a road from the city ring to its gate. Its surface is
  * proportional to the build disk; every Docker container is a square lot proportional to its size, packed in
