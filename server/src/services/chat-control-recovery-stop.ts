@@ -281,7 +281,9 @@ export async function readChatControlRecoveryStop(
             wake.reason ?? "",
           ));
       if (!automatic) return { kind: "clear" };
-      if (!id(run.retryOfRunId)) return { kind: "unresolved" };
+      // A system continuation with no retry_of is the root of its chain: there
+      // is no earlier run and no chat action to carry authority from.
+      if (!id(run.retryOfRunId)) return { kind: "clear" };
       runId = run.retryOfRunId;
       continue;
     }
