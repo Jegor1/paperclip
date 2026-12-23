@@ -1404,7 +1404,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     // AGE-8770: the reset time (12:00 AM UTC the day after) already passed, so
     // the sweep also offers the resume wake; the mock declines it.
     expect(enqueueWakeup).toHaveBeenCalledTimes(1);
-    expect(enqueueWakeup.mock.calls[0]?.[1]).toMatchObject({ reason: "provider_quota_recovery" });
+    expect((enqueueWakeup.mock.calls[0] as unknown[] | undefined)?.[1]).toMatchObject({ reason: "provider_quota_recovery" });
 
     const secondResult = await recovery.reconcileStrandedAssignedIssues();
     expect(secondResult).toMatchObject({ providerQuotaMonitored: 0, skipped: 1 });
@@ -1475,7 +1475,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(updatedRun?.errorCode).toBe("adapter_failed");
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
     expect(enqueueWakeup).toHaveBeenCalledTimes(1);
-    expect(enqueueWakeup.mock.calls[0]?.[1]).toMatchObject({ reason: "provider_quota_recovery" });
+    expect((enqueueWakeup.mock.calls[0] as unknown[] | undefined)?.[1]).toMatchObject({ reason: "provider_quota_recovery" });
   });
 
   it("does not create takeover recovery when a quota monitor cannot be scheduled", async () => {

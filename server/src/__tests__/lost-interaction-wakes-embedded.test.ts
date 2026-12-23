@@ -64,7 +64,7 @@ d("reconcileLostInteractionWakes con DB reale", () => {
     }
     const wake = vi.fn(async () => undefined);
     await reconcileLostInteractionWakes(db, wake);
-    const woken = wake.mock.calls.map((c) => (c[0] as { issueId: string }).issueId);
+    const woken = wake.mock.calls.map((c) => ((c as unknown[])[0] as { issueId: string }).issueId);
     for (const id of late) expect(woken).toContain(id);
   }, 60_000);
 });

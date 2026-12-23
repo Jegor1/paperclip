@@ -5271,7 +5271,7 @@ export function issueThreadInteractionService(
       });
       if (!updated) return null;
       const expired = hydrateInteraction(updated);
-      await touchIssue(db, expired.issueId);
+      await touchIssue(db, expired.issueId, expired.companyId);
       await emitResolvedInteractionsTelemetry(db, [expired]);
       return expired;
     },

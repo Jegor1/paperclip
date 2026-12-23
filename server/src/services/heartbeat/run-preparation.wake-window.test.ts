@@ -97,6 +97,7 @@ function comment(id: string, body: string, createdAt: string): WakeComment {
     deletedByUserId: null,
     deletedByRunId: null,
     sourceTrust: null,
+    createdByRunId: null,
     createdAt: new Date(createdAt),
   };
 }

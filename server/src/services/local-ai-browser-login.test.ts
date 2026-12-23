@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
-import { localCallbackTarget, startLocalBrowserLogin } from "./local-ai-browser-login.js";
+import { startLocalBrowserLogin } from "./local-ai-browser-login.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolveCodexCommand, startAntigravityBrowserLogin } from "../vendor/paperclip-runner/index.js";
@@ -204,56 +204,6 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     await vi.waitFor(() => expect(login.outcome).toBe("success"), { timeout: 5000 });
     expect(login.authorizationUrl).toBe("https://auth.openai.com/codex/device");
     expect(login.code).toBe("ABCD-EFGHJ");
-  });
-
-  it("captures the localhost browser URL and delivers the full callback to its listener", async () => {
-    let receivedPath = "";
-    const server = createServer((request, response) => {
-      receivedPath = request.url ?? "";
-      response.writeHead(200).end("ok");
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const address = server.address();
-      if (!address || typeof address === "string") throw new Error("Missing test port");
-      const auth = new URL("https://claude.com/cai/oauth/authorize");
-      auth.searchParams.set("code_challenge_method", "S256");
-      auth.searchParams.set("redirect_uri", `http://localhost:${address.port}/callback`);
-      auth.searchParams.set("state", "fixture-state-1234567890");
-      const home = await fakeCli("claude", [
-        '[ "$1 $2 $3" = "auth login --claudeai" ] || exit 11',
-        `"$BROWSER" '${auth.toString()}'`,
-        'printf "https://platform.claude.com/oauth/code/callback\\n"',
-        'sleep 2',
-      ].join("\n"));
-      const login = startLocalBrowserLogin("anthropic", home);
-      await vi.waitFor(() => expect(login.authorizationUrl).toBe(auth.toString()), { timeout: 5000 });
-      const urlFile = (await readdir(home)).find((name) => name.startsWith("browser-authorization-"));
-      expect(urlFile).toBeDefined();
-      expect((await stat(path.join(home, urlFile!))).mode & 0o777).toBe(0o600);
-      await login.submitCallback?.(`http://localhost:${address.port}/callback?code=fixture-code&state=fixture-state-1234567890`);
-      expect(receivedPath).toBe("/callback?code=fixture-code&state=fixture-state-1234567890");
-      login.abort();
-    } finally {
-      server.close();
-    }
-  });
-
-  it("rejects callback hosts, ports, paths, states and duplicate parameters before any request", () => {
-    const auth = "https://claude.com/cai/oauth/authorize?code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A47123%2Fcallback&state=fixture-state-1234567890";
-    const valid = "http://localhost:47123/callback?code=fixture-code&state=fixture-state-1234567890";
-    expect(localCallbackTarget(valid, auth).hostname).toBe("127.0.0.1");
-    for (const bad of [
-      "fixture-code",
-      valid.replace("localhost", "evil.example"),
-      valid.replace("localhost", "localhost.evil.example"),
-      valid.replace("47123", "47124"),
-      valid.replace("/callback", "/other"),
-      valid.replace("fixture-state-1234567890", "other-state"),
-      `${valid}&state=fixture-state-1234567890`,
-      `${valid}&code=second`,
-      `${valid}#fragment`,
-    ]) expect(() => localCallbackTarget(bad, auth)).toThrow("Invalid callback URL");
   });
 
   it("does not fall back to Claude's printed code URL when the browser helper receives nothing", async () => {

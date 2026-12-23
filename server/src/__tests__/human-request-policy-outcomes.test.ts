@@ -128,7 +128,7 @@ describePostgres("human request policy and shared outcome (AGE-8349)", () => {
     const task = await agentIssue(agentA);
     const before = await companyCounts();
     const res = await request(boardApp()).post(`/api/issues/${task.id}/human-requests`).send({
-      addresseeUserId: boardUserId, action: "do_it", resources: ["x"], title: "Richiesta", prompt: "x", ...override,
+      addresseeUserId: boardUserId, action: "do_it", resources: ["x"], title: "Richiesta", ...override,
     });
     expect(res.status).toBe(422);
     expect(res.body.details).toMatchObject({ code: "human_request_not_for_jegor", category, destination });

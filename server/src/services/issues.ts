@@ -10477,7 +10477,7 @@ export function issueService(db: Db) {
                 issueData.executionWorkspaceSettings as Record<string, unknown>,
               )
             : null;
-      let child = await issueService(childDb).create(parent.companyId, {
+      const childInput = {
         ...issueData,
         createdByAgentId: issueData.createdByAgentId ?? actorAgentId,
         parentId: parent.id,
@@ -10509,37 +10509,74 @@ export function issueService(db: Db) {
             }
           : {}),
         skipExecutionWorkspaceInheritance: true,
-      });
+      };
+      const blocksParent = Boolean(blockParentUntilDone);
+      // AGE-8347: lock order matches create() and syncBlockedByIssueIds: the
+      // company row (issue counter) first, then the parent and its current
+      // blockers in one statement ordered by id, all before the child insert.
+      // Locking the parent first and its blockers B < P later (inside
+      // syncBlockedByIssueIds) deadlocks against a PATCH locking [B, P].
+      // A blocker added to the parent between the read and the lock is never
+      // locked afterwards (that inverts the id order): the savepoint rolls
+      // back, releasing its row locks, and the attempt starts over.
+      const createChildBlockingParent = async () => {
+        await childDb
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, parent.companyId))
+          .for("no key update");
+        const readParentBlockerIds = async (tx: Db) => (await tx
+          .select({ blockerIssueId: issueRelations.issueId })
+          .from(issueRelations)
+          .where(
+            and(
+              eq(issueRelations.companyId, parent.companyId),
+              eq(issueRelations.relatedIssueId, parent.id),
+              eq(issueRelations.type, "blocks"),
+            ),
+          )).map((row) => row.blockerIssueId);
+        const blockersChangedSignal = Symbol("age8347-blockers-changed");
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            return await childDb.transaction(async (savepointTx) => {
+              const tx = savepointTx as unknown as Db;
+              const lockedIssueIds = new Set([parent.id, ...await readParentBlockerIds(tx)]);
+              await tx.execute(
+                sql`SELECT ${issues.id} FROM ${issues}
+                    WHERE ${and(
+                      eq(issues.companyId, parent.companyId),
+                      inArray(issues.id, [...lockedIssueIds].sort()),
+                    )}
+                    ORDER BY ${issues.id}
+                    FOR UPDATE`,
+              );
+              // With the parent locked no other writer can change its blockers.
+              const lockedBlockerIds = await readParentBlockerIds(tx);
+              if (lockedBlockerIds.some((id) => !lockedIssueIds.has(id))) throw blockersChangedSignal;
+              await assertAgentInteraction(tx, { companyId: parent.companyId, actorAgentId: actorAgentId ?? issueData.createdByAgentId,
+                operation: "edit", issueId: parent.id, lock: true });
+              const created = await issueService(tx).create(parent.companyId, childInput);
+              await syncBlockedByIssueIds(
+                parent.id,
+                parent.companyId,
+                [...new Set([...lockedBlockerIds, created.id])],
+                { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
+                tx,
+              );
+              return created;
+            });
+          } catch (error) {
+            if (error === blockersChangedSignal && attempt < 5) continue;
+            if (error === blockersChangedSignal) throw conflict("Parent blockers kept changing; retry the request");
+            throw error;
+          }
+        }
+      };
+      let child = blocksParent
+        ? await createChildBlockingParent()
+        : await issueService(childDb).create(parent.companyId, childInput);
 
-      if (blockParentUntilDone) {
-        await childDb.transaction(async tx => {
-          await tx.select({ id: issues.id }).from(issues).where(and(
-            eq(issues.companyId, parent.companyId), eq(issues.id, parent.id))).for("update");
-          await assertAgentInteraction(tx, { companyId: parent.companyId, actorAgentId: actorAgentId ?? issueData.createdByAgentId,
-            operation: "edit", issueId: parent.id, lock: true });
-          const existingBlockers = await tx
-            .select({ blockerIssueId: issueRelations.issueId })
-            .from(issueRelations)
-            .where(
-              and(
-                eq(issueRelations.companyId, parent.companyId),
-                eq(issueRelations.relatedIssueId, parent.id),
-                eq(issueRelations.type, "blocks"),
-              ),
-            );
-          await syncBlockedByIssueIds(
-            parent.id,
-            parent.companyId,
-            [
-              ...new Set([
-                ...existingBlockers.map((row) => row.blockerIssueId),
-                child.id,
-              ]),
-            ],
-            { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
-            tx,
-          );
-        });
+      if (blocksParent) {
         const parentAdjusted = child.parentAdjusted;
         [child] = await withIssueRelationSummaries(
           parent.companyId,

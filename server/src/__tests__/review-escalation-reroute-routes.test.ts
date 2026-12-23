@@ -80,7 +80,7 @@ const support = await getEmbeddedPostgresTestSupport();
       assigneeUserId: humanId,
       responsibleUserId: humanId,
       createdByUserId: humanId,
-      executionPolicy: policy,
+      executionPolicy: policy as unknown as Record<string, unknown>,
       executionState: {
         status: "pending",
         currentStageId: review.id,

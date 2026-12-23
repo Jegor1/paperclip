@@ -7391,7 +7391,7 @@ rl.on("line", (line) => {
       actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: projectlessRun!.id },
       tool: "demo-plugin:read_status",
       parameters: {},
-      runContext: { companyId: company.id, agentId: agent.id, runId: projectlessRun!.id, projectId: null },
+      runContext: { companyId: company.id, agentId: agent.id, runId: projectlessRun!.id, projectId: "" },
     })).resolves.toMatchObject({ result: { content: "plugin ok" } });
     await expect(gateway.executePluginTool({
       actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: projectlessRun!.id },

@@ -144,6 +144,7 @@ import {
   closeFileStorageDb,
   closeDedicatedDbConnections,
 } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
 import detectPort from "detect-port";
 import { createApp } from "./app.js";
 import { serverDatabaseClientOptions } from "./services/controller-process-identity.js";

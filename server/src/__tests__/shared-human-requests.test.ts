@@ -198,7 +198,7 @@ describePostgres("shared human requests (AGE-8348)", () => {
     // A different wording for the same perimeter on the same task is a new
     // request too, not a permanent idempotency conflict.
     await issueThreadInteractionService(db).rejectInteraction(
-      { id: task.id, companyId, projectId: null, goalId: null, status: task.status },
+      { id: task.id, companyId, status: task.status },
       b.request.interactionId, {}, { userId: boardUserId },
     );
     const c = await svc.requestOrSubscribe(task, { ...input(["stessa/x"]), prompt: "Riformulo: posso cancellarlo?" }, { agentId: agentA });

@@ -918,6 +918,14 @@ export async function settleUnrecoverableExecutions(
             return;
           }
         }
+        // The dependency gate cancelled this queued run before provider work.
+        // Only this proven pre-dispatch case can release the no-replay hold;
+        // other superseded runs may still have uncertain external actions.
+        const replay = !current && ["todo", "backlog"].includes(task.status) &&
+          run.status === "cancelled" && run.errorCode === "issue_dependencies_blocked" &&
+          !run.startedAt && run.resultJson?.stopReason === "issue_dependencies_blocked" &&
+          run.resultJson?.timeoutSource === "dependency_gate"
+          ? "superseded" : "blocked";
         const note = executionRecoverySettlementNote({ current, cause: action.cause,
           workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });

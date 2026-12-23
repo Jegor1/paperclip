@@ -147,7 +147,7 @@ describeEmbeddedPostgres("AGE-8770 legacy hold reconciled by the assigned agent"
   it("stops after the reconciliation budget and escalates as before", { timeout: 90_000 }, async () => {
     const { agentId, issueId, oldRunId } = await seedProductionShape();
     const heartbeat = heartbeatService(db);
-    let source = oldRunId;
+    let source: string = oldRunId;
     const results: unknown[] = [];
     for (let attempt = 1; attempt <= MAX_AUTOMATIC_LEGACY_RECONCILIATIONS; attempt += 1) {
       results.push(await heartbeat.reconcileStrandedAssignedIssues({ skipExternalConversationSettlement: true }));
