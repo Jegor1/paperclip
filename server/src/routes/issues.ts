@@ -91,6 +91,7 @@ import { setIssueTitle } from "../services/issue-title.js";
 import { subscribeAllCompanyLiveEvents } from "../services/live-events.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
+import { assertAgentAssignmentToUserAllowed, assertAgentMentionAllowed } from "../services/clipcity-jegor-guard.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
 import {
   createIssueListTiming,
@@ -17038,6 +17039,12 @@ export function issueRoutes(
         { allowVisibleIssueWrite: true },
       );
       if (!issueMutationAccess) return;
+      // Jegor fuori dal mondo (FR-033): un agente assegna o menziona un utente board solo per R1-R9.
+      assertAgentAssignmentToUserAllowed(req, {
+        assigneeUserId: req.body.assigneeUserId,
+        description: req.body.description ?? existing.description,
+      });
+      assertAgentMentionAllowed(req, { commentBody: req.body.comment, issueDescription: req.body.description ?? existing.description });
       // Verifica separata (AGE-5951): prima di ogni scrittura. Un testo diverso dalla Verifica è un tentativo: 403,
       // dati invariati, tentativo registrato e KO per l'agente.
       // Solo nelle company che accendono la regola (require_issue_verification); altrimenti la descrizione passa com'è.
@@ -23088,6 +23095,7 @@ export function issueRoutes(
         req.body.schemaBlocks,
         req.body.body,
       );
+      assertAgentMentionAllowed(req, { commentBody: req.body.body, issueDescription: issue.description });
       if (issue.conversationAgentId && req.actor.type === "board") {
         if (!req.actor.userId) throw forbidden("User access required");
         if (req.actor.userId !== issue.conversationUserId) throw forbidden("Only the conversation owner can send messages or start a new session");
