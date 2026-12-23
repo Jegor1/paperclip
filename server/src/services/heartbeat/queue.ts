@@ -3520,6 +3520,72 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             activeExecutionRun = null;
           }
 
+          // AGE-10675: a queued run holding the issue lock that never started
+          // while the agent is idle is a phantom. Cancel it and release the
+          // lock so this wake gets its own run instead of being coalesced.
+          if (activeExecutionRun && activeExecutionRun.status === "queued") {
+            const lockedRun = activeExecutionRun;
+            const lockedAgentRuns = await tx
+              .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.agentId, lockedRun.agentId),
+                  inArray(heartbeatRuns.status, [
+                    ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
+                  ]),
+                ),
+              );
+            if (isStaleQueuedRunWithIdleAgent(lockedRun, lockedAgentRuns)) {
+              const now = new Date();
+              const [phantom] = await tx
+                .update(heartbeatRuns)
+                .set({
+                  status: "cancelled",
+                  finishedAt: now,
+                  errorCode: "stale_queued_run",
+                  error: "Queued run never started while the agent was idle; superseded by a new wake.",
+                  updatedAt: now,
+                })
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, lockedRun.id),
+                    eq(heartbeatRuns.status, "queued"),
+                  ),
+                )
+                .returning();
+              if (phantom) {
+                if (phantom.wakeupRequestId) {
+                  await tx
+                    .update(agentWakeupRequests)
+                    .set({
+                      status: "cancelled",
+                      finishedAt: now,
+                      error: phantom.error,
+                      updatedAt: now,
+                    })
+                    .where(eq(agentWakeupRequests.id, phantom.wakeupRequestId));
+                }
+                await tx
+                  .update(issues)
+                  .set({
+                    executionRunId: null,
+                    executionAgentNameKey: null,
+                    executionLockedAt: null,
+                    updatedAt: now,
+                  })
+                  .where(
+                    and(
+                      eq(issues.id, issue.id),
+                      eq(issues.executionRunId, phantom.id),
+                    ),
+                  );
+                cancelledRunsToEmit.push(phantom);
+                activeExecutionRun = null;
+              }
+            }
+          }
+
           // A queued/scheduled run holding the lock for an agent that is
           // no longer the issue's assignee is stale by design — the issue
           // has been re-routed (e.g. blocked → in_review with a different
