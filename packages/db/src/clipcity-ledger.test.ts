@@ -8,9 +8,18 @@ import {
 } from "./test-embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
-const describePostgres = support.supported ? describe : describe.skip;
 
-describePostgres("clipcity_ledger is append-only", () => {
+// The ledger guarantees live in Postgres triggers: without a database this suite proves nothing,
+// so it fails instead of skipping (a skipped run would exit 0 with a broken trigger).
+if (!support.supported) {
+  describe("clipcity_ledger is append-only", () => {
+    it("needs a running embedded Postgres", () => {
+      throw new Error(`embedded Postgres unavailable, ledger tests not run: ${support.reason ?? "unknown reason"}`);
+    });
+  });
+}
+
+describe.runIf(support.supported)("clipcity_ledger is append-only", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let sql: postgres.Sql;
   const companyId = randomUUID();
