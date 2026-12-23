@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+import type { Request } from "express";
+import {
+  JEGOR_OUTSIDE_WORLD_CODE,
+  assertAgentAssignmentToUserAllowed,
+  assertAgentMentionAllowed,
+  reservedMatterOf,
+} from "../services/clipcity-jegor-guard.js";
+
+const agent = { actor: { type: "agent" } } as unknown as Request;
+const board = { actor: { type: "board" } } as unknown as Request;
+const mention = "ciao [@Jegor](user://u1) guarda";
+
+function code(fn: () => void) {
+  try {
+    fn();
+  } catch (error) {
+    return (error as { status?: number; details?: { code?: string } }).status === 422
+      ? (error as { details?: { code?: string } }).details?.code
+      : "other";
+  }
+  return null;
+}
+
+describe("Jegor outside the world (T044, FR-033)", () => {
+  it.each(["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"])("accepts the reserved matter %s", (matter) => {
+    const description = `Materia riservata: ${matter}\nCosa cambia per te...`;
+    expect(reservedMatterOf(description)).toBe(Number(matter.slice(1)));
+    expect(code(() => assertAgentAssignmentToUserAllowed(agent, { assigneeUserId: "u1", description }))).toBeNull();
+    expect(code(() => assertAgentMentionAllowed(agent, { commentBody: mention, issueDescription: description }))).toBeNull();
+  });
+
+  it.each(["", "Decidi tu l'assunzione", "Materia riservata: R0", "Materia riservata: R10", "Materia riservata: Rx", "ciao\nMateria riservata: R1"])(
+    "rejects with 422 outside R1-R9: %j",
+    (description) => {
+      expect(code(() => assertAgentAssignmentToUserAllowed(agent, { assigneeUserId: "u1", description }))).toBe(JEGOR_OUTSIDE_WORLD_CODE);
+      expect(code(() => assertAgentMentionAllowed(agent, { commentBody: mention, issueDescription: description }))).toBe(JEGOR_OUTSIDE_WORLD_CODE);
+    },
+  );
+
+  it("the comment itself can declare the matter", () => {
+    expect(code(() => assertAgentMentionAllowed(agent, { commentBody: `Materia riservata: R7\n${mention}`, issueDescription: "" }))).toBeNull();
+  });
+
+  it("ignores assignments to agents, comments without mentions and board actors", () => {
+    expect(code(() => assertAgentAssignmentToUserAllowed(agent, { assigneeUserId: null, description: "" }))).toBeNull();
+    expect(code(() => assertAgentMentionAllowed(agent, { commentBody: "nessuna menzione", issueDescription: "" }))).toBeNull();
+    expect(code(() => assertAgentAssignmentToUserAllowed(board, { assigneeUserId: "u1", description: "" }))).toBeNull();
+    expect(code(() => assertAgentMentionAllowed(board, { commentBody: mention, issueDescription: "" }))).toBeNull();
+  });
+});

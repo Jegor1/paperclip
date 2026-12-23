@@ -815,7 +815,7 @@ export async function createApp(
   api.use(sidebarBadgeRoutes(db));
   api.use(sidebarPreferenceRoutes(db));
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
-  api.use(clipcityRoutes(db));
+  api.use(clipcityRoutes(db, { wakeup: (agentId, wakeOpts) => heartbeatService(db, { pluginWorkerManager: workerManager }).wakeup(agentId, wakeOpts as never) }));
   api.use(resourceMembershipRoutes(db));
   api.use(primaryAgentRoutes(db));
   api.use(workspacePreferenceRoutes(db));
