@@ -2679,6 +2679,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       })();
       return queuedResponsibleUserIdPromise;
     };
+    // Starts the lookup outside any transaction. A failure is kept in the
+    // memoized promise and surfaces at the same place as before, where the
+    // run row is inserted.
+    const prefetchQueuedResponsibleUserId = async () => {
+      await resolveQueuedResponsibleUserId().catch(() => undefined);
+    };
 
     const budgetBlock = await budgets.getInvocationBlock(
       agent.companyId,
@@ -2836,6 +2842,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const agentNameKey = normalizeAgentNameKey(agent.name);
 
       const cancelledRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
+
+      // The responsible user is read through the shared pool. Resolve it before
+      // the transaction opens: awaiting it inside would need a second pool
+      // connection while this one holds the issue lock, and with the pool full
+      // of such transactions nobody can ever proceed. A receipt resumed from an
+      // execution wait rewrites the comment ids and the operator inside the
+      // locked transaction, so that path keeps resolving lazily.
+      if (!executionWaitRequestId) await prefetchQueuedResponsibleUserId();
 
       const outcome = await db
         .transaction(async (tx) => {
@@ -4408,6 +4422,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       return mergedRun;
     }
+
+    // Same rule as the issue path: never reach for the pool inside the agent transaction.
+    await prefetchQueuedResponsibleUserId();
 
     const queueOutcome = await db.transaction(async (tx) => {
       await tx.execute(
