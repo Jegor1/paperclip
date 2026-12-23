@@ -25,7 +25,7 @@ export function clipcityDetailsService(db: Db) {
 
     const officeStations = object.entityType === "agent" && object.entityId
       ? await db.select({ agentId: agents.id, name: agents.name, role: agents.role })
-        .from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, object.entityId)))
+        .from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, object.entityId))).orderBy(asc(agents.id))
       : [];
 
     const factoryKinds = ["factory", "personal_factory", "product_tower"];
@@ -42,10 +42,12 @@ export function clipcityDetailsService(db: Db) {
       ? await db.select({ agentId: agents.id, name: agents.name, role: agents.role })
         .from(clipcityCompanyMembers).innerJoin(agents, and(eq(agents.id, clipcityCompanyMembers.agentId), eq(agents.companyId, companyId)))
         .where(and(eq(clipcityCompanyMembers.companyId, companyId), inArray(clipcityCompanyMembers.cityCompanyId, matchingCompanies.map((row) => row.id))))
+        .orderBy(asc(agents.name), asc(agents.id))
       : [];
     if (!projectIds.length) return { kit: object.kind, stations, sites: [], progress: [] };
     const publicProjects = await db.select({ id: projects.id, name: projects.name })
-      .from(projects).where(and(eq(projects.companyId, companyId), eq(projects.visibility, "open"), isNull(projects.archivedAt), inArray(projects.id, projectIds)));
+      .from(projects).where(and(eq(projects.companyId, companyId), eq(projects.visibility, "open"), isNull(projects.archivedAt), inArray(projects.id, projectIds)))
+      .orderBy(asc(projects.name), asc(projects.id));
     const sites = publicProjects.map((project) => ({ projectId: project.id, title: project.name }));
     const tasks = sites.length ? await db.select({ projectId: issues.projectId, status: issues.status })
       .from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.projectId, sites.map((site) => site.projectId)), eq(issues.visibility, "open"), isNull(issues.hiddenAt))) : [];
