@@ -14005,6 +14005,8 @@ export function issueRoutes(
               existing.id,
             )
           : null;
+      // AGE-10652: recovery authority already vetted a release of a board-parked deliberate wait.
+      let deliberateWaitReleaseAuthorized = false;
       if (recoveryRelevantSourceMutationRequested) {
         const delegatedReassignmentTarget = normalizedAssigneeAgentId !== undefined &&
           req.body.status === undefined && req.body.assigneeUserId === undefined &&
@@ -14025,6 +14027,13 @@ export function issueRoutes(
               req.body.assigneeUserId === undefined,
           },
         );
+        deliberateWaitReleaseAuthorized =
+          activeRecoveryActionBeforeUpdate?.kind === "deliberate_wait_without_target" &&
+          activeRecoveryActionBeforeUpdate.ownerType === "board" &&
+          normalizedAssigneeAgentId === undefined &&
+          req.body.assigneeUserId === undefined &&
+          (req.body.status === "todo" || explicitMoveToTodoRequested ||
+            (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0));
         const recoveryRestrictedSourceMutationRequested =
           activeRecoveryActionBeforeUpdate != null &&
           (updateFields.status === "done" ||
@@ -14041,6 +14050,7 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
+        !deliberateWaitReleaseAuthorized &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing))
       ) {
         return;
