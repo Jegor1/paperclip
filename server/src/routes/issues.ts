@@ -6520,10 +6520,22 @@ export function issueRoutes(
 
     const isCreator = interaction.createdByAgentId === actorAgentId;
     const isAssignee = issue.assigneeAgentId === actorAgentId;
+    // Direzione/QA/agenti con canCreateAgents possono ritirare interazioni
+    // altrui rimaste pending (AGE-10952), senza checkout del task.
+    let isManager = false;
     if (!isCreator && !isAssignee) {
+      const actorAgent = await agentsSvc.getById(actorAgentId);
+      isManager =
+        !!actorAgent &&
+        actorAgent.companyId === issue.companyId &&
+        (actorAgent.role === "ceo" ||
+          actorAgent.role === "qa" ||
+          Boolean(actorAgent.permissions?.canCreateAgents));
+    }
+    if (!isCreator && !isAssignee && !isManager) {
       res.status(403).json({
         error:
-          "Only the interaction creator, current issue assignee, or a board user may withdraw it",
+          "Only the interaction creator, current issue assignee, a direction/QA agent, or a board user may withdraw it",
       });
       return false;
     }
