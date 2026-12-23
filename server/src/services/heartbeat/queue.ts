@@ -287,6 +287,24 @@ function normalizeMaxConcurrentRuns(value: unknown) {
   );
 }
 
+export const STALE_QUEUED_RUN_MS = 10 * 60 * 1000;
+
+/**
+ * A queued run that has waited longer than the threshold while the agent has
+ * no running run is a phantom: nothing will ever start it, and coalescing a
+ * new wake into it would silently lose that wake (AGE-10675).
+ */
+export function isStaleQueuedRunWithIdleAgent(
+  run: { status: string; createdAt: Date | string | number },
+  agentRuns: ReadonlyArray<{ status: string }>,
+  now: number = Date.now(),
+  thresholdMs: number = STALE_QUEUED_RUN_MS,
+): boolean {
+  if (run.status !== "queued") return false;
+  if (agentRuns.some((r) => r.status === "running")) return false;
+  return now - new Date(run.createdAt).getTime() > thresholdMs;
+}
+
 export function shouldRequireIssueCommentForWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
@@ -4861,9 +4879,42 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       )
       .orderBy(desc(heartbeatRuns.createdAt));
 
+    // AGE-10675: queued runs stuck with an idle agent never start; cancel
+    // them so the new wake gets its own run instead of being merged into them.
+    const phantomQueuedRuns = activeRuns.filter(
+      (candidate) =>
+        isSameTaskScope(runTaskKey(candidate), taskKey) &&
+        isStaleQueuedRunWithIdleAgent(candidate, activeRuns),
+    );
+    for (const phantom of phantomQueuedRuns) {
+      const [row] = await db
+        .update(heartbeatRuns)
+        .set({
+          status: "cancelled",
+          finishedAt: new Date(),
+          errorCode: "stale_queued_run",
+          error: "Queued run never started while the agent was idle; superseded by a new wake.",
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(heartbeatRuns.id, phantom.id),
+            eq(heartbeatRuns.status, "queued"),
+          ),
+        )
+        .returning();
+      if (row) {
+        await setWakeupStatus(phantom.wakeupRequestId, "cancelled", {
+          finishedAt: new Date(),
+          error: row.error,
+        });
+      }
+    }
+    const phantomIds = new Set(phantomQueuedRuns.map((r) => r.id));
     const sameScopeQueuedRun = activeRuns.find(
       (candidate) =>
         candidate.status === "queued" &&
+        !phantomIds.has(candidate.id) &&
         isSameTaskScope(runTaskKey(candidate), taskKey),
     );
     const sameScopeScheduledRetryRun = activeRuns.find(
