@@ -4038,7 +4038,8 @@ export function recoveryService(
       .set({
         status: "active",
         ownerType: "board",
-        ownerAgentId: null,
+        // AGE-10652: keep the assignee as recorded owner so the board park never orphans the source task.
+        ownerAgentId: action.returnOwnerAgentId ?? input.issue.assigneeAgentId ?? null,
         ownerUserId: null,
         maxAttempts: null,
         evidence: {

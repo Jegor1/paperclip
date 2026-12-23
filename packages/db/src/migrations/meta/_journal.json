@@ -2381,6 +2381,13 @@
       "when": 1797782400000,
       "tag": "0341_issue_stalled_at",
       "breakpoints": true
+    },
+    {
+      "idx": 342,
+      "version": "7",
+      "when": 1797868800000,
+      "tag": "0342_deliberate_wait_board_owner_to_assignee",
+      "breakpoints": true
     }
   ]
 }
