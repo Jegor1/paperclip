@@ -1226,7 +1226,7 @@ export function recoveryService(
     runId: string,
   ) {
     return db
-      .select({ id: issueRecoveryActions.id })
+      .select({ id: issueRecoveryActions.id, status: issueRecoveryActions.status })
       .from(issueRecoveryActions)
       .where(
         and(
@@ -1237,7 +1237,7 @@ export function recoveryService(
         ),
       )
       .limit(1)
-      .then((rows) => Boolean(rows[0]));
+      .then((rows) => rows[0] ?? null);
   }
 
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
@@ -4801,8 +4801,28 @@ export function recoveryService(
           // already settled for this run is left alone: rewriting the run would
           // re-notify its status without creating a path, and the uncertain
           // provider outcome must never be replayed from here.
-          if (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id)) {
-            result.skipped += 1;
+          const existingHold = await hasLegacyExecutionHold(issue.companyId, issue.id, source.id);
+          if (existingHold) {
+            if (existingHold.status !== "resolved") {
+              result.skipped += 1;
+              continue;
+            }
+            // Historical hold, issue still in_progress with no live path:
+            // hand it to the owner as a durable deduplicated action. No replay.
+            const handed = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: issue.status as StrandedPreviousStatus,
+              latestRun,
+              comment:
+                "A previous recovery hold for this stopped run is already resolved, but no continuation path is alive. " +
+                "Paperclip does not replay the provider work; the owner must choose the next action.",
+            });
+            if (handed) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              result.skipped += 1;
+            }
             continue;
           }
           const terminalized = await terminalizeLegacyExecution({
@@ -4813,7 +4833,7 @@ export function recoveryService(
           });
           if (
             terminalized &&
-            (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id))
+            (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id)) !== null
           ) {
             result.escalated += 1;
             result.issueIds.push(issue.id);

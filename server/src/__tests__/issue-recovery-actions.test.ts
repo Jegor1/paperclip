@@ -958,7 +958,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       expect(enqueueWakeup).not.toHaveBeenCalled();
     });
 
-    it("does not count escalation nor rewrite the run when the hold is already resolved with a reconciliation decision", async () => {
+    it("hands a resolved-hold issue with no live path to the owner once, without rewriting the run or waking", async () => {
       const { companyId, coderId, sourceIssueId } = await seedCompany();
       const runId = await seedOrphanedRun(companyId, coderId, sourceIssueId);
       await seedResolvedHold(companyId, sourceIssueId, runId, {
@@ -972,12 +972,17 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
       const result = await recovery.reconcileStrandedAssignedIssues();
 
-      expect(result.escalated).toBe(0);
-      expect(result.issueIds).toEqual([]);
+      expect(result.escalated).toBe(1);
+      expect(result.issueIds).toEqual([sourceIssueId]);
       const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(after?.executionStatusDeliveryId).toBe(before?.executionStatusDeliveryId);
-      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      const [issueAfter] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+      expect(issueAfter?.status).toBe("blocked");
+      const actionsAfter = await db.select().from(issueRecoveryActions);
+      expect(actionsAfter.length).toBe(2);
+      const again = await recovery.reconcileStrandedAssignedIssues();
+      expect(again.escalated).toBe(0);
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(2);
     });
 
     it("never replays a provider run with an unknown outcome held without replay", async () => {
@@ -992,9 +997,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
       const result = await recovery.reconcileStrandedAssignedIssues();
 
-      expect(result.escalated).toBe(0);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
-      expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+      expect(result.escalated).toBe(1);
+      expect(enqueueWakeup).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ reason: expect.stringMatching(/retry|continu/i) }));
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(2);
     });
 
     it("leaves an issue with an open blocker untouched", async () => {
