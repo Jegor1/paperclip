@@ -36,6 +36,7 @@ import { Identity } from "../components/Identity";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { PageTabBar } from "../components/PageTabBar";
 import { ProviderQuotaCard } from "../components/ProviderQuotaCard";
+import { PlanQuotaDashboard } from "../components/PlanQuotaDashboard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
@@ -606,7 +607,24 @@ export function Costs({
       previous as ProviderQuotaResult[] | undefined,
       incoming as ProviderQuotaResult[],
     ),
-    enabled: !!selectedCompanyId && activeMainTab === "providers",
+    enabled: !!selectedCompanyId && (activeMainTab === "providers" || activeMainTab === "overview"),
+    refetchInterval: 300_000,
+    staleTime: 60_000,
+  });
+
+  // AGE-7561: plan quota history (AGE-7565) and subscription token trend (AGE-7560) for the overview.
+  const { data: quotaHistoryData, error: quotaHistoryError } = useQuery({
+    queryKey: queryKeys.usageQuotaHistory(companyId),
+    queryFn: () => costsApi.quotaHistory(companyId),
+    enabled: !!selectedCompanyId && activeMainTab === "overview",
+    refetchInterval: 300_000,
+    staleTime: 60_000,
+  });
+
+  const { data: subscriptionTrendData, error: subscriptionTrendError } = useQuery({
+    queryKey: queryKeys.usageSubscriptionTrend(companyId),
+    queryFn: () => costsApi.subscriptionTrend(companyId),
+    enabled: !!selectedCompanyId && activeMainTab === "overview",
     refetchInterval: 300_000,
     staleTime: 60_000,
   });
@@ -1013,6 +1031,15 @@ export function Costs({
             <p className="text-sm text-destructive">Cost data could not be loaded. Please try again shortly.</p>
           ) : (
             <>
+              <PlanQuotaDashboard
+                quotas={quotaData}
+                quotaLoading={quotaLoading}
+                quotaFailed={Boolean(quotaFetchError)}
+                history={quotaHistoryData}
+                historyFailed={Boolean(quotaHistoryError)}
+                trend={subscriptionTrendData}
+                trendFailed={Boolean(subscriptionTrendError)}
+              />
               <div className="grid min-w-0 gap-4 xl:grid-cols-(--gtc-32)">
                 <div className="min-w-0 max-w-full space-y-4">
                   <Card className="gap-3 py-4">

@@ -95,6 +95,8 @@ vi.mock("../api/costs", () => ({
     byBiller: vi.fn().mockResolvedValue([]),
     windowSpend: vi.fn().mockResolvedValue([]),
     quotaWindows: vi.fn().mockResolvedValue([]),
+    quotaHistory: vi.fn().mockResolvedValue({ series: [] }),
+    subscriptionTrend: vi.fn().mockResolvedValue({ from: "", to: "", days: [] }),
     dataQuality: vi.fn(),
     retryAccounting: vi.fn(),
   },
