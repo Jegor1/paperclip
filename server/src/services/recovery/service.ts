@@ -4207,6 +4207,33 @@ export function recoveryService(
         continue;
       }
 
+      // AGE-11253: a board-parked stranded action whose only cause is a run
+      // cancelled with issue_reassigned, while the assignee is unchanged, has no
+      // operator to act on it: close it, the assignee keeps the task.
+      if (
+        action.ownerType === "board" &&
+        action.kind === "stranded_assigned_issue" &&
+        issue.assigneeAgentId &&
+        (!action.returnOwnerAgentId || action.returnOwnerAgentId === issue.assigneeAgentId)
+      ) {
+        const latestRun = await latestRecoveryActionRun(action);
+        if (latestRun?.status === "cancelled" && latestRun.errorCode === "issue_reassigned") {
+          const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+            companyId: action.companyId,
+            sourceIssueId: action.sourceIssueId,
+            actionId: action.id,
+            status: "resolved",
+            outcome: "restored",
+            resolutionNote: "issue_reassigned_assignee_unchanged",
+          });
+          if (resolved) {
+            result.resolved += 1;
+            result.issueIds.push(issue.id);
+            continue;
+          }
+        }
+      }
+
       if (action.ownerType === "board") continue;
 
       // Legacy takeover actions remain readable and resolvable, but recovery no

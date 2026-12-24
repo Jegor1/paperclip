@@ -7240,6 +7240,23 @@ export function issueRoutes(
       return true;
     }
     if (activeRecoveryAction.ownerAgentId === actorAgentId) return true;
+    if (activeRecoveryAction.returnOwnerAgentId === actorAgentId) return true;
+    // AGE-11253: a board-parked repair must not freeze the task for the people who run it
+    // (return owner's managers, the unblocker agent): nobody on the board reads it.
+    if (activeRecoveryAction.ownerType === "board") {
+      if (
+        activeRecoveryAction.returnOwnerAgentId &&
+        (await hasActiveCheckoutManagementOverride(
+          actorAgentId,
+          issue.companyId,
+          activeRecoveryAction.returnOwnerAgentId,
+        ))
+      ) {
+        return true;
+      }
+      const actorAgent = await agentsSvc.getById(actorAgentId);
+      if (actorAgent?.companyId === issue.companyId && actorAgent.name === "Sbloccatore") return true;
+    }
     if (input.source === "issue_update" && issue.assigneeUserId == null &&
         input.reassignmentTargetAgentId && input.reassignmentTargetAgentId !== issue.assigneeAgentId) {
       const decision = await access.decide({ actor: req.actor, action: "tasks:break_delegation_cycle",

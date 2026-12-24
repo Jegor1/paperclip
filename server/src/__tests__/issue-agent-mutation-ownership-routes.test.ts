@@ -1866,6 +1866,44 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
+  it("lets the unblocker agent resolve a board-owned stranded recovery (AGE-11253)", async () => {
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
+    );
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      kind: "stranded_assigned_issue",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: ownerAgentId,
+    });
+    mockAgentService.getById.mockImplementation(async (id: string) =>
+      id === peerAgentId ? { id, companyId, name: "Sbloccatore" } : { id, companyId, name: "Altro" },
+    );
+
+    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "in_review" });
+
+    expect(res.status, JSON.stringify(res.body)).not.toBe(403);
+  });
+
+  it("still rejects an unrelated peer on a board-owned stranded recovery (AGE-11253)", async () => {
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
+    );
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      kind: "stranded_assigned_issue",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: ownerAgentId,
+    });
+    mockAgentService.getById.mockImplementation(async (id: string) => ({ id, companyId, name: "Altro" }));
+
+    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "in_review" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+  });
+
   it("rejects peer-agent recovery resolution on a board-owned source issue", async () => {
     mockIssueService.getById.mockResolvedValue(
       makeIssue({ status: "blocked", assigneeAgentId: null, assigneeUserId: "board-user" }),
