@@ -1077,6 +1077,8 @@ This keeps the post-decomposition umbrella (§7) on a real waiting path instead 
 
 Status-only operational recovery can update task liveness, clear bad status, record a disposition, or ask for human or manager intervention. Those wakes must carry guard context such as `allowDeliverableWork: false`, `allowDocumentUpdates: false`, and `resumeRequiresNormalModel: true`. The recovery work class does not select or change the agent model.
 
+Legacy agent-owned `stranded_assigned_issue` recovery actions for `stranded_assigned_issue` and `retry_budget_spent_without_action` that have no deadline or attempt ceiling are armed by reconciliation. The existing recovery owner gets one status-only wake and two hours to restore a durable source-task path. The action records a finite attempt ceiling; a missed wake may be retried under the same idempotency key without extending the deadline. At expiry, the action escalates to the owner's invokable manager for a status-only disposition wake, or to the board if no such manager exists. Reconciliation resolves the action when the source becomes terminal or gains a durable path, and never changes the source assignee as part of this migration.
+
 Automatic retries that can continue source work use the agent's configured model. This includes failed source-work retries, process-loss retries, transient or scheduled retries, max-turn continuations, source-assignee continuations, assigned-todo dispatch recovery, and any run that can update repo files, task documents, plans, work products, or attachments. When status-only recovery determines that actual work remains, it must hand back to a worker run before source work or persistent deliverable updates resume.
 
 ## 10. Startup and Periodic Reconciliation
