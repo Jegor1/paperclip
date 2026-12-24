@@ -16007,7 +16007,16 @@ export function issueRoutes(
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
           for (const dependent of dependents) {
             if (dependent.status === "blocked") {
-              await svc.update(dependent.id, { status: "todo" });
+              // A dependent that cannot be updated (e.g. stale execution
+              // workspace) must not crash the server: log and still wake.
+              try {
+                await svc.update(dependent.id, { status: "todo" });
+              } catch (err) {
+                logger.warn(
+                  { err, dependentIssueId: dependent.id },
+                  "failed to move resolved dependent back to todo",
+                );
+              }
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -16251,7 +16260,9 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().catch((err) =>
+        logger.warn({ err, issueId: issue.id }, "issue update follow-up failed"),
+      );
 
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
@@ -19600,7 +19611,16 @@ export function issueRoutes(
           );
           for (const dependent of dependents) {
             if (dependent.status === "blocked") {
-              await svc.update(dependent.id, { status: "todo" });
+              // A dependent that cannot be updated (e.g. stale execution
+              // workspace) must not crash the server: log and still wake.
+              try {
+                await svc.update(dependent.id, { status: "todo" });
+              } catch (err) {
+                logger.warn(
+                  { err, dependentIssueId: dependent.id },
+                  "failed to move resolved dependent back to todo",
+                );
+              }
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -19710,7 +19730,12 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().catch((err) =>
+        logger.warn(
+          { err, issueId: currentIssue.id },
+          "issue comment follow-up failed",
+        ),
+      );
 
 
       await queueTaskWatchdogEvaluation(currentIssue, actor.runId);
