@@ -87,6 +87,19 @@ describe("classifyBlockedIssue", () => {
     expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: { owner: "board", action: "x" } }, now, 3 * DAY).kind).toBe("skip");
     expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], hasPendingWait: true }, now, 3 * DAY).kind).toBe("skip");
   });
+  it("B: descrittore il cui owner e' lo stesso assegnatario scade dopo 24h e poi si sveglia", () => {
+    const selfOwned = { owner: { agentId: "a" }, action: "x" };
+    const old = new Date(now.getTime() - 2 * DAY);
+    const recent = new Date(now.getTime() - HOUR);
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: selfOwned, blockedSince: old }, now, 3 * DAY).kind).toBe("no_live_blocker");
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: selfOwned, blockedSince: null }, now, 3 * DAY).kind).toBe("no_live_blocker");
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: selfOwned, blockedSince: recent }, now, 3 * DAY).kind).toBe("skip");
+    // owner di un altro agente, di un utente o board: resta un'attesa dichiarata anche se vecchia
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: { owner: { agentId: "9" }, action: "x" }, blockedSince: old }, now, 3 * DAY).kind).toBe("skip");
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: { owner: "board", action: "x" }, blockedSince: old }, now, 3 * DAY).kind).toBe("skip");
+    // un'attesa pendente batte sempre il descrittore scaduto
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], hasPendingWait: true, unblockDescriptor: selfOwned, blockedSince: old }, now, 3 * DAY).kind).toBe("skip");
+  });
   it("A salta con descrittore con owner o con hold di esecuzione", () => {
     const closed = [{ status: "done", assigneeAgentId: null, assigneeUserId: null, updatedAt: fresh }];
     expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: closed, unblockDescriptor: { owner: "board", action: "x" } }, now, 3 * DAY).kind).toBe("skip");
@@ -250,11 +263,22 @@ describeEmbeddedPostgres("blocked stale recovery", () => {
   it("B: descrittore con owner (board o agente) -> niente", async () => {
     const c = await seedCompany();
     const a = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, unblockDescriptor: { owner: "board", action: "Rivedi" } });
-    const b = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, unblockDescriptor: { owner: { agentId: c.agentId }, action: "Rivedi" } });
+    const b = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, blockedTransitionAt: new Date(T0.getTime() - HOUR), unblockDescriptor: { owner: { agentId: c.agentId }, action: "Rivedi" } });
     const w = fakeWakeups();
     await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
     expect(w.calls).toHaveLength(0);
     expect(a).not.toBe(b);
+  });
+
+  it("B: descrittore con owner l'assegnatario fermo da piu' di 24h -> wake; recente -> niente", async () => {
+    const c = await seedCompany();
+    const old = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, blockedTransitionAt: new Date(T0.getTime() - 3 * DAY), unblockDescriptor: { owner: { agentId: c.agentId }, action: "Riprendi" } });
+    await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, blockedTransitionAt: new Date(T0.getTime() - HOUR), unblockDescriptor: { owner: { agentId: c.agentId }, action: "Riprendi" } });
+    const w = fakeWakeups();
+    const r = await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
+    expect(r.woken).toBe(1);
+    expect(w.calls).toHaveLength(1);
+    expect(w.calls[0]!.opts.payload.dependentIssueId).toBe(old);
   });
 
   it("B: interazione pendente -> niente", async () => {
