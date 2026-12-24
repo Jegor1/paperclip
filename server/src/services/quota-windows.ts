@@ -13,17 +13,28 @@ import { quotaHistory, recordQuotaObservations } from "./quota-history.js";
 
 const accountRequests = new Map<string, { expires: number; result: Promise<ProviderQuotaResult> }>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
+const QUOTA_PROVIDERS = ["anthropic", "openai"] as const;
+
+/** AGE-10963: every failed read names its family in the server log, never silently. */
+function logQuotaFailure(fields: { companyId: string; accountKey?: string; provider: string; errorFamily: string;
+  diagnostic?: string; connectionStatus?: string; timedOut?: boolean; authenticationFailed?: boolean }) {
+  const { diagnostic, ...rest } = fields;
+  logger.warn({ ...rest, ...(diagnostic ? { diagnostic: redactDiagnosticText(diagnostic).slice(0, 500) } : {}) },
+    "Connected account quota unavailable");
+}
 
 /** Managed connections use their own credentials regardless of where agents run.
  * Never silently substitute the control-plane host's login for a remote account. */
 export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId: string): Promise<ProviderQuotaResult[]> {
   const service = aiConnectionService(db);
   const accounts = await service.quotaAccounts(companyId, userId);
-  if (!accounts.length) {
-    return ["anthropic", "openai"].map(provider => ({ provider, ok: false,
+  // AGE-10963: a provider without a subscription account gets an explicit result,
+  // otherwise its card silently has no quota when only the other one is connected.
+  const unconnected = QUOTA_PROVIDERS.filter(provider => !accounts.some(row => row.summary.provider === provider))
+    .map((provider): ProviderQuotaResult => ({ provider, ok: false,
       accountKey: `unconnected:${companyId}:${provider}`, source: "managed-connection",
       errorFamily: "credentials_unavailable", error: "Connect a subscription account in AI connections to view its quota.", windows: [] }));
-  }
+  if (!accounts.length) return unconnected;
   // Resolve revision metadata before consulting the cache, so rotation and
   // revocation cannot serve windows associated with an old credential.
   const secretIds = accounts.flatMap(row => row.grant.credentialSecretRefs.map(ref => ref.secretId));
@@ -47,6 +58,8 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
         || (revision.definitionId && (revision.definitionStatus !== "active" || revision.definitionDeletedAt !== null)));
     });
     if (row.summary.status !== "connected" || definitionUnavailable) {
+      logQuotaFailure({ companyId, accountKey, provider: base.provider, errorFamily: "credentials_unavailable",
+        connectionStatus: definitionUnavailable ? "secret_unavailable" : String(row.summary.status) });
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
     const key = `${userId}:${accountKey}`;
@@ -67,6 +80,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
             try { auth = JSON.parse(value); } catch { throw new Error("credentials_unavailable"); }
             const token = auth.tokens?.access_token ?? auth.accessToken;
             if (typeof token !== "string" || !token) {
+              logQuotaFailure({ companyId, accountKey, provider: base.provider, errorFamily: "credentials_unavailable", diagnostic: "stored credential has no access token" });
               return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
             }
             const read = (auth: { tokens?: { access_token?: string; account_id?: string | null }; accessToken?: string; accountId?: string | null }) =>
@@ -109,13 +123,16 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           const invalid = message === "authentication_required" || (credentialResolved && /\b401\b|refresh_token_(?:reused|expired|invalidated)/i.test(message));
           const errorFamily = missing ? "credentials_unavailable" : invalid ? "authentication_required"
             : credentialResolved && /\b403\b/.test(message) ? "permission_denied" : "provider_unavailable";
-          logger.warn({ companyId, accountKey, provider: base.provider, authenticationFailed: invalid }, "Connected account quota unavailable");
+          logQuotaFailure({ companyId, accountKey, provider: base.provider, errorFamily, authenticationFailed: invalid, diagnostic: message });
           return { ...base, ok: false, windows: [], error: publicError,
             errorFamily };
         }
       })());
-      const bounded: Promise<ProviderQuotaResult> = withQuotaTimeout(base.provider, result, () => controller.abort()).then(quota => {
-        const observation = { ...base, ...quota, ...(quota.ok ? {} : { error: publicError }) };
+      const bounded: Promise<ProviderQuotaResult> = withQuotaTimeout(base.provider, result, () => {
+        controller.abort();
+        logQuotaFailure({ companyId, accountKey, provider: base.provider, errorFamily: "provider_unavailable", timedOut: true });
+      }).then(quota => {
+        const observation = { ...base, ...quota, ...(quota.ok ? {} : { error: publicError, errorFamily: quota.errorFamily ?? "provider_unavailable" }) };
         if (observation.ok && observation.accountKey !== accountKey) {
           if (accountRequests.get(key)?.result === bounded) accountRequests.delete(key);
           if (accountRequests.size >= 500) accountRequests.delete(accountRequests.keys().next().value!);
@@ -137,7 +154,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       results[index] = await readAccount(accounts[index]);
     }
   }));
-  return results;
+  return [...results, ...unconnected];
 }
 
 /** AGE-7565: seven-day plan-quota history for the managed accounts this board user can see. */
