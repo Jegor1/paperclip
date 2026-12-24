@@ -17,8 +17,23 @@ export function reservedMatterOf(text: unknown): number | null {
   return match ? Number(match[1]) : null;
 }
 
-export function mentionsBoardUser(text: unknown): boolean {
-  return typeof text === "string" && USER_MENTION_RE.test(text);
+const USER_MENTION_ID_RE = /\]\(user:\/\/([^)\s]+)\)/g;
+
+/** User ids protected by the guard (Jegor): env CLIPCITY_JEGOR_USER_IDS, comma-separated. Empty = every board user (fail-safe). */
+export function jegorUserIds(env: NodeJS.ProcessEnv = process.env): string[] {
+  return (env.CLIPCITY_JEGOR_USER_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
+}
+
+function isJegor(userId: string, ids: string[]): boolean {
+  return ids.length === 0 || ids.includes(userId);
+}
+
+export function mentionsBoardUser(text: unknown, ids: string[] = jegorUserIds()): boolean {
+  if (typeof text !== "string") return false;
+  for (const match of text.matchAll(USER_MENTION_ID_RE)) {
+    if (isJegor(match[1], ids)) return true;
+  }
+  return false;
 }
 
 function reject(what: string): never {
@@ -35,6 +50,7 @@ export function assertAgentAssignmentToUserAllowed(
   input: { assigneeUserId?: unknown; description?: unknown },
 ) {
   if (req.actor.type !== "agent" || !input.assigneeUserId) return;
+  if (typeof input.assigneeUserId === "string" && !isJegor(input.assigneeUserId, jegorUserIds())) return;
   if (reservedMatterOf(input.description) === null) reject("assigning a task to a board user");
 }
 
