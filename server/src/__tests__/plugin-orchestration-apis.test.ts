@@ -213,6 +213,35 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     await expect(services.executionWorkspaces.get({ workspaceId, companyId: otherCompanyId })).resolves.toBeNull();
   });
 
+  it("setBlockedBy/removeBlockers per conto di un agente non lasciano un task blocked senza blocker vivo", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const blockedId = randomUUID();
+    const blockerId = randomUUID();
+    await db.insert(issues).values([
+      { id: blockerId, companyId, title: "Blocker", status: "todo", priority: "medium", assigneeAgentId: agentId, identifier: `${issuePrefix(companyId)}-b1` },
+      { id: blockedId, companyId, title: "Blocked", status: "blocked", priority: "medium", identifier: `${issuePrefix(companyId)}-b2` },
+    ]);
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks" });
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.workspace", createEventBusStub());
+
+    await expect(
+      services.issues.setBlockedBy({ companyId, issueId: blockedId, blockedByIssueIds: [], actorAgentId: agentId }),
+    ).rejects.toThrow(/Set blockedByIssueIds/);
+    await expect(
+      services.issues.removeBlockers({ companyId, issueId: blockedId, blockerIssueIds: [blockerId], actorAgentId: agentId }),
+    ).rejects.toThrow(/Set blockedByIssueIds/);
+    await expect(services.issues.getRelations({ companyId, issueId: blockedId })).resolves.toMatchObject({
+      blockedBy: [expect.objectContaining({ id: blockerId })],
+    });
+    // Senza agente (azione di utente/plugin) o con un blocker vivo la mutazione resta valida.
+    await expect(
+      services.issues.setBlockedBy({ companyId, issueId: blockedId, blockedByIssueIds: [blockerId], actorAgentId: agentId }),
+    ).resolves.toMatchObject({ blockedBy: [expect.objectContaining({ id: blockerId })] });
+    await expect(
+      services.issues.setBlockedBy({ companyId, issueId: blockedId, blockedByIssueIds: [], actorUserId: "board-user" }),
+    ).resolves.toMatchObject({ blockedBy: [] });
+  });
+
   it("creates plugin-origin issues with full orchestration fields and audit activity", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const blockerIssueId = randomUUID();

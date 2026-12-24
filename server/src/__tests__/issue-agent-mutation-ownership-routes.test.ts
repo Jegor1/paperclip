@@ -3298,6 +3298,39 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
+    describe("descrittore esistente non salva un null esplicito (orfani blocked)", () => {
+      const withDescriptor = () =>
+        makeIssue({
+          status: "blocked",
+          unblockDescriptor: { owner: { agentId: ownerAgentId }, action: "Wait" },
+        } as never);
+      it.each([
+        ["blockedByIssueIds vuoto + unblockDescriptor null", { blockedByIssueIds: [], unblockDescriptor: null }],
+        ["solo unblockDescriptor null", { unblockDescriptor: null }],
+      ])("agente: %s su blocked senza blocker vivo e' rifiutato (422)", async (_l, body) => {
+        mockIssueService.getById.mockResolvedValue(withDescriptor());
+        mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+        const res = await request(await createApp(ownerActor(), guardDb({})))
+          .patch(`/api/issues/${issueId}`)
+          .send(body);
+        expect(res.status, JSON.stringify(res.body)).toBe(422);
+        expect(res.body.error).toContain("Set blockedByIssueIds");
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+      });
+      it("agente: blockedByIssueIds vuoto senza nominare il descrittore usa quello esistente (200)", async () => {
+        mockIssueService.getById.mockResolvedValue(withDescriptor());
+        mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+        mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+          ...withDescriptor(),
+          ...patch,
+        }));
+        const res = await request(await createApp(ownerActor(), guardDb({})))
+          .patch(`/api/issues/${issueId}`)
+          .send({ blockedByIssueIds: [] });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+      });
+    });
+
     it("blocked con approvazione pendente passa (200)", async () => {
       mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress" }));
       mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });

@@ -1027,6 +1027,56 @@ describe("PaperclipRunnerToolAuthority", () => {
     });
   });
 
+  it("set_dependencies su un task blocked non lascia l'agente senza blocker vivo", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+      workMode: "standard",
+      enqueueWakeup: async () => null,
+    });
+    const prerequisiteId = "00000000-0000-4000-8000-0000000009a1";
+    await db.insert(issues).values({
+      id: prerequisiteId,
+      companyId,
+      issueNumber: 901,
+      identifier: "RNT-901",
+      title: "Live blocker",
+      status: "todo",
+      workMode: "standard",
+      assigneeAgentId: agentId,
+    });
+    try {
+    await authority.execute({
+      tool: "set_dependencies",
+      callId: "orphan-set-live",
+      arguments: { idempotencyKey: "orphan-set-live", blockedByTaskIds: [prerequisiteId] },
+    });
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    await expect(
+      authority.execute({
+        tool: "set_dependencies",
+        callId: "orphan-clear",
+        arguments: { idempotencyKey: "orphan-clear", blockedByTaskIds: [] },
+      }),
+    ).rejects.toThrow(/Set blockedByIssueIds/);
+    await expect(issueService(db).getRelationSummaries(issueId)).resolves.toMatchObject({
+      blockedBy: [expect.objectContaining({ id: prerequisiteId })],
+    });
+    await expect(
+      authority.execute({
+        tool: "set_dependencies",
+        callId: "orphan-replace-live",
+        arguments: { idempotencyKey: "orphan-replace-live", blockedByTaskIds: [prerequisiteId] },
+      }),
+    ).resolves.toMatchObject({ disposition: "applied" });
+    } finally {
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+      await issueService(db).update(issueId, { blockedByIssueIds: [], actorAgentId: agentId });
+    }
+  });
+
   it("creates ordinary children, preserves blockers, and deduplicates across runs", async () => {
     const wakes: Array<{ agentId: string; options: Record<string, unknown> }> =
       [];
