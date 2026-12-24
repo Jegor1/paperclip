@@ -1402,4 +1402,99 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     });
   });
 
+
+  describe("reconcileReassignCancelledWakes (AGE-11256)", () => {
+    async function seedReassignCancelFixture(opts: {
+      runAgent?: "assignee" | "other";
+      finishedMinutesAgo?: number;
+      runStatus?: string;
+      errorCode?: string;
+    } = {}) {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const otherAgentId = randomUUID();
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      const issuePrefix = `Q${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+      await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix, defaultResponsibleUserId: "responsible-user", requireBoardApprovalForNewAgents: false });
+      await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+      await db.insert(agents).values([agentId, otherAgentId].map((id, i) => ({
+        id,
+        companyId,
+        name: i === 0 ? "Owner" : "Other",
+        role: "engineer",
+        status: "idle",
+        adapterType: "test_adapter",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+        permissions: {},
+      })));
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Reassign-cancelled task",
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId: agentId,
+        responsibleUserId: "responsible-user",
+        issueNumber: 1,
+        identifier: `${issuePrefix}-1`,
+      });
+      const finishedAt = new Date(Date.now() - (opts.finishedMinutesAgo ?? 10) * 60_000);
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId: opts.runAgent === "other" ? otherAgentId : agentId,
+        invocationSource: "automation",
+        status: opts.runStatus ?? "cancelled",
+        errorCode: opts.errorCode ?? "issue_reassigned",
+        contextSnapshot: { issueId },
+        createdAt: finishedAt,
+        startedAt: finishedAt,
+        finishedAt,
+      });
+      return { companyId, agentId, issueId, runId };
+    }
+
+    it("wakes the unchanged assignee once for a reassign-cancelled run", async () => {
+      const { companyId, agentId, issueId, runId } = await seedReassignCancelFixture();
+      const svc = heartbeatService(db);
+
+      const first = await svc.reconcileReassignCancelledWakes();
+      expect(first.healed).toBe(1);
+      expect(first.issueIds).toEqual([issueId]);
+
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]).toMatchObject({ reason: "issue_assigned", idempotencyKey: `reassign_cancel_wake:${runId}` });
+
+      const events = await db
+        .select({ entityId: activityLog.entityId })
+        .from(activityLog)
+        .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "issue.reassign_cancel_wake_emitted")));
+      expect(events).toEqual([{ entityId: issueId }]);
+
+      // A second pass must not pile up another wake for the same cancelled run.
+      await svc.reconcileReassignCancelledWakes();
+      const after = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+      expect(after).toHaveLength(1);
+    });
+
+    it("ignores a cancelled run that belongs to a previous assignee", async () => {
+      await seedReassignCancelFixture({ runAgent: "other" });
+      const result = await heartbeatService(db).reconcileReassignCancelledWakes();
+      expect(result.checked).toBe(0);
+      expect(result.healed).toBe(0);
+    });
+
+    it("ignores runs cancelled for other reasons or still inside the grace window", async () => {
+      await seedReassignCancelFixture({ errorCode: "cancelled" });
+      await seedReassignCancelFixture({ finishedMinutesAgo: 0 });
+      const result = await heartbeatService(db).reconcileReassignCancelledWakes();
+      expect(result.checked).toBe(0);
+      expect(result.healed).toBe(0);
+    });
+  });
+
 });

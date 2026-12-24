@@ -1740,6 +1740,10 @@ export function heartbeatService(
     return recovery.reconcileResolvedDependencyWakeBackstop(opts);
   }
 
+  async function reconcileReassignCancelledWakes(opts?: { companyId?: string | null; now?: Date }) {
+    return recovery.reconcileReassignCancelledWakes(opts);
+  }
+
   async function reconcileBacklogBlockerAlarms(opts?: {
     now?: Date;
     companyId?: string | null;
@@ -4343,6 +4347,7 @@ export function heartbeatService(
     sweepStaleIssueLocks,
 
     reconcileResolvedDependencyWakes,
+    reconcileReassignCancelledWakes,
 
     reconcileBacklogBlockerAlarms,
 
