@@ -33,6 +33,7 @@ import { activeIssueInteractionCondition, readTaskQuestionContext } from "../ser
 import { setIssueTitle } from "../services/issue-title.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
+import { assertAgentAssignmentToUserAllowed, assertAgentMentionAllowed } from "../services/clipcity-jegor-guard.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
@@ -14237,6 +14238,12 @@ export function issueRoutes(
         { allowVisibleIssueWrite: true },
       );
       if (!issueMutationAccess) return;
+      // Jegor fuori dal mondo (FR-033): un agente assegna o menziona un utente board solo per R1-R9.
+      assertAgentAssignmentToUserAllowed(req, {
+        assigneeUserId: req.body.assigneeUserId,
+        description: req.body.description ?? existing.description,
+      });
+      assertAgentMentionAllowed(req, { commentBody: req.body.comment, issueDescription: req.body.description ?? existing.description });
       // Verifica separata (AGE-5951): prima di ogni scrittura. Un testo diverso dalla Verifica è un tentativo: 403,
       // dati invariati, tentativo registrato e KO per l'agente.
       const verificaOutcome = evaluateVerificaPatch(
@@ -17628,6 +17635,10 @@ export function issueRoutes(
         assertBoard(req);
       }
 
+      assertAgentAssignmentToUserAllowed(req, {
+        assigneeUserId: req.body.addresseeUserId,
+        description: issue.description,
+      });
       const actor = getActorInfo(req);
       const agentSourceRunId =
         req.actor.type === "agent" ? requireAgentRunId(req, res) : null;
@@ -19089,6 +19100,7 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      assertAgentMentionAllowed(req, { commentBody: req.body.body, issueDescription: issue.description });
       if (issue.conversationAgentId && req.actor.type === "board") {
         if (!(await instanceSettings.getExperimental()).enableAgentChat) throw notFound("Agent Chat is disabled");
         if (!req.actor.userId) throw forbidden("Board user access required");
