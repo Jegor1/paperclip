@@ -62,6 +62,9 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
+// Regola AGE-5163: un task creato da un agente nasce con «## Verifica», e un task senza non si chiude.
+const FIXTURE_VERIFICA = "## Verifica\n- il test controlla lo stato del task con le asserzioni previste";
+
 async function seedIssueCompany(db: ReturnType<typeof createDb>, companyId: string) {
   await db.insert(companies).values({
     id: companyId,
@@ -114,14 +117,20 @@ describe("issue list limit helpers", () => {
 
 describeEmbeddedPostgres("issueService run attachment artifacts", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let db!: ReturnType<typeof createDb>;
+
+  // Il primo cluster del file puo' dover costruire o aggiornare il template con le migrazioni:
+  // l'avvio sta nel beforeAll con un margine proprio, non nei 20 s del test (AGE-11273).
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-run-attachment-artifact-");
+    db = createDb(tempDb.connectionString);
+  }, 120_000);
 
   afterAll(async () => {
     await tempDb?.cleanup();
   });
 
   it("registers a run-produced attachment as an attachment-backed artifact work product", async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-run-attachment-artifact-");
-    const db = createDb(tempDb.connectionString);
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -3169,6 +3178,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     const child = await svc.create(companyId, {
       parentId: parent.id,
       title: "Agent-created child",
+      description: FIXTURE_VERIFICA,
       createdByAgentId: agentId,
       actorRunId: runId,
     });
@@ -3266,6 +3276,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
 
     const issue = await svc.create(companyId, {
       title: "Agent email scratch task",
+      description: FIXTURE_VERIFICA,
       visibility: "private",
       createdByAgentId: creatorAgentId,
       actorResponsibleUserId: responsibleUserId,
@@ -4562,7 +4573,7 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     const blockedIssueId = randomUUID();
     await db.insert(issues).values([
       { id: blockerA, companyId, title: "Blocker A", status: "done", priority: "medium", executionWorkspaceId: null },
-      { id: blockerB, companyId, title: "Blocker B", status: "todo", priority: "medium", executionWorkspaceId: null },
+      { id: blockerB, companyId, title: "Blocker B", status: "todo", priority: "medium", description: FIXTURE_VERIFICA, executionWorkspaceId: null },
       {
         id: blockedIssueId,
         companyId,
@@ -4883,7 +4894,7 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     const blockerId = randomUUID();
     const blockedId = randomUUID();
     await db.insert(issues).values([
-      { id: blockerId, companyId, title: "Blocker", status: "todo", priority: "medium" },
+      { id: blockerId, companyId, title: "Blocker", status: "todo", priority: "medium", description: FIXTURE_VERIFICA },
       { id: blockedId, companyId, title: "Blocked", status: "todo", priority: "medium" },
     ]);
     await svc.update(blockedId, { blockedByIssueIds: [blockerId] });
@@ -6542,6 +6553,7 @@ describeEmbeddedPostgres("accepted plan decomposition", () => {
     const children = [
       {
         title: "Keep the original child",
+        description: FIXTURE_VERIFICA,
         status: "todo" as const,
         workMode: "standard" as const,
         priority: "medium" as const,
@@ -6550,6 +6562,7 @@ describeEmbeddedPostgres("accepted plan decomposition", () => {
       },
       {
         title: "Create only the missing child after reassignment",
+        description: FIXTURE_VERIFICA,
         status: "todo" as const,
         workMode: "standard" as const,
         priority: "medium" as const,
@@ -6843,6 +6856,8 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner stale checkout adopti
 
   it.each(["succeeded", "failed"])("preserves a human handoff when the outgoing legacy run later %s", async status => {
     const seeded = await seedOwnershipIssue({ checkoutStatus: "failed" });
+    // Con la verifica il «done» finale arriva al controllo del passaggio di mano invece di fermarsi su AGE-5163.
+    await db.update(issues).set({ description: FIXTURE_VERIFICA }).where(eq(issues.id, seeded.issueId));
     const original = await svc.getById(seeded.issueId);
     await db.insert(companyMemberships).values({
       companyId: original!.companyId,
