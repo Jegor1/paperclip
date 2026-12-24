@@ -5173,6 +5173,7 @@ const issueListSelect = {
   conversationState: issues.conversationState,
   conversationSessionGeneration: issues.conversationSessionGeneration,
   conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
+  backlogEnteredAt: issues.backlogEnteredAt,
   id: issues.id,
   companyId: issues.companyId,
   projectId: issues.projectId,
