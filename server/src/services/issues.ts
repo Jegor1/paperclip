@@ -11294,7 +11294,8 @@ export function issueService(db: Db) {
       // né progetto (es. solo status) non deve fallire su coppie già salvate.
       const executionWorkspacePairChanged =
         nextExecutionWorkspaceId !== existing.executionWorkspaceId ||
-        (nextProjectId ?? null) !== (existing.projectId ?? null);
+        (nextProjectId ?? null) !== (existing.projectId ?? null) ||
+        issueData.executionWorkspaceSettings !== undefined;
       if (nextExecutionWorkspaceId && executionWorkspacePairChanged) {
         if (!validatedExecutionWorkspace) {
           await assertValidExecutionWorkspace(
