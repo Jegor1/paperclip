@@ -314,6 +314,19 @@ describeEmbeddedPostgres("blocked stale recovery", () => {
     expect(w.calls).toHaveLength(0);
   });
 
+  it("bloccante aperto ma nascosto: conta come bloccante, niente wake ne' commento", async () => {
+    const c = await seedCompany();
+    const blocker = await insertIssue(c, { status: "in_progress", assigneeAgentId: c.agentId, updatedAt: new Date(T0.getTime() - HOUR) });
+    await db.update(issues).set({ hiddenAt: new Date(T0.getTime() - DAY) }).where(eq(issues.id, blocker));
+    const dep = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    await block(c, blocker, dep);
+    const w = fakeWakeups();
+    await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
+    expect(w.calls).toHaveLength(0);
+    expect((await comments(dep)).length).toBe(0);
+    expect((await readIssue(dep)).status).toBe("blocked");
+  });
+
   it("throttle: secondo giro entro 24h non risveglia, dopo 24h si", async () => {
     const c = await seedCompany();
     await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });

@@ -304,7 +304,7 @@ export async function reconcileBlockedStaleIssues(
         eq(issueRelations.type, "blocks"),
         inArray(issueRelations.companyId, companyIds),
         inArray(issueRelations.relatedIssueId, part),
-        visibleIssueCondition(),
+        // Nessun filtro di visibilita': i bloccanti nascosti o di harness contano come in listDependencyReadiness.
       ))
       .orderBy(asc(issues.id));
     for (const row of rows) {
