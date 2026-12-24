@@ -698,6 +698,10 @@ export const queryKeys = {
     ["usage-window-spend", companyId] as const,
   usageQuotaWindows: (companyId: string) =>
     ["usage-quota-windows", companyId] as const,
+  usageQuotaHistory: (companyId: string) =>
+    ["usage-quota-history", companyId] as const,
+  usageSubscriptionTrend: (companyId: string) =>
+    ["usage-subscription-trend", companyId] as const,
   heartbeats: (companyId: string, agentId?: string) =>
     ["heartbeats", companyId, agentId] as const,
   runDetail: (runId: string) => ["heartbeat-run", runId] as const,

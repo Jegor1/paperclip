@@ -30,6 +30,8 @@ const costsApiMocks = vi.hoisted(() => ({
   byBiller: vi.fn(),
   windowSpend: vi.fn(),
   quotaWindows: vi.fn(),
+  quotaHistory: vi.fn(),
+  subscriptionTrend: vi.fn(),
   dataQuality: vi.fn(),
   retryAccounting: vi.fn(),
 }));
