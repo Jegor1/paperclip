@@ -133,6 +133,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const companyId = randomUUID();
     const goalId = randomUUID();
     const issueId = randomUUID();
+    const agentId = randomUUID();
 
     await db.insert(companies).values(interactionCompanyRow(companyId));
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
@@ -143,9 +144,10 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       level: "task",
       status: "active",
     });
-    await db.insert(issues).values(parentIssueRow(issueId, companyId, goalId));
+    await db.insert(agents).values(activeCodexAgentRow(agentId, companyId, "Task owner", "engineer"));
+    await db.insert(issues).values({ ...parentIssueRow(issueId, companyId, goalId), assigneeAgentId: agentId });
 
-    return { companyId, goalId, issueId };
+    return { companyId, goalId, issueId, agentId };
   }
 
   async function attachPlanDocument(companyId: string, issueId: string) {
@@ -1193,6 +1195,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       goalId,
       title: "Parent issue",
       status: "in_progress",
+      assigneeAgentId,
       priority: "medium",
       requestDepth: 2,
       responsibleUserId,
@@ -1245,7 +1248,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         status: "todo",
       }),
       expect.objectContaining({
-        assigneeAgentId: null,
+        assigneeAgentId,
         status: "todo",
       }),
     ]);
@@ -1295,6 +1298,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const companyId = randomUUID();
     const goalId = randomUUID();
     const issueId = randomUUID();
+    const assigneeAgentId = randomUUID();
 
     await db.insert(companies).values(interactionCompanyRow(companyId));
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
@@ -1306,12 +1310,14 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       level: "task",
       status: "active",
     });
+    await db.insert(agents).values(activeCodexAgentRow(assigneeAgentId, companyId, "Task owner", "engineer"));
     await db.insert(issues).values({
       id: issueId,
       companyId,
       goalId,
       title: "Parent issue",
       status: "in_progress",
+      assigneeAgentId,
       priority: "medium",
       requestDepth: 2,
     });
@@ -1361,6 +1367,36 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const children = await issuesSvc.list(companyId, { parentId: issueId });
     expect(children).toHaveLength(1);
     expect(children[0]?.title).toBe("Create the root follow-up");
+  });
+
+  it("routes an agent's suggested task to its active author when the source has no owner", async () => {
+    const companyId = randomUUID();
+    const goalId = randomUUID();
+    const issueId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values(interactionCompanyRow(companyId));
+    await db.insert(goals).values({ id: goalId, companyId, title: "Suggested work", level: "task", status: "active" });
+    await db.insert(agents).values(activeCodexAgentRow(agentId, companyId, "Suggestion author", "engineer"));
+    // Historical source task; the accepted child must still satisfy today's owner invariant.
+    await db.insert(issues).values(parentIssueRow(issueId, companyId, goalId));
+    const proposed = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "suggest_tasks",
+      payload: { version: 1, tasks: [{
+        clientKey: "follow-up",
+        title: "Check the suggested work",
+        description: "## Verifica\n- The suggested task has an active assignee when created.",
+      }] },
+    }, { agentId });
+
+    const accepted = await interactionsSvc.acceptSuggestedTasks(
+      acceptIssueScope(issueId, companyId, goalId), proposed.id, {}, { userId: "local-board" },
+    );
+    expect(accepted.createdIssues).toEqual([
+      expect.objectContaining({ assigneeAgentId: agentId, status: "todo" }),
+    ]);
+    await expect(issuesSvc.getById(accepted.createdIssues[0]!.id)).resolves.toMatchObject({
+      title: "Check the suggested work", assigneeAgentId: agentId,
+    });
   });
 
   it("rejects partial acceptance when a selected task omits its selected-tree parent", async () => {
@@ -2329,7 +2365,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
   });
 
   it("reopens an in-review issue before waking the assignee after rejection", async () => {
-    const { companyId, issueId } = await seedConfirmationIssue(
+    const { companyId, issueId, agentId } = await seedConfirmationIssue(
       "Continue after review rejection",
     );
     const created = await interactionsSvc.create(
@@ -2349,13 +2385,11 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
           },
         },
       },
-      {
-        userId: "local-board",
-      },
+      { agentId },
     );
     await db
       .update(issues)
-      .set({ status: "in_review" })
+      .set({ status: "in_review", assigneeAgentId: null })
       .where(eq(issues.id, issueId));
 
     await interactionsSvc.rejectInteraction(
@@ -2375,6 +2409,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     await expect(issuesSvc.getById(issueId)).resolves.toMatchObject({
       status: "todo",
+      assigneeAgentId: agentId,
     });
   });
 
@@ -3788,6 +3823,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const documentId = randomUUID();
     const revisionId = randomUUID();
     const nextRevisionId = randomUUID();
+    const assigneeAgentId = randomUUID();
 
     await db.insert(companies).values(interactionCompanyRow(companyId));
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
@@ -3798,7 +3834,8 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       level: "task",
       status: "active",
     });
-    await db.insert(issues).values(parentIssueRow(issueId, companyId, goalId));
+    await db.insert(agents).values(activeCodexAgentRow(assigneeAgentId, companyId, "Plan owner", "engineer"));
+    await db.insert(issues).values({ ...parentIssueRow(issueId, companyId, goalId), assigneeAgentId });
     await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, issueId));
     // Document is already at revision 2 — revision 1 is stale.
     await db.insert(documents).values({
@@ -4128,6 +4165,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         goalId,
         title: "Issue with execution workspace",
         status: "in_progress",
+        assigneeAgentId: agentId,
         priority: "medium",
         executionWorkspaceId,
       });

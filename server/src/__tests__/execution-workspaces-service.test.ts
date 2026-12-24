@@ -1,3 +1,4 @@
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import * as localServiceSupervisor from "../services/local-service-supervisor.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
@@ -433,6 +434,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       issuePrefix,
       requireBoardApprovalForNewAgents: false,
     });
+    await seedDepartmentOwner(db, companyId);
     await db.insert(projects).values({
       id: projectId,
       companyId,

@@ -13,6 +13,7 @@ import {
 import { parseQuestionInteractionAnswers } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
+import { resolveIssueFallbackAssignee } from "./issue-fallback-assignee.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { connectionIntentDeliveries } from "@paperclipai/db";
@@ -2679,7 +2680,7 @@ export function issueThreadInteractionService(
           args.issue.id,
           {
             status: "todo",
-            assigneeAgentId: issueContext.assigneeAgentId,
+            assigneeAgentId: issueContext.assigneeAgentId ?? lockedCurrent.createdByAgentId,
             assigneeUserId: null,
             actorAgentId: args.actor.agentId ?? null,
             actorUserId: args.actor.userId ?? null,
@@ -4353,6 +4354,24 @@ export function issueThreadInteractionService(
             );
           }
 
+          const assignment = resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId);
+          // A person accepting a proposal from an agent stays the creator (the
+          // Verifica rule for agent-created work does not apply to them), but
+          // ownerless open work is routed as if the proposing agent created it,
+          // so it lands with its author or that author's department (AGE-8474).
+          if (
+            !assignment.assigneeAgentId &&
+            !assignment.assigneeUserId &&
+            !actor.agentId &&
+            interaction.createdByAgentId
+          ) {
+            assignment.assigneeAgentId = await resolveIssueFallbackAssignee(tx as unknown as Db, {
+              companyId: issue.companyId,
+              projectId: task.projectId ?? issue.projectId,
+              parentId: parentIssueId,
+              createdByAgentId: interaction.createdByAgentId,
+            });
+          }
           const createInput = {
             title: task.title,
             description: task.description ?? null,
@@ -4361,7 +4380,7 @@ export function issueThreadInteractionService(
             status: "todo",
             workMode: task.workMode ?? "standard",
             priority: task.priority ?? "medium",
-            ...resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId),
+            ...assignment,
             projectId: task.projectId ?? issue.projectId,
             goalId: task.goalId ?? issue.goalId,
             billingCode: task.billingCode ?? null,

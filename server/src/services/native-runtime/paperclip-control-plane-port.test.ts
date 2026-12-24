@@ -246,6 +246,8 @@ describe("PaperclipControlPlanePort conformance", () => {
       title: "Respect pending governance",
       status: "in_review",
       workMode: "standard",
+      // Open work always has an active owner (AGE-8474): the run agent owns it.
+      assigneeAgentId: identity.agentId,
     });
     await db.insert(completionContracts).values({
       id: governanceContractId,

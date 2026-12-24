@@ -8,6 +8,7 @@ import { activityLog, agents, authUsers, companies, companyMemberships, createDb
   decisions, decisionRetention, decisionTargetIssues, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { decisionService } from "../services/decisions.js";
 import { registerDecisionTargetWork } from "../services/decision-target-work.js";
 import { registerDecisionContinuationWork } from "../services/decision-continuation-work.js";
@@ -42,6 +43,8 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     await db.insert(authUsers).values({ id: userId, name: "Decider", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Proposer", role: "engineer", status: "active", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    // Reopened open work needs a reachable department owner (AGE-8474).
+    await seedDepartmentOwner(db, companyId);
     await db.insert(issues).values([
       { id: originId, companyId, title: "Origin", status: "in_progress", priority: "medium", assigneeAgentId: agentId, responsibleUserId: userId },
       { id: targetId, companyId, title: "Target", status: "todo", priority: "medium", responsibleUserId: userId },

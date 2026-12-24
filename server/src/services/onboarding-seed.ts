@@ -11,6 +11,7 @@ import { PAPERCLIP_CORE_SKILL_KEYS } from "./company-skills.js";
 import { goalService } from "./goals.js";
 import { projectService } from "./projects.js";
 import { issueService } from "./issues.js";
+import { resolveIssueFallbackAssignee } from "./issue-fallback-assignee.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 
@@ -271,6 +272,16 @@ export function onboardingSeedService(db: Db) {
     let issueId = existing?.issueId ?? null;
     if (firstTaskTitle) {
       if (await issueStillExists(dbx, companyId, issueId)) {
+        // A first task seeded before any owner existed was parked in backlog
+        // (open work needs an active owner, AGE-8474); once a later revision
+        // supplies the agent it becomes actionable work for that agent.
+        const parkedInBacklog = agentId
+          ? await dbx
+            .select({ status: issues.status })
+            .from(issues)
+            .where(and(eq(issues.id, issueId as string), eq(issues.companyId, companyId)))
+            .then((rows) => rows[0]?.status === "backlog")
+          : false;
         await issueSvc.update(
           issueId as string,
           {
@@ -283,6 +294,7 @@ export function onboardingSeedService(db: Db) {
             // absent value never clears an assignment the tenant made.
             ...(agentId ? { assigneeAgentId: agentId } : {}),
             ...(goalId ? { goalId } : {}),
+            ...(parkedInBacklog ? { status: "todo" as const } : {}),
           },
           dbx,
         );
@@ -293,13 +305,17 @@ export function onboardingSeedService(db: Db) {
         // It is deliberately not revision-scoped: if the recorded issue is
         // lost, a later revision should still dedupe against whatever the
         // first push created.
+        // Without the seeded agent or another reachable department owner the
+        // task cannot be open work yet: park it in backlog until an owner exists.
+        const hasOwner = Boolean(agentId) ||
+          Boolean(await resolveIssueFallbackAssignee(dbx, { companyId, projectId }));
         const created = await issueSvc.create(companyId, {
           title: firstTaskTitle,
           ...(firstTaskDetails ? { description: firstTaskDetails } : {}),
           ...(agentId ? { assigneeAgentId: agentId } : {}),
           projectId,
           ...(goalId ? { goalId } : {}),
-          status: "todo",
+          status: hasOwner ? "todo" : "backlog",
           idempotencyKey: `onboarding-seed:${companyId}`,
         });
         issueId = created.id;
