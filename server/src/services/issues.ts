@@ -3467,7 +3467,7 @@ function lowTrustBoundaryIssueCondition(
 }
 
 const BLOCKER_ATTENTION_OPEN_RECOVERY_TERMINAL_STATUSES = ["done", "cancelled"];
-export const BLOCKER_ATTENTION_MAX_DEPTH = 8;
+export const BLOCKER_ATTENTION_MAX_DEPTH = 32;
 export const BLOCKER_ATTENTION_MAX_NODES = 2000;
 const BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES = new Set([
   "active",
@@ -3955,7 +3955,6 @@ async function listIssueBlockerAttentionMap(
   for (const root of roots) nodesById.set(root.id, { ...root });
 
   let frontier = roots.map((root) => root.id);
-  let truncated = false;
   const pendingFinalizeBlockerIssueIds = new Set<string>();
   for (
     let depth = 0;
@@ -4077,13 +4076,12 @@ async function listIssueBlockerAttentionMap(
       }
     }
 
-    if (nodesById.size > BLOCKER_ATTENTION_MAX_NODES) {
-      truncated = true;
-      break;
-    }
     frontier = [...nextFrontier];
+    if (nodesById.size > BLOCKER_ATTENTION_MAX_NODES) break;
   }
-  if (frontier.length > 0) truncated = true;
+  // Truncation is local: nodes left in the frontier were not expanded and are
+  // classified as leaves (terminal = that node). It must not blank the terminal
+  // blocker of every other chain in the batch (AGE-11246).
 
   // A chain is covered only by a live execution path on the node itself: its
   // current run (queued/running, same issue, current agent assignee), a queued
@@ -4407,7 +4405,7 @@ async function listIssueBlockerAttentionMap(
     seen: Set<string>,
   ): PathClassification => {
     const sample = blockerSampleIdentifier(nodesById.get(nodeId));
-    if (truncated || seen.has(nodeId)) {
+    if (seen.has(nodeId)) {
       return {
         covered: false,
         stalled: false,

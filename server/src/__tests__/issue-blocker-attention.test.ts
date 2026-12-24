@@ -1221,4 +1221,42 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       svc.count(companyId, { attention: "blocked", assigneeAgentId: "not-a-uuid" }),
     ).rejects.toThrow(/assigneeAgentId/i);
   });
+
+  it("resolves the terminal blocker to the leaf of a chain deeper than the old depth cap, and a deep chain does not blank other chains", async () => {
+    const { companyId, agentId } = await createCompany("PBD");
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      ids.push(
+        await insertIssue({
+          companyId,
+          identifier: `PBD-${i + 1}`,
+          title: `Link ${i + 1}`,
+          status: i < 11 ? "blocked" : "todo",
+          assigneeAgentId: i === 11 ? agentId : null,
+        }),
+      );
+    }
+    for (let i = 0; i < 11; i += 1) {
+      await block({ companyId, blockerIssueId: ids[i + 1]!, blockedIssueId: ids[i]! });
+    }
+    const otherRootId = await insertIssue({ companyId, identifier: "PBD-100", title: "Other", status: "blocked" });
+    const otherLeafId = await insertIssue({
+      companyId,
+      identifier: "PBD-101",
+      title: "Other leaf",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: otherLeafId, blockedIssueId: otherRootId });
+
+    const rows = await svc.list(companyId, { status: "blocked" });
+    const deepRoot = rows.find((issue) => issue.id === ids[0]);
+    const otherRoot = rows.find((issue) => issue.id === otherRootId);
+
+    expect(deepRoot?.blockerAttention).toMatchObject({
+      terminalBlockerIssueId: ids[11],
+      terminalBlocker: { id: ids[11], identifier: "PBD-12" },
+    });
+    expect(otherRoot?.blockerAttention?.terminalBlockerIssueId).toBe(otherLeafId);
+  });
 });
