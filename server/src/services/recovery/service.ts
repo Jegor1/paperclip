@@ -6366,8 +6366,8 @@ export function recoveryService(
         sql`last_run.status = 'cancelled'`,
         sql`last_run.error_code = 'issue_reassigned'`,
         sql`last_run.agent_id = ${issues.assigneeAgentId}`,
-        sql`last_run.finished_at < ${new Date(now.getTime() - minAgeMs)}`,
-        sql`last_run.finished_at > ${new Date(now.getTime() - maxAgeMs)}`,
+        sql`last_run.finished_at < ${new Date(now.getTime() - minAgeMs).toISOString()}::timestamptz`,
+        sql`last_run.finished_at > ${new Date(now.getTime() - maxAgeMs).toISOString()}::timestamptz`,
       ))
       .limit(opts?.limit ?? 100);
     result.checked = rows.length;
