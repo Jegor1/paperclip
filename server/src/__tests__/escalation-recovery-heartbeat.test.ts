@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 
@@ -52,8 +52,12 @@ describeEmbeddedPostgres("escalation recovery with the real wake queue", () => {
     const companyId = randomUUID(); const agentId = randomUUID(); const issueId = randomUUID();
     const prefix = `EH${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`;
     await db.insert(companies).values({ id: companyId, name: "Esc Wake Co", issuePrefix: prefix, requireBoardApprovalForNewAgents: false });
+    const responsibleUserId = randomUUID();
+    await db.insert(authUsers).values({ id: responsibleUserId, name: "Recovery operator", email: `${responsibleUserId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: responsibleUserId, status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: responsibleUserId }).where(eq(companies.id, companyId));
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Bloccato", status: "blocked", priority: "medium", assigneeAgentId: agentId, responsibleUserId: "user-1", issueNumber: 1, identifier: `${prefix}-1` });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Bloccato", status: "blocked", priority: "medium", assigneeAgentId: agentId, issueNumber: 1, identifier: `${prefix}-1` });
     await issueRecoveryActionService(db).upsertSourceScoped({
       companyId, sourceIssueId: issueId, kind: "stranded_assigned_issue", ownerType: "board", returnOwnerAgentId: agentId, previousOwnerAgentId: agentId,
       cause: "stranded_assigned_issue", fingerprint: `esc:${issueId}`, evidence: { previousStatus: "todo" }, nextAction: "Board operator", wakePolicy: { type: "board_escalation" },
@@ -76,7 +80,7 @@ describeEmbeddedPostgres("escalation recovery with the real wake queue", () => {
     const run = runs.find((r) => r.id === wake?.runId);
     expect(run, JSON.stringify(runs.map((r) => [r.status, r.errorCode]))).toBeTruthy();
     expect(run!.contextSnapshot).toMatchObject({ issueId: f.issueId, wakeReason: "escalation_recovered" });
-    expect(mockAdapterExecute).toHaveBeenCalled();
+    expect(mockAdapterExecute, JSON.stringify([run!.status, run!.errorCode, run!.error])).toHaveBeenCalled();
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(issue!.status).not.toBe("blocked");
     expect(issue!.assigneeAgentId).toBe(f.agentId);
