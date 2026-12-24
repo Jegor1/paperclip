@@ -1,3 +1,4 @@
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -92,6 +93,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       requireBoardApprovalForNewAgents: false,
     });
+    await seedDepartmentOwner(db, companyId);
     await db.insert(goals).values({
       id: goalId,
       companyId,

@@ -28,6 +28,7 @@ import {
   findStandardTrustAgentReadersForIssue,
 } from "./low-trust-privacy.js";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { resolveIssueFallbackAssignee } from "./issue-fallback-assignee.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -7052,21 +7053,42 @@ export function issueThreadInteractionService(
               }
             : rawAssignment;
           const effectiveProjectId = task.projectId ?? issue.projectId;
-
+          // A person accepting a proposal from an agent stays the creator (the
+          // Verifica rule for agent-created work does not apply to them), but
+          // ownerless open work is routed as if the proposing agent created it,
+          // so it lands with its author or that author's department (AGE-8474).
+          if (
+            !effectiveAssignment.assigneeAgentId &&
+            !effectiveAssignment.assigneeUserId &&
+            !shouldQuarantineSuggestedTasks &&
+            !actor.agentId &&
+            interaction.createdByAgentId
+          ) {
+            effectiveAssignment.assigneeAgentId = await resolveIssueFallbackAssignee(tx as unknown as Db, {
+              companyId: issue.companyId,
+              projectId: effectiveProjectId,
+              parentId: parentIssueId,
+              createdByAgentId: interaction.createdByAgentId,
+            });
+          }
+          // Quarantined low-trust suggestions must not be routed to a standard-trust
+          // department owner: without an owner they are parked in backlog.
+          const parkedForQuarantine = shouldQuarantineSuggestedTasks && !effectiveAssignment.assigneeAgentId &&
+            !("assigneeUserId" in effectiveAssignment && effectiveAssignment.assigneeUserId);
           const createInput = {
             title: task.title,
             description: task.description ?? null,
             initialPlan: task.initialPlan ?? null,
             ...(task.requiredQualityReview ? { executionPolicy: { mode: "normal" as const, commentRequired: true, stages: [], requiredQualityReview: task.requiredQualityReview } } : {}),
             ...(shouldQuarantineSuggestedTasks ? { visibility: "private" as const } : {}),
-            status: "todo",
+            status: parkedForQuarantine ? "backlog" : "todo",
             workMode: task.workMode ?? "standard",
             priority: task.priority ?? "medium",
             ...effectiveAssignment,
             projectId: effectiveProjectId,
             goalId: task.goalId ?? issue.goalId,
             billingCode: task.billingCode ?? null,
-            createdByAgentId: interaction.createdByAgentId ?? actor.agentId ?? null,
+            createdByAgentId: actor.agentId ?? null,
             createdByUserId: actor.userId ?? null,
             originIdentityContextId: interaction.sourceIdentityContextId ?? null,
             originRunId: interaction.sourceRunId ?? null,
