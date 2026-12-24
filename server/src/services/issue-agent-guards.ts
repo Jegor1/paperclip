@@ -30,9 +30,9 @@ export function agentBlockedTransitionError(input: {
   if (input.ownerAgentId) return null;
   if (input.blockers.some(isLiveAgentBlocker)) return null;
   return (
-    "Un agente puo' mettere un task in blocked solo se ha almeno un blocker (blockedByIssueIds) " +
-    "aperto, assegnato e non in backlog, oppure un unblockDescriptor con owner.agentId. " +
-    "Altrimenti nessuno lo risveglia: lascia il task in todo/in_progress o assegna il blocker a un agente."
+    "Set blockedByIssueIds to the open issue this task waits on (create one for the person or agent who must act) " +
+    "before marking it blocked. The blocker must be open, assigned and not in backlog; " +
+    "alternatively pass an unblockDescriptor with owner.agentId."
   );
 }
 

@@ -3230,6 +3230,74 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.status, JSON.stringify(res.body)).toBe(200);
     });
 
+    it("agente: blocked senza blocker risponde 422 col messaggio inglese (AGE-11038)", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress" }));
+      mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+      const res = await request(await createApp(ownerActor(), guardDb({})))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "blocked" });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toContain("Set blockedByIssueIds to the open issue this task waits on");
+    });
+
+    it("agente: blocked con blocker aperto nella stessa patch passa (200)", async () => {
+      const openBlockerId = "99999999-9999-4999-8999-999999999999";
+      mockIssueService.getById.mockImplementation(async (id: string) =>
+        id === openBlockerId
+          ? makeIssue({ id: openBlockerId, status: "todo", assigneeAgentId: peerAgentId })
+          : makeIssue({ status: "in_progress" }),
+      );
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue({ status: "in_progress" }),
+        ...patch,
+      }));
+      const res = await request(await createApp(ownerActor(), guardDb({ unresolved: true })))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "blocked", blockedByIssueIds: [openBlockerId] });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    });
+
+    it("agente: blocked con blocker aperto gia' esistente passa (200)", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress" }));
+      mockIssueService.getRelationSummaries.mockResolvedValue({
+        blockedBy: [{ id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", status: "todo", assigneeAgentId: peerAgentId, assigneeUserId: null }],
+        blocks: [],
+      });
+      mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue({ status: "in_progress" }),
+        ...patch,
+      }));
+      const res = await request(await createApp(ownerActor(), guardDb({})))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "blocked" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    });
+
+    it("board: blocked senza blocker mantiene il comportamento attuale (200 con descrittore)", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress" }));
+      mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue({ status: "in_progress" }),
+        ...patch,
+      }));
+      const res = await request(await createApp(boardActor(), guardDb({ approval: true })))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "blocked" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    });
+
+    it("agente: task gia' blocked, sostituire i blocker con lista vuota e' rifiutato (422)", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked" }));
+      mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+      const res = await request(await createApp(ownerActor(), guardDb({})))
+        .patch(`/api/issues/${issueId}`)
+        .send({ blockedByIssueIds: [] });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toContain("Set blockedByIssueIds");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
     it("blocked con approvazione pendente passa (200)", async () => {
       mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress" }));
       mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
