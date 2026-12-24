@@ -12444,12 +12444,35 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       wakes.some((row) => row.reason === "run_liveness_continuation"),
     ).toBe(false);
   });
+  it("does not block in-progress work whose continuation run was lost to a server restart (process_lost)", async () => {
+    const { agentId, issueId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "issue_continuation_needed",
+      runErrorCode: "process_lost",
+    });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.escalated).toBe(0);
+    expect(result.continuationRequeued).toBe(1);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const issue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue?.status).toBe("in_progress");
+    expect(agentId).toBeTruthy();
+  });
   it("blocks stranded in-progress work after the continuation retry was already used", async () => {
     const { companyId, agentId, issueId, runId } =
       await seedStrandedIssueFixture({
         status: "in_progress",
         runStatus: "failed",
         retryReason: "issue_continuation_needed",
+        runErrorCode: "adapter_exit_code",
       });
     const heartbeat = heartbeatService(db);
 
@@ -12472,7 +12495,6 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       runId,
       previousStatus: "in_progress",
       retryReason: "issue_continuation_needed",
-      cause: "process_lost",
     });
 
     const comments = await db
@@ -14547,6 +14569,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       status: "in_progress",
       runStatus: "failed",
       retryReason: "issue_continuation_needed",
+      runErrorCode: "adapter_exit_code",
     });
     const heartbeat = heartbeatService(db);
 

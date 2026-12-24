@@ -575,6 +575,9 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
+// Perdite infrastrutturali del giro (riavvio del server, processo perso).
+const INFRA_LOSS_CONTINUATION_ERROR_CODES = new Set<string>(["process_lost", "server_shutdown_interrupted"]);
+const INFRA_LOSS_CONTINUATION_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 
@@ -824,6 +827,20 @@ export function classifyContinuationFailure(
       maxAttempts: ENGINE_ERROR_MAX_ATTEMPTS, // AGE-9822 punto 2: in coda finché il motore risponde
       baseBackoffMs: CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS,
       backoffScheduleMs: ENGINE_ERROR_BACKOFF_SCHEDULE_MS, // AGE-9822 punto 2
+      errorCode,
+    };
+  }
+  // Giro perso per un riavvio del server o un processo morto: causa
+  // infrastrutturale, non dell'agente. Non consuma l'unico tentativo di
+  // continuazione (default = 1); si riprova con backoff breve. Il tetto
+  // effettivo e' il budget limitato dei retry transitori (scheduleBoundedRetryForRun,
+  // 2 tentativi): esaurito quello il task passa a blocked, cosi un task che perde
+  // sempre il processo escala comunque.
+  if (errorCode && INFRA_LOSS_CONTINUATION_ERROR_CODES.has(errorCode)) {
+    return {
+      kind: "transient_infra",
+      maxAttempts: INFRA_LOSS_CONTINUATION_MAX_ATTEMPTS,
+      baseBackoffMs: CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS,
       errorCode,
     };
   }
