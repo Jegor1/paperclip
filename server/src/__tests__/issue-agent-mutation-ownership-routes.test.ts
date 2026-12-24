@@ -1868,7 +1868,7 @@ describe("agent issue mutation checkout ownership", () => {
 
   it("lets the unblocker agent resolve a board-owned stranded recovery (AGE-11253)", async () => {
     mockIssueService.getById.mockResolvedValue(
-      makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
+      makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
     );
     mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
       id: recoveryActionId,
@@ -1881,14 +1881,14 @@ describe("agent issue mutation checkout ownership", () => {
       id === peerAgentId ? { id, companyId, name: "Sbloccatore" } : { id, companyId, name: "Altro" },
     );
 
-    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "in_review" });
+    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "todo" });
 
     expect(res.status, JSON.stringify(res.body)).not.toBe(403);
   });
 
   it("still rejects an unrelated peer on a board-owned stranded recovery (AGE-11253)", async () => {
     mockIssueService.getById.mockResolvedValue(
-      makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
+      makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
     );
     mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
       id: recoveryActionId,
@@ -1899,7 +1899,7 @@ describe("agent issue mutation checkout ownership", () => {
     });
     mockAgentService.getById.mockImplementation(async (id: string) => ({ id, companyId, name: "Altro" }));
 
-    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "in_review" });
+    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "todo" });
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
   });
