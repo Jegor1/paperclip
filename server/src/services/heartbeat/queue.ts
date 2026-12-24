@@ -252,6 +252,24 @@ function normalizeMaxConcurrentRuns(value: unknown) {
   );
 }
 
+export const STALE_QUEUED_RUN_MS = 10 * 60 * 1000;
+
+/**
+ * A queued run that has waited longer than the threshold while the agent has
+ * no running run is a phantom: nothing will ever start it, and coalescing a
+ * new wake into it would silently lose that wake (AGE-10675).
+ */
+export function isStaleQueuedRunWithIdleAgent(
+  run: { status: string; createdAt: Date | string | number },
+  agentRuns: ReadonlyArray<{ status: string }>,
+  now: number = Date.now(),
+  thresholdMs: number = STALE_QUEUED_RUN_MS,
+): boolean {
+  if (run.status !== "queued") return false;
+  if (agentRuns.some((r) => r.status === "running")) return false;
+  return now - new Date(run.createdAt).getTime() > thresholdMs;
+}
+
 export function shouldRequireIssueCommentForWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
@@ -3548,6 +3566,72 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             activeExecutionRun = null;
           }
 
+          // AGE-10675: a queued run holding the issue lock that never started
+          // while the agent is idle is a phantom. Cancel it and release the
+          // lock so this wake gets its own run instead of being coalesced.
+          if (activeExecutionRun && activeExecutionRun.status === "queued") {
+            const lockedRun = activeExecutionRun;
+            const lockedAgentRuns = await tx
+              .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.agentId, lockedRun.agentId),
+                  inArray(heartbeatRuns.status, [
+                    ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
+                  ]),
+                ),
+              );
+            if (isStaleQueuedRunWithIdleAgent(lockedRun, lockedAgentRuns)) {
+              const now = new Date();
+              const [phantom] = await tx
+                .update(heartbeatRuns)
+                .set({
+                  status: "cancelled",
+                  finishedAt: now,
+                  errorCode: "stale_queued_run",
+                  error: "Queued run never started while the agent was idle; superseded by a new wake.",
+                  updatedAt: now,
+                })
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, lockedRun.id),
+                    eq(heartbeatRuns.status, "queued"),
+                  ),
+                )
+                .returning();
+              if (phantom) {
+                if (phantom.wakeupRequestId) {
+                  await tx
+                    .update(agentWakeupRequests)
+                    .set({
+                      status: "cancelled",
+                      finishedAt: now,
+                      error: phantom.error,
+                      updatedAt: now,
+                    })
+                    .where(eq(agentWakeupRequests.id, phantom.wakeupRequestId));
+                }
+                await tx
+                  .update(issues)
+                  .set({
+                    executionRunId: null,
+                    executionAgentNameKey: null,
+                    executionLockedAt: null,
+                    updatedAt: now,
+                  })
+                  .where(
+                    and(
+                      eq(issues.id, issue.id),
+                      eq(issues.executionRunId, phantom.id),
+                    ),
+                  );
+                cancelledRunsToEmit.push(phantom);
+                activeExecutionRun = null;
+              }
+            }
+          }
+
           // A queued/scheduled run holding the lock for an agent that is
           // no longer the issue's assignee is stale by design — the issue
           // has been re-routed (e.g. blocked → in_review with a different
@@ -4380,9 +4464,42 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       )
       .orderBy(desc(heartbeatRuns.createdAt));
 
+    // AGE-10675: queued runs stuck with an idle agent never start; cancel
+    // them so the new wake gets its own run instead of being merged into them.
+    const phantomQueuedRuns = activeRuns.filter(
+      (candidate) =>
+        isSameTaskScope(runTaskKey(candidate), taskKey) &&
+        isStaleQueuedRunWithIdleAgent(candidate, activeRuns),
+    );
+    for (const phantom of phantomQueuedRuns) {
+      const [row] = await db
+        .update(heartbeatRuns)
+        .set({
+          status: "cancelled",
+          finishedAt: new Date(),
+          errorCode: "stale_queued_run",
+          error: "Queued run never started while the agent was idle; superseded by a new wake.",
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(heartbeatRuns.id, phantom.id),
+            eq(heartbeatRuns.status, "queued"),
+          ),
+        )
+        .returning();
+      if (row) {
+        await setWakeupStatus(phantom.wakeupRequestId, "cancelled", {
+          finishedAt: new Date(),
+          error: row.error,
+        });
+      }
+    }
+    const phantomIds = new Set(phantomQueuedRuns.map((r) => r.id));
     const sameScopeQueuedRun = activeRuns.find(
       (candidate) =>
         candidate.status === "queued" &&
+        !phantomIds.has(candidate.id) &&
         isSameTaskScope(runTaskKey(candidate), taskKey),
     );
     const sameScopeScheduledRetryRun = activeRuns.find(
