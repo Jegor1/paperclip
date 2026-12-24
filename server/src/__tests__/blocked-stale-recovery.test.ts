@@ -57,6 +57,8 @@ import {
   classifyBlockedIssue,
   readBlockedRecoveryConfig,
   reconcileBlockedStaleIssues,
+  resetBlockedStaleRecoveryClock,
+  BLOCKED_STALE_RECOVERY_EXHAUSTED_ACTION,
 } from "../services/recovery/blocked-stale-recovery.ts";
 
 const HOUR = 60 * 60 * 1000;
@@ -79,12 +81,20 @@ describe("classifyBlockedIssue", () => {
   it("un bloccante a sua volta blocked e senza agente e' un caso C", () => {
     expect(classifyBlockedIssue({ ...base, dependencyReady: false, blockers: [{ status: "blocked", assigneeAgentId: null, assigneeUserId: null, updatedAt: fresh }] }, now, 3 * DAY).kind).toBe("blocker_stale");
   });
-  it("B non scatta con descrittore con owner agente o attesa pendente", () => {
+  it("B non scatta con descrittore con owner (agente, utente, board) o attesa pendente", () => {
     expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: { owner: { agentId: "9" }, action: "x" } }, now, 3 * DAY).kind).toBe("skip");
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: { owner: { userId: "9" }, action: "x" } }, now, 3 * DAY).kind).toBe("skip");
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: { owner: "board", action: "x" } }, now, 3 * DAY).kind).toBe("skip");
     expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], hasPendingWait: true }, now, 3 * DAY).kind).toBe("skip");
   });
-  it("B scatta con descrittore con owner non agente", () => {
-    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: [], unblockDescriptor: { owner: "board", action: "x" } }, now, 3 * DAY).kind).toBe("no_live_blocker");
+  it("A salta con descrittore con owner o con hold di esecuzione", () => {
+    const closed = [{ status: "done", assigneeAgentId: null, assigneeUserId: null, updatedAt: fresh }];
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: closed, unblockDescriptor: { owner: "board", action: "x" } }, now, 3 * DAY).kind).toBe("skip");
+    expect(classifyBlockedIssue({ ...base, dependencyReady: true, blockers: closed, hasExecutionHold: true }, now, 3 * DAY).kind).toBe("skip");
+  });
+  it("C salta se il bloccante in backlog e' gia' coperto dall'allarme dedicato", () => {
+    const covered = { status: "backlog", assigneeAgentId: null, assigneeUserId: null, updatedAt: fresh, coveredByBacklogAlarm: true };
+    expect(classifyBlockedIssue({ ...base, dependencyReady: false, blockers: [covered] }, now, 3 * DAY).kind).toBe("skip");
   });
   it("C: bloccante in backlog, senza agente, fermo da piu' di 3 giorni", () => {
     const live = { status: "in_progress", assigneeAgentId: "x", assigneeUserId: null, updatedAt: fresh };
@@ -104,11 +114,11 @@ describe("classifyBlockedIssue", () => {
 });
 
 describe("readBlockedRecoveryConfig", () => {
-  it("default acceso, 24h, 50", () => {
-    expect(readBlockedRecoveryConfig({})).toEqual({ enabled: true, throttleMs: 24 * HOUR, limit: 50 });
+  it("default acceso, 24h, 10, ogni 10 minuti", () => {
+    expect(readBlockedRecoveryConfig({})).toEqual({ enabled: true, throttleMs: 24 * HOUR, limit: 10, intervalMs: 600_000 });
   });
   it("legge le variabili", () => {
-    expect(readBlockedRecoveryConfig({ PAPERCLIP_BLOCKED_RECOVERY_ENABLED: "false", PAPERCLIP_BLOCKED_RECOVERY_THROTTLE_HOURS: "6", PAPERCLIP_BLOCKED_RECOVERY_LIMIT: "5" })).toEqual({ enabled: false, throttleMs: 6 * HOUR, limit: 5 });
+    expect(readBlockedRecoveryConfig({ PAPERCLIP_BLOCKED_RECOVERY_ENABLED: "false", PAPERCLIP_BLOCKED_RECOVERY_THROTTLE_HOURS: "6", PAPERCLIP_BLOCKED_RECOVERY_LIMIT: "5", PAPERCLIP_BLOCKED_RECOVERY_INTERVAL_MINUTES: "3" })).toEqual({ enabled: false, throttleMs: 6 * HOUR, limit: 5, intervalMs: 180_000 });
   });
 });
 
@@ -125,6 +135,7 @@ describeEmbeddedPostgres("blocked stale recovery", () => {
   }, 30_000);
 
   afterEach(async () => {
+    resetBlockedStaleRecoveryClock();
     await heartbeatService(db).drainActiveRunExecutions();
     await db.delete(activityLog);
     await db.delete(heartbeatRunEvents);
@@ -194,7 +205,7 @@ describeEmbeddedPostgres("blocked stale recovery", () => {
   const readIssue = (id: string) => db.select().from(issues).where(eq(issues.id, id)).then((r) => r[0]!);
   const comments = (id: string) => db.select().from(issueComments).where(eq(issueComments.issueId, id));
   const T0 = new Date("2026-12-24T10:00:00Z");
-  const OPTS = { now: T0, limit: 50, throttleMs: 24 * HOUR, staleBlockerMs: 3 * DAY, enabled: true };
+  const OPTS = { now: T0, intervalMs: 0, limit: 50, throttleMs: 24 * HOUR, staleBlockerMs: 3 * DAY, enabled: true };
 
   it("A: bloccanti chiusi -> todo, commento, wake", async () => {
     const c = await seedCompany();
@@ -236,15 +247,14 @@ describeEmbeddedPostgres("blocked stale recovery", () => {
     expect(w.calls[0]!.opts.reason).toBe(BLOCKED_WITHOUT_LIVE_BLOCKER_WAKE_REASON);
   });
 
-  it("B: solo descrittore con owner non agente -> wake; con owner agente -> niente", async () => {
+  it("B: descrittore con owner (board o agente) -> niente", async () => {
     const c = await seedCompany();
     const a = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, unblockDescriptor: { owner: "board", action: "Rivedi" } });
     const b = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, unblockDescriptor: { owner: { agentId: c.agentId }, action: "Rivedi" } });
     const w = fakeWakeups();
     await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
-    const ids = w.calls.map((x) => x.opts.payload.issueId);
-    expect(ids).toEqual([a]);
-    expect(b).not.toBe(a);
+    expect(w.calls).toHaveLength(0);
+    expect(a).not.toBe(b);
   });
 
   it("B: interazione pendente -> niente", async () => {
@@ -269,6 +279,8 @@ describeEmbeddedPostgres("blocked stale recovery", () => {
     expect((await comments(blocker)).length).toBe(1);
     expect(w.calls[0]!.agentId).toBe(c.agentId);
     expect(w.calls[0]!.opts.reason).toBe(BLOCKED_BLOCKER_STALE_WAKE_REASON);
+    expect(w.calls[0]!.opts.contextSnapshot.commentId).toEqual(expect.any(String));
+    expect(w.calls[0]!.opts.payload.commentId).toEqual(expect.any(String));
   });
 
   it("C: bloccante fermo da piu' di 3 giorni con agente -> wake all'agente del bloccante", async () => {
@@ -287,7 +299,9 @@ describeEmbeddedPostgres("blocked stale recovery", () => {
     const w = fakeWakeups();
     await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
     expect(w.calls[0]!.agentId).toBe(blockerAgent);
-    expect((await comments(blocker)).length).toBe(1);
+    const onBlocker = await comments(blocker);
+    expect(onBlocker.length).toBe(1);
+    expect(w.calls[0]!.opts.contextSnapshot.commentId).toBe(onBlocker[0]!.id);
   });
 
   it("C: bloccante vivo e recente -> niente", async () => {
@@ -341,6 +355,135 @@ describeEmbeddedPostgres("blocked stale recovery", () => {
     const r = await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, { ...OPTS, enabled: false });
     expect(r.woken).toBe(0);
     expect(w.calls).toHaveLength(0);
+  });
+
+  it("enqueueWakeup che lancia: 3 giri, un solo commento", async () => {
+    const c = await seedCompany();
+    const dep = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    const boom = vi.fn(async () => { throw new Error("agent.not_invokable"); });
+    for (let i = 0; i < 3; i += 1) {
+      const r = await reconcileBlockedStaleIssues(db, { enqueueWakeup: boom as any }, { ...OPTS, now: new Date(T0.getTime() + i * 10 * 60_000) });
+      expect(r.failed).toBe(0);
+    }
+    expect((await comments(dep)).length).toBe(1);
+  });
+
+  it("agenti in pausa o terminati non sono candidati", async () => {
+    const c = await seedCompany();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, c.agentId));
+    await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    const w = fakeWakeups();
+    const r = await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
+    expect(r.checked).toBe(0);
+    expect(w.calls).toHaveLength(0);
+  });
+
+  it("C: agente del bloccante in pausa -> ripiega sul task bloccato", async () => {
+    const c = await seedCompany();
+    const paused = randomUUID();
+    await db.insert(agents).values({
+      id: paused, companyId: c.companyId, name: "Fermo", role: "engineer", status: "paused", adapterType: "test_adapter",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    const blocker = await insertIssue(c, { status: "in_progress", assigneeAgentId: paused, updatedAt: new Date(T0.getTime() - 4 * DAY) });
+    const dep = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    await block(c, blocker, dep);
+    const w = fakeWakeups();
+    await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
+    expect(w.calls).toHaveLength(1);
+    expect(w.calls[0]!.agentId).toBe(c.agentId);
+    expect((await comments(dep)).length).toBe(1);
+  });
+
+  it("tetto ai tentativi: dopo 2 marchi una sola escalation al responsabile, poi silenzio", async () => {
+    const c = await seedCompany();
+    const boss = randomUUID();
+    await db.insert(agents).values({
+      id: boss, companyId: c.companyId, name: "Capo", role: "cto", status: "idle", adapterType: "test_adapter",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await db.update(agents).set({ reportsTo: boss }).where(eq(agents.id, c.agentId));
+    const dep = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, blockedTransitionAt: new Date(T0.getTime() - 10 * DAY) });
+    const w = fakeWakeups();
+    const run = (h: number) => reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, { ...OPTS, now: new Date(T0.getTime() + h * HOUR) });
+    await run(0);
+    await run(25);
+    const third = await run(50);
+    expect(third.escalated).toBe(1);
+    expect(w.calls.at(-1)!.agentId).toBe(boss);
+    const fourth = await run(80);
+    expect(fourth.exhaustedSilenced).toBe(1);
+    expect(w.calls).toHaveLength(3);
+    const ex = await db.select().from(activityLog).where(eq(activityLog.action, BLOCKED_STALE_RECOVERY_EXHAUSTED_ACTION));
+    expect(ex).toHaveLength(1);
+    expect((await comments(dep)).length).toBe(3);
+  });
+
+  it("tetto ai tentativi senza responsabile: solo il log, nessun wake", async () => {
+    const c = await seedCompany();
+    await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId, blockedTransitionAt: new Date(T0.getTime() - 10 * DAY) });
+    const w = fakeWakeups();
+    const run = (h: number) => reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, { ...OPTS, now: new Date(T0.getTime() + h * HOUR) });
+    await run(0); await run(25);
+    const r = await run(50);
+    expect(r.escalated).toBe(1);
+    expect(w.calls).toHaveLength(2);
+  });
+
+  it("C: un bloccante condiviso riceve un solo commento", async () => {
+    const c = await seedCompany();
+    const blocker = await insertIssue(c, { status: "backlog" });
+    const d1 = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    const d2 = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    await block(c, blocker, d1);
+    await block(c, blocker, d2);
+    const w = fakeWakeups();
+    await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
+    expect((await comments(blocker)).length).toBe(1);
+    expect(w.calls).toHaveLength(2);
+  });
+
+  it("C: bloccante in backlog gia' coperto dall'allarme dedicato -> niente", async () => {
+    const c = await seedCompany();
+    const blocker = await insertIssue(c, { status: "backlog" });
+    const dep = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    await block(c, blocker, dep);
+    await db.insert(activityLog).values({
+      companyId: c.companyId, actorType: "system", actorId: "issue_blocker_backlog_alarm",
+      action: "issue.blocker_backlog_alarm_wake_queued", entityType: "issue", entityId: dep,
+      details: { blockerIssueId: blocker },
+    } as any);
+    const w = fakeWakeups();
+    await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, OPTS);
+    expect(w.calls).toHaveLength(0);
+    expect((await comments(blocker)).length).toBe(0);
+  });
+
+  it("passaggio al massimo ogni 10 minuti", async () => {
+    const c = await seedCompany();
+    await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    const w = fakeWakeups();
+    const o = { ...OPTS, intervalMs: 10 * 60_000, throttleMs: 1 };
+    await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, o);
+    const r = await reconcileBlockedStaleIssues(db, { enqueueWakeup: w.enqueueWakeup }, { ...o, now: new Date(T0.getTime() + 60_000) });
+    expect(r.intervalSkipped).toBe(1);
+  });
+
+  it("il wake di C passa l'admission reale di heartbeat e non finisce skipped issue_dependencies_blocked", async () => {
+    const c = await seedCompany();
+    await db.update(companies).set({ defaultResponsibleUserId: "responsible-user" }).where(eq(companies.id, c.companyId));
+    const blocker = await insertIssue(c, { status: "backlog" });
+    const dep = await insertIssue(c, { status: "blocked", assigneeAgentId: c.agentId });
+    await block(c, blocker, dep);
+    const hb = heartbeatService(db);
+    const r = await hb.reconcileBlockedStaleIssues({ now: T0 });
+    expect(r.blockerStale).toBe(1);
+    const reqs = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, c.agentId));
+    const mine = reqs.filter((q) => q.reason === BLOCKED_BLOCKER_STALE_WAKE_REASON);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]!.status).not.toBe("skipped");
+    expect(JSON.stringify(reqs)).not.toContain("issue_dependencies_blocked");
+    await hb.drainActiveRunExecutions();
   });
 
   it("wake rifiutato: il giro e' marcato lo stesso, niente commenti ripetuti", async () => {
