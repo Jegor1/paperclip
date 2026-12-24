@@ -48,4 +48,16 @@ describe("Jegor outside the world (T044, FR-033)", () => {
     expect(code(() => assertAgentAssignmentToUserAllowed(board, { assigneeUserId: "u1", description: "" }))).toBeNull();
     expect(code(() => assertAgentMentionAllowed(board, { commentBody: mention, issueDescription: "" }))).toBeNull();
   });
+
+  it("with CLIPCITY_JEGOR_USER_IDS set, only Jegor is protected (FR-033)", () => {
+    process.env.CLIPCITY_JEGOR_USER_IDS = "jegor-id";
+    try {
+      expect(code(() => assertAgentAssignmentToUserAllowed(agent, { assigneeUserId: "other", description: "" }))).toBeNull();
+      expect(code(() => assertAgentAssignmentToUserAllowed(agent, { assigneeUserId: "jegor-id", description: "" }))).toBe(JEGOR_OUTSIDE_WORLD_CODE);
+      expect(code(() => assertAgentMentionAllowed(agent, { commentBody: "[@X](user://other)", issueDescription: "" }))).toBeNull();
+      expect(code(() => assertAgentMentionAllowed(agent, { commentBody: "[@J](user://jegor-id)", issueDescription: "" }))).toBe(JEGOR_OUTSIDE_WORLD_CODE);
+    } finally {
+      delete process.env.CLIPCITY_JEGOR_USER_IDS;
+    }
+  });
 });
