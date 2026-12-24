@@ -14569,6 +14569,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       status: "in_progress",
       runStatus: "failed",
       retryReason: "issue_continuation_needed",
+      runErrorCode: "adapter_exit_code",
     });
     const heartbeat = heartbeatService(db);
 

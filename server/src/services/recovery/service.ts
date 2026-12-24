@@ -832,9 +832,10 @@ export function classifyContinuationFailure(
   }
   // Giro perso per un riavvio del server o un processo morto: causa
   // infrastrutturale, non dell'agente. Non consuma l'unico tentativo di
-  // continuazione (default = 1); si riprova con backoff breve e solo dopo
-  // INFRA_LOSS_CONTINUATION_MAX_ATTEMPTS perdite consecutive il task
-  // passa a blocked, cosi un task che perde sempre il processo escala comunque.
+  // continuazione (default = 1); si riprova con backoff breve. Il tetto
+  // effettivo e' il budget limitato dei retry transitori (scheduleBoundedRetryForRun,
+  // 2 tentativi): esaurito quello il task passa a blocked, cosi un task che perde
+  // sempre il processo escala comunque.
   if (errorCode && INFRA_LOSS_CONTINUATION_ERROR_CODES.has(errorCode)) {
     return {
       kind: "transient_infra",
