@@ -2096,6 +2096,9 @@ async function startServerWithDatabaseTeardown(
               }
             })
             .then(async () => {
+              await heartbeat.reconcileReassignCancelledWakes();
+            })
+            .then(async () => {
               const reconciled = await heartbeat.reconcileTaskWatchdogs();
               reportIncompleteWatchdogScans(reconciled, "periodic");
               if (reconciled.triggered > 0) {

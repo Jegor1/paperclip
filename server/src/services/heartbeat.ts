@@ -1713,6 +1713,10 @@ export function heartbeatService(
     return recovery.reconcileResolvedDependencyWakeBackstop(opts);
   }
 
+  async function reconcileReassignCancelledWakes(opts?: { companyId?: string | null; now?: Date }) {
+    return recovery.reconcileReassignCancelledWakes(opts);
+  }
+
   // Await every background heartbeat execution that is currently in flight. A
   // draining run can, in its finally block, promote and dispatch the next queued
   // run for the same agent — that follow-up execution is registered in the set
@@ -4305,6 +4309,7 @@ export function heartbeatService(
     sweepStaleIssueLocks,
 
     reconcileResolvedDependencyWakes,
+    reconcileReassignCancelledWakes,
 
     scanSilentActiveRuns,
 
