@@ -14472,6 +14472,8 @@ export function issueRoutes(
               existing.id,
             )
           : null;
+      // AGE-11253: recovery authority already vetted a status release of a board-parked repair.
+      let boardRecoveryReleaseAuthorized = false;
       if (recoveryRelevantSourceMutationRequested) {
         const delegatedReassignmentTarget = normalizedAssigneeAgentId !== undefined &&
           req.body.status === undefined && req.body.assigneeUserId === undefined &&
@@ -14484,6 +14486,14 @@ export function issueRoutes(
           activeRecoveryActionBeforeUpdate,
           { source: "issue_update", reassignmentTargetAgentId: delegatedReassignmentTarget },
         );
+        boardRecoveryReleaseAuthorized =
+          activeRecoveryActionBeforeUpdate?.ownerType === "board" &&
+          (activeRecoveryActionBeforeUpdate.kind === "deliberate_wait_without_target" ||
+            activeRecoveryActionBeforeUpdate.kind === "stranded_assigned_issue") &&
+          normalizedAssigneeAgentId === undefined &&
+          req.body.assigneeUserId === undefined &&
+          (req.body.status === "todo" || req.body.status === "in_review" ||
+            (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0));
         const recoveryRestrictedSourceMutationRequested =
           activeRecoveryActionBeforeUpdate != null &&
           (updateFields.status === "done" ||
@@ -14513,6 +14523,7 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
+        !boardRecoveryReleaseAuthorized &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing))
       ) {
         return;
