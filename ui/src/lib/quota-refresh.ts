@@ -28,3 +28,19 @@ export function quotaUnavailableMessage(hasPreviousWindows: boolean): string {
     ? "Showing the last available quota. Updates will resume automatically."
     : "Subscription quota is currently unavailable. Check usage with your provider.";
 }
+
+const QUOTA_ERROR_MESSAGES: Record<string, (provider: string) => string> = {
+  credentials_unavailable: () => "Subscription account not connected or its sign-in was revoked. Connect or reconnect it in AI connections.",
+  authentication_required: () => "The provider rejected the saved sign-in. Sign in again in AI connections.",
+  permission_denied: (provider) => provider === "anthropic"
+    ? "The Claude token cannot read usage: the usage API requires the user:profile scope, which setup tokens do not have. Reconnect with a full Claude sign-in."
+    : "The provider denied access to the usage API for this account.",
+  provider_unavailable: () => "The provider usage API did not respond in time or returned an error. It will retry automatically.",
+};
+
+/** AGE-10963: name the error family on the Costs page instead of one generic text. */
+export function quotaErrorMessage(errorFamily: string | null | undefined, provider: string, hasPreviousWindows: boolean): string {
+  if (hasPreviousWindows && (!errorFamily || !invalidCredentials.has(errorFamily))) return quotaUnavailableMessage(true);
+  const message = errorFamily ? QUOTA_ERROR_MESSAGES[errorFamily] : undefined;
+  return message ? `${message(provider)} (${errorFamily})` : quotaUnavailableMessage(hasPreviousWindows);
+}
