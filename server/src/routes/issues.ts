@@ -14479,7 +14479,14 @@ export function issueRoutes(
       });
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
+      // Un agente che resta in blocked ma sostituisce i blocker (es. lista vuota o
+      // blocker chiusi) lascia il task senza nessuno che lo risvegli: stessa guardia.
+      const replacingBlockersWhileBlocked =
+        existing.status === "blocked" &&
+        nextStatus === "blocked" &&
+        req.actor.type === "agent" &&
+        Array.isArray(req.body.blockedByIssueIds);
+      if (enteringBlocked || replacingBlockersWhileBlocked) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -14532,10 +14539,11 @@ export function issueRoutes(
             companyId: existing.companyId,
             existingIssueId: existing.id,
             blockedByIssueIds: requestedBlockerIds,
-            unblockDescriptor: descriptor,
+            unblockDescriptor: descriptor ?? (replacingBlockersWhileBlocked ? existing.unblockDescriptor : null),
           });
         }
         if (
+          enteringBlocked &&
           !hasUnresolvedBlocker &&
           !pendingInteraction &&
           !pendingApproval &&
