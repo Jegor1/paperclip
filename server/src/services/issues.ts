@@ -11061,7 +11061,16 @@ export function issueService(db: Db) {
       dbOrTx: any = db,
       postCommitActivityPublications?: ActivityPublication[],
       postCommitActions?: IssuePostCommitAction[],
-      options: { bindRuntimeSharedWorkspace?: boolean } = {},
+      options: {
+        bindRuntimeSharedWorkspace?: boolean;
+        /**
+         * Server-owned board escalation of stranded work (recovery service):
+         * the write only surfaces existing work to the board through a
+         * board-owned recovery action, so it keeps the current agent even when
+         * that agent can no longer take work. User and agent writes never set it.
+         */
+        keepExistingAgentForBoardEscalation?: boolean;
+      } = {},
     ) => {
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
@@ -11225,15 +11234,29 @@ export function issueService(db: Db) {
       if (["todo", "in_progress", "blocked", "in_review"].includes(patch.status ?? existing.status) &&
           !(issueData.assigneeAgentId !== undefined ? issueData.assigneeAgentId : existing.assigneeAgentId) &&
           !(issueData.assigneeUserId !== undefined ? issueData.assigneeUserId : existing.assigneeUserId)) {
-        issueData.assigneeAgentId = await resolveIssueFallbackAssignee(dbOrTx, {
+        const fallbackOwnerId = await resolveIssueFallbackAssignee(dbOrTx, {
           companyId: existing.companyId,
           projectId: issueData.projectId !== undefined ? issueData.projectId : existing.projectId,
           parentId: issueData.parentId !== undefined ? issueData.parentId : existing.parentId,
           createdByAgentId: existing.createdByAgentId,
           previousAssigneeAgentId: existing.assigneeAgentId,
         });
-        if (!issueData.assigneeAgentId) throw unprocessable("Open work requires an assignable department owner");
-        patch.assigneeAgentId = issueData.assigneeAgentId;
+        if (fallbackOwnerId) {
+          issueData.assigneeAgentId = fallbackOwnerId;
+          patch.assigneeAgentId = fallbackOwnerId;
+        } else if (
+          issueData.status !== undefined ||
+          issueData.assigneeAgentId !== undefined ||
+          issueData.assigneeUserId !== undefined
+        ) {
+          // This write sets the status or the owner, so it would itself leave
+          // open work without an owner.
+          throw unprocessable("Open work requires an assignable department owner");
+        }
+        // Otherwise the write touches neither status nor owner of work that was
+        // already ownerless and no owner is reachable: it cannot create the
+        // violation, so it proceeds and the orphan-assignment recovery repairs
+        // the row once an owner exists.
       }
       const nextAssigneeAgentId =
         issueData.assigneeAgentId !== undefined
@@ -11289,7 +11312,8 @@ export function issueService(db: Db) {
       const shouldValidateNextAssignee =
         Boolean(nextAssigneeAgentId) &&
         (issueData.assigneeAgentId !== undefined ||
-          (patch.status !== undefined && ["todo", "in_progress", "blocked", "in_review"].includes(patch.status)));
+          (patch.status !== undefined && ["todo", "in_progress", "blocked", "in_review"].includes(patch.status) &&
+            !(options.keepExistingAgentForBoardEscalation && patch.status === "blocked")));
       if (shouldValidateNextAssignee) {
         await assertAssignableAgent(
           dbOrTx as Db,

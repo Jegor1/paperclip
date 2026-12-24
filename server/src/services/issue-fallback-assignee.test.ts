@@ -99,4 +99,25 @@ describe("open issue owner fallback", () => {
     const [saved] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, draft!.id));
     expect(saved?.status).toBe("backlog");
   });
+
+  it("repairs legacy ownerless open work on any write when an owner is reachable", async () => {
+    const f = await fixture();
+    const [orphan] = await db.insert(issues).values({
+      companyId: f.companyId, title: "Legacy orphan", status: "todo", projectId: f.project.id,
+    }).returning();
+    const updated = await issueService(db).update(orphan!.id, { title: "Legacy orphan, renamed" });
+    expect(updated?.assigneeAgentId).toBe(f.lead.id);
+  });
+
+  it("never lets a status or owner write leave open work ownerless, but does not block other writes", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "No owner yet", issuePrefix: `L${companyId.slice(0, 6)}` });
+    const [orphan] = await db.insert(issues).values({
+      companyId, title: "Legacy orphan", status: "todo",
+    }).returning();
+    await expect(issueService(db).update(orphan!.id, { status: "in_progress" })).rejects.toMatchObject({ status: 422 });
+    await expect(issueService(db).update(orphan!.id, { assigneeAgentId: null })).rejects.toMatchObject({ status: 422 });
+    const renamed = await issueService(db).update(orphan!.id, { title: "Renamed while waiting for an owner" });
+    expect(renamed).toMatchObject({ status: "todo", assigneeAgentId: null, title: "Renamed while waiting for an owner" });
+  });
 });

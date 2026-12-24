@@ -2313,6 +2313,38 @@ export function recoveryService(
     return Boolean(budgetBlock);
   }
 
+  /**
+   * The new owner of reassigned orphaned work is not woken while something
+   * else owns the wait: a pending thread interaction, an unfinished session
+   * goal, or an operator Stop as the latest run on the issue. The owner is
+   * still recorded, so the work never stays ownerless (AGE-8474).
+   */
+  async function orphanWaitOwnedElsewhere(companyId: string, issueId: string) {
+    const pendingInteraction = await db
+      .select({ id: issueThreadInteractions.id })
+      .from(issueThreadInteractions)
+      .where(and(
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.status, "pending"),
+      ))
+      .limit(1);
+    if (pendingInteraction.length > 0) return true;
+    const unfinishedGoal = await db
+      .select({ id: agentTaskSessions.id })
+      .from(agentTaskSessions)
+      .where(and(
+        eq(agentTaskSessions.companyId, companyId),
+        eq(agentTaskSessions.taskKey, issueId),
+        sql`${agentTaskSessions.goalStatus} is not null`,
+        sql`${agentTaskSessions.goalStatus} <> 'complete'`,
+      ))
+      .limit(1);
+    if (unfinishedGoal.length > 0) return true;
+    const latestRun = await getLatestIssueRun(companyId, issueId);
+    return Boolean(latestRun && isOperatorCancelledRun(latestRun, latestRun.agentId));
+  }
+
   async function reconcileUnassignedBlockingIssues() {
     const candidates = await db
       .select({
@@ -2402,7 +2434,10 @@ export function recoveryService(
         },
       });
 
-      if (candidate.status !== "todo" && candidate.status !== "in_progress") {
+      if (
+        (candidate.status !== "todo" && candidate.status !== "in_progress") ||
+        (await orphanWaitOwnedElsewhere(candidate.companyId, candidate.id))
+      ) {
         assigned += 1;
         issueIds.push(candidate.id);
         continue;
@@ -4324,7 +4359,7 @@ export function recoveryService(
       status: "blocked",
       blockedByIssueIds: blockerIds,
       companyGuard: input.issue.companyId,
-    }, tx, publications, postCommitActions);
+    }, tx, publications, postCommitActions, { keepExistingAgentForBoardEscalation: true });
     if (!updated) return null;
     if (isProviderQuotaWait) return updated;
     const sourceAssigneePreserved =

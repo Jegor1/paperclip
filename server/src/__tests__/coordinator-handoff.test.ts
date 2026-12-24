@@ -82,7 +82,10 @@ const support = await getEmbeddedPostgresTestSupport();
     const result = await f.service.acceptSuggestedTasks(source, suggestion.id, {}, { userId: f.userId });
     const [task] = await db.select().from(issues).where(eq(issues.id, result.createdIssues[0]!.id));
     expect(task).toMatchObject({
-      assigneeAgentId: mode === "agent" ? otherAgent.id : mode === "person" || mode === "non-chat" ? null : f.agentId,
+      // Non-chat open work is never ownerless (AGE-8474): it gets the
+      // reachable department owner instead of staying unassigned.
+      assigneeAgentId: mode === "agent" ? otherAgent.id : mode === "person" ? null
+        : mode === "non-chat" ? expect.any(String) : f.agentId,
       assigneeUserId: mode === "person" ? f.userId : null,
     });
   });

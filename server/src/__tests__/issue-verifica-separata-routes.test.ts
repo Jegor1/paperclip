@@ -208,9 +208,9 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
 
   it("POST /verifica scrive la prima Verifica con la connessione esclusiva, la seconda volta è 409", async () => {
     // Un task vecchio, nato prima della regola: nessuna Verifica né in tabella né nella descrizione.
-    const { companyId, runId, app } = await seed();
+    const { companyId, agentId, runId, app } = await seed();
     const issue = { id: randomUUID() };
-    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium",
+    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium", assigneeAgentId: agentId,
       description: "Solo il lavoro, senza condizioni." });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
     expect(await storedRows(issue.id)).toHaveLength(0);
@@ -223,10 +223,10 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
   });
 
   it("POST /verifica riprende la copia dopo un errore senza cambiare la riga autorevole", async () => {
-    const { companyId, runId, app } = await seed();
+    const { companyId, agentId, runId, app } = await seed();
     const issueId = randomUUID();
     const originalDescription = "Solo il lavoro, senza condizioni.";
-    await db.insert(issues).values({ id: issueId, companyId, title: "Vecchio", status: "todo", priority: "medium",
+    await db.insert(issues).values({ id: issueId, companyId, title: "Vecchio", status: "todo", priority: "medium", assigneeAgentId: agentId,
       description: originalDescription });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
 
@@ -301,9 +301,9 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
   });
 
   it("prima Verifica via PATCH con la scrittura esclusiva che fallisce: 503 e descrizione invariata", async () => {
-    const { companyId, runId, app } = await seed();
+    const { companyId, agentId, runId, app } = await seed();
     const issue = { id: randomUUID() };
-    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium",
+    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium", assigneeAgentId: agentId,
       description: "Solo il lavoro, senza condizioni." });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
     setVerificaWriter(failingWriter({ insert: async () => { throw new Error("connessione caduta"); } }));
@@ -320,9 +320,9 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
   });
 
   it("POST /verifica con la scrittura esclusiva che fallisce: 503, niente cambia", async () => {
-    const { companyId, runId, app } = await seed();
+    const { companyId, agentId, runId, app } = await seed();
     const issue = { id: randomUUID() };
-    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium",
+    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium", assigneeAgentId: agentId,
       description: "Solo il lavoro, senza condizioni." });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
     setVerificaWriter(failingWriter({ insert: async () => { throw new Error("connessione caduta"); } }));
@@ -380,7 +380,7 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
   // QA su 46b832430d: la riga si scrive su un'altra connessione prima del commit del task. Se il task poi non arriva
   // al commit la riga resta (il DB non la lascia cancellare): non deve diventare la Verifica di un testo diverso.
   it("errore dopo la scrittura alla creazione: nessun task; lo stesso id con un testo diverso riceve 409", async () => {
-    const { companyId, app } = await seed();
+    const { companyId, agentId, app } = await seed();
     const before = await issueCount(companyId);
     let orphanId = "";
     setVerificaWriter(failingWriter({
@@ -399,13 +399,13 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     setVerificaWriter(realWriter);
     const altra = "- un'altra condizione, scritta dopo";
     await expect(issueService(db).create(companyId, {
-      id: orphanId, title: "Riprova", description: `Fai la cosa.\n\n## Verifica\n\n${altra}\n`, status: "todo",
+      id: orphanId, title: "Riprova", description: `Fai la cosa.\n\n## Verifica\n\n${altra}\n`, status: "todo", assigneeAgentId: agentId,
     } as never)).rejects.toMatchObject({ status: 409, details: { code: "verifica_presente_diversa" } });
     expect(await issueCount(companyId)).toBe(before);
     expect((await storedRows(orphanId))[0]).toMatchObject({ testo: VERIFICA, origine: "crea-task" });
 
     const ripreso = await issueService(db).create(companyId, {
-      id: orphanId, title: "Riprova", description: DESC, status: "todo",
+      id: orphanId, title: "Riprova", description: DESC, status: "todo", assigneeAgentId: agentId,
     } as never);
     expect(ripreso.id).toBe(orphanId);
     const got = await request(app).get(`/api/issues/${orphanId}`).expect(200);
@@ -415,9 +415,9 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
   // Sul task esistente la riga rimasta è già la Verifica autorevole (la lettura la mostra): un testo diverso è una
   // modifica e riceve 403 come le altre; lo stesso testo completa la copia nella descrizione.
   it("errore dopo la scrittura nella prima PATCH: la riga vale, un testo diverso riceve 403", async () => {
-    const { companyId, runId, app } = await seed();
+    const { companyId, agentId, runId, app } = await seed();
     const issue = { id: randomUUID() };
-    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium",
+    await db.insert(issues).values({ id: issue.id, companyId, title: "Vecchio", status: "todo", priority: "medium", assigneeAgentId: agentId,
       description: "Solo il lavoro, senza condizioni." });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
     setVerificaWriter(failingWriter({

@@ -38,6 +38,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import {
   clampIssueListLimit,
@@ -62,13 +63,16 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-async function seedIssueCompany(db: ReturnType<typeof createDb>, companyId: string) {
+async function seedIssueCompany(db: ReturnType<typeof createDb>, companyId: string): Promise<string> {
   await db.insert(companies).values({
     id: companyId,
     name: "Paperclip",
     issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
     requireBoardApprovalForNewAgents: false,
   });
+  // Open work always needs an active owner (AGE-8474): the company fixture
+  // carries a reachable department owner for tasks created without assignee.
+  return seedDepartmentOwner(db, companyId);
 }
 
 async function seedWorkspaceProject(db: ReturnType<typeof createDb>, companyId: string, projectId: string) {
@@ -940,7 +944,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       status: "terminated",
     }));
     const issue = await svc.create(companyId, {
-      title: "Checkout must stay unassigned",
+      title: "Checkout must keep its owner",
       description: null,
       status: "todo",
       priority: "medium",
@@ -962,8 +966,10 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       .from(issues)
       .where(eq(issues.id, issue.id))
       .then((rows) => rows[0] ?? null);
+    // Open work keeps its department owner (AGE-8474); the terminated agent never takes it.
+    expect(issue.assigneeAgentId).not.toBeNull();
     expect(persisted).toMatchObject({
-      assigneeAgentId: null,
+      assigneeAgentId: issue.assigneeAgentId,
       status: "todo",
     });
   });
@@ -4066,6 +4072,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       requireBoardApprovalForNewAgents: false,
     });
+    await seedDepartmentOwner(db, companyId);
     await db.insert(issues).values({
       id: parentIssueId,
       companyId,
@@ -4244,7 +4251,9 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     const companyId = randomUUID();
     const issueId = randomUUID();
     const blockerId = randomUUID();
-    await seedIssueCompany(db, companyId);
+    // Open work carries its active owner (AGE-8474), so a field-only update
+    // receipt reports just the fields it changed.
+    const ownerId = await seedIssueCompany(db, companyId);
     await db.insert(issues).values([
       {
         id: issueId,
@@ -4252,6 +4261,7 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
         title: "Receipt issue",
         description: "old description",
         status: "todo",
+        assigneeAgentId: ownerId,
         priority: "medium",
       },
       {
@@ -4259,6 +4269,7 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
         companyId,
         title: "Blocker",
         status: "todo",
+        assigneeAgentId: ownerId,
         priority: "high",
       },
     ]);

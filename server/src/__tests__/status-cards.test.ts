@@ -1,3 +1,4 @@
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -108,7 +109,10 @@ describeEmbeddedPostgres("status card routes", () => {
       .insert(companies)
       .values({ name: "Status Cards Co", issuePrefix: `SC${randomUUID().slice(0, 6).toUpperCase()}` })
       .returning()
-      .then((rows) => rows[0]!);
+      .then(async (rows) => {
+        await seedDepartmentOwner(db, rows[0]!.id);
+        return rows[0]!;
+      });
   }
 
   async function enableStatusCards() {
