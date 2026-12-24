@@ -1,5 +1,6 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
+import { agentBlockedTransitionError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
 import { assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
@@ -12529,6 +12530,15 @@ export function issueRoutes(
         return;
       }
     }
+      if (req.actor.type === "agent" && typeof rawCreateBody.assigneeUserId === "string") {
+        const humanError = agentHumanAssignmentError({
+          labelNames: await resolveLabelNames(
+            companyId,
+            ((rawCreateBody as { labelIds?: string[] }).labelIds) ?? [],
+          ),
+        });
+        if (humanError) throw unprocessable(humanError);
+      }
       const createAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId }),
         parentIssueId: createBody.parentId ?? null,
@@ -13776,6 +13786,13 @@ export function issueRoutes(
     if (active) throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
   }
 
+  async function resolveLabelNames(companyId: string, labelIds: string[]): Promise<string[]> {
+    if (labelIds.length === 0) return [];
+    const wanted = new Set(labelIds);
+    const all = await svc.listLabels(companyId);
+    return all.filter((label) => wanted.has(label.id)).map((label) => label.name);
+  }
+
   router.patch(
     "/issues/:id",
     captureVerificaField,
@@ -14379,6 +14396,40 @@ export function issueRoutes(
             throw unprocessable(
               "Unblock owner user must be an active company member",
             );
+        }
+      }
+      if (req.actor.type === "agent") {
+        if (
+          updateFields.status === "blocked" &&
+          existing.status !== "blocked" &&
+          (await resolveTaskWatchdogMutationScope(db, req.actor)).kind === "none"
+        ) {
+          const requestedIds = Array.isArray(req.body.blockedByIssueIds)
+            ? [...new Set(req.body.blockedByIssueIds as string[])]
+            : null;
+          const blockers = requestedIds
+            ? (
+                await Promise.all(requestedIds.map((blockerId) => svc.getById(blockerId)))
+              ).filter((row): row is NonNullable<typeof row> => !!row && row.companyId === existing.companyId)
+            : (await svc.getRelationSummaries(existing.id)).blockedBy;
+          const blockedError = agentBlockedTransitionError({
+            blockers,
+            ownerAgentId:
+              descriptor && typeof descriptor === "object" && descriptor.owner !== "board" && "agentId" in descriptor.owner
+                ? descriptor.owner.agentId
+                : null,
+          });
+          if (blockedError) throw unprocessable(blockedError);
+        }
+        if (
+          typeof updateFields.assigneeUserId === "string" &&
+          updateFields.assigneeUserId !== existing.assigneeUserId
+        ) {
+          const labelIds = (updateFields.labelIds as string[] | undefined) ?? existing.labelIds ?? [];
+          const humanError = agentHumanAssignmentError({
+            labelNames: await resolveLabelNames(existing.companyId, labelIds),
+          });
+          if (humanError) throw unprocessable(humanError);
         }
       }
       const enteringBlocked =
