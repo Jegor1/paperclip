@@ -1,5 +1,6 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
+import { agentBlockedTransitionError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
 import { assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
@@ -12529,6 +12530,19 @@ export function issueRoutes(
         return;
       }
     }
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: rawCreateBody.assigneeUserId,
+        description: rawCreateBody.description,
+        creatorAgentId: req.actor.agentId,
+      });
+      if (createBody.status === "blocked") {
+        await assertAgentBlockedAllowed(req, {
+          companyId,
+          existingIssueId: null,
+          blockedByIssueIds: Array.isArray(createBody.blockedByIssueIds) ? createBody.blockedByIssueIds : [],
+          unblockDescriptor: (createBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
+        });
+      }
       const createAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId }),
         parentIssueId: createBody.parentId ?? null,
@@ -12891,6 +12905,19 @@ export function issueRoutes(
           ? { assigneeAgentId: normalizedAssigneeAgentId }
           : {}),
       };
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: createBody.assigneeUserId,
+        description: createBody.description,
+        creatorAgentId: req.actor.agentId,
+      });
+      if (createBody.status === "blocked") {
+        await assertAgentBlockedAllowed(req, {
+          companyId: parent.companyId,
+          existingIssueId: null,
+          blockedByIssueIds: Array.isArray(createBody.blockedByIssueIds) ? createBody.blockedByIssueIds : [],
+          unblockDescriptor: (createBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
+        });
+      }
       const childAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId: parent.companyId, parentId: parent.id }),
         parentIssueId: parent.id,
@@ -13130,6 +13157,19 @@ export function issueRoutes(
             ? { assigneeAgentId: normalizedAssigneeAgentId }
             : {}),
         };
+        assertAgentHumanAssignmentAllowed(req, {
+          assigneeUserId: childBody.assigneeUserId,
+          description: childBody.description,
+          creatorAgentId: req.actor.agentId,
+        });
+        if (childBody.status === "blocked") {
+          await assertAgentBlockedAllowed(req, {
+            companyId: sourceIssue.companyId,
+            existingIssueId: null,
+            blockedByIssueIds: Array.isArray(childBody.blockedByIssueIds) ? childBody.blockedByIssueIds : [],
+            unblockDescriptor: (childBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
+          });
+        }
         requestedChildren.push(childBody);
         assertNoAgentHostWorkspaceCommandMutation(
           req,
@@ -13776,6 +13816,56 @@ export function issueRoutes(
     if (active) throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
   }
 
+  // AGE-11038 A: un agente non porta un task in blocked senza un blocker vivo.
+  async function assertAgentBlockedAllowed(
+    req: Request,
+    input: {
+      companyId: string;
+      existingIssueId: string | null;
+      blockedByIssueIds: string[] | null;
+      unblockDescriptor?: { owner?: unknown } | null;
+    },
+  ) {
+    if (req.actor.type !== "agent") return;
+    if ((await resolveTaskWatchdogMutationScope(db, req.actor)).kind !== "none") return;
+    const blockers = input.blockedByIssueIds
+      ? (
+          await Promise.all(
+            [...new Set(input.blockedByIssueIds)].map((blockerId) => svc.getById(blockerId)),
+          )
+        ).filter((row): row is NonNullable<typeof row> => !!row && row.companyId === input.companyId)
+      : input.existingIssueId
+        ? (await svc.getRelationSummaries(input.existingIssueId)).blockedBy
+        : [];
+    const owner = input.unblockDescriptor?.owner as { agentId?: string } | "board" | undefined;
+    const error = agentBlockedTransitionError({
+      blockers,
+      ownerAgentId:
+        owner && typeof owner === "object" && typeof owner.agentId === "string" ? owner.agentId : null,
+    });
+    if (error) throw unprocessable(error);
+  }
+
+  // AGE-11038 B: un agente non assegna task a utenti umani senza il marcatore per-jegor.
+  function assertAgentHumanAssignmentAllowed(
+    req: Request,
+    input: {
+      assigneeUserId: unknown;
+      currentAssigneeUserId?: string | null;
+      description: string | null | undefined;
+      creatorAgentId: string | null | undefined;
+    },
+  ) {
+    if (req.actor.type !== "agent") return;
+    if (typeof input.assigneeUserId !== "string") return;
+    if (input.assigneeUserId === (input.currentAssigneeUserId ?? null)) return;
+    const error = agentHumanAssignmentError({
+      description: input.description,
+      creatorAgentId: input.creatorAgentId,
+    });
+    if (error) throw unprocessable(error);
+  }
+
   router.patch(
     "/issues/:id",
     captureVerificaField,
@@ -14381,6 +14471,12 @@ export function issueRoutes(
             );
         }
       }
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: req.body.assigneeUserId,
+        currentAssigneeUserId: existing.assigneeUserId,
+        description: typeof req.body.description === "string" ? req.body.description : existing.description,
+        creatorAgentId: existing.createdByAgentId,
+      });
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
       if (enteringBlocked) {
@@ -14431,6 +14527,14 @@ export function issueRoutes(
             .limit(1)
             .then((rows) => rows[0] ?? null),
         ]);
+        if (!pendingInteraction && !pendingApproval) {
+          await assertAgentBlockedAllowed(req, {
+            companyId: existing.companyId,
+            existingIssueId: existing.id,
+            blockedByIssueIds: requestedBlockerIds,
+            unblockDescriptor: descriptor,
+          });
+        }
         if (
           !hasUnresolvedBlocker &&
           !pendingInteraction &&

@@ -1,3 +1,4 @@
+import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { Readable } from "node:stream";
 import express from "express";
 import request from "supertest";
@@ -3129,6 +3130,145 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.status, JSON.stringify(res.body)).toBe(403);
       expect(res.body.error).toBe("Task-watchdog run context is not backed by an active persisted watchdog.");
       expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+  });
+  describe("guardie agente su blocked e assigneeUserId (AGE-11038)", () => {
+    const humanBlockerId = "99999999-9999-4999-8999-999999999999";
+
+    // Il db finto di createRunContextDb risponde a ogni select {id} con una riga:
+    // qui le query "interazione pendente", "approvazione pendente" e "blocker
+    // non risolto" rispondono in modo controllato.
+    function guardDb(opts: { unresolved?: boolean; interaction?: boolean; approval?: boolean }) {
+      const base = createRunContextDb() as any;
+      const rows = (on?: boolean) => (on ? [{ id: "x" }] : []);
+      return {
+        ...base,
+        select: vi.fn((selection: Record<string, unknown> = {}) => {
+          const keys = Object.keys(selection);
+          if (keys.length !== 1 || keys[0] !== "id") return base.select(selection);
+          let joined = false;
+          let nonJoinCalls = 0;
+          const q: any = {
+            innerJoin: () => {
+              joined = true;
+              return q;
+            },
+            where: () => {
+              const resolve = () => {
+                if (joined) return rows(opts.approval);
+                nonJoinCalls += 1;
+                return rows(opts.unresolved ?? opts.interaction);
+              };
+              return {
+                limit: () => ({ then: async (r: (v: unknown[]) => unknown) => r(resolve()) }),
+                then: async (r: (v: unknown[]) => unknown) => r(resolve()),
+              };
+            },
+          };
+          return { from: () => q };
+        }),
+      };
+    }
+
+    it("per-jegor con «Materia riservata: R3» e assigneeUserId crea (201)", async () => {
+      const res = await request(await createApp(ownerActor()))
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ title: "Decisione", description: "Materia riservata: R3\n\nTesto", assigneeUserId: "board-user" });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+    });
+
+    it("assigneeUserId senza marcatore e' rifiutato (422)", async () => {
+      const res = await request(await createApp(ownerActor()))
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ title: "Decisione", description: "Per Jegor", assigneeUserId: "board-user" });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toMatch(/per-jegor/);
+      expect(mockIssueService.create).not.toHaveBeenCalled();
+    });
+
+    it("PATCH con assigneeUserId senza marcatore e' rifiutato (422)", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress", description: "niente" }));
+      const res = await request(await createApp(ownerActor()))
+        .patch(`/api/issues/${issueId}`)
+        .send({ assigneeAgentId: null, assigneeUserId: "board-user" });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("crea con status blocked senza blocker vivo (422)", async () => {
+      const res = await request(await createApp(ownerActor()))
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ title: "Bloccato", status: "blocked" });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toMatch(/blocked/);
+      expect(mockIssueService.create).not.toHaveBeenCalled();
+    });
+
+    it("blocked senza blocker ne' interazioni e' rifiutato (422)", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress" }));
+      mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+      const res = await request(await createApp(ownerActor(), guardDb({})))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "blocked" });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("blocked con un blocker assegnato a un utente passa (200)", async () => {
+      mockIssueService.getById.mockImplementation(async (id: string) =>
+        id === humanBlockerId
+          ? makeIssue({ id: humanBlockerId, status: "todo", assigneeAgentId: null, assigneeUserId: "board-user" })
+          : makeIssue({ status: "in_progress" }),
+      );
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue({ status: "in_progress" }),
+        ...patch,
+      }));
+      const res = await request(await createApp(ownerActor(), guardDb({ unresolved: true })))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "blocked", blockedByIssueIds: [humanBlockerId] });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    });
+
+    it("blocked con approvazione pendente passa (200)", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress" }));
+      mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue({ status: "in_progress" }),
+        ...patch,
+      }));
+      const res = await request(await createApp(ownerActor(), guardDb({ approval: true })))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "blocked" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    });
+
+    it("in_review verso uno stage con revisore umano non e' una richiesta esplicita di assigneeUserId (200)", async () => {
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [
+          {
+            id: "11111111-1111-4111-8111-111111111111",
+            type: "review",
+            participants: [{ type: "user", userId: "reviewer-user" }],
+          },
+        ],
+      })!;
+      mockIssueService.getById.mockResolvedValue(
+        makeIssue({ status: "in_progress", executionPolicy: policy, description: "senza marcatore" }),
+      );
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue({ status: "in_progress" }),
+        ...patch,
+      }));
+      const res = await request(await createApp(ownerActor(), guardDb({})))
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "in_review" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ assigneeUserId: "reviewer-user" }),
+        expect.anything(),
+      );
     });
   });
 });
