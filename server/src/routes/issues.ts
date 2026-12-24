@@ -12530,14 +12530,18 @@ export function issueRoutes(
         return;
       }
     }
-      if (req.actor.type === "agent" && typeof rawCreateBody.assigneeUserId === "string") {
-        const humanError = agentHumanAssignmentError({
-          labelNames: await resolveLabelNames(
-            companyId,
-            ((rawCreateBody as { labelIds?: string[] }).labelIds) ?? [],
-          ),
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: rawCreateBody.assigneeUserId,
+        description: rawCreateBody.description,
+        creatorAgentId: req.actor.agentId,
+      });
+      if (createBody.status === "blocked") {
+        await assertAgentBlockedAllowed(req, {
+          companyId,
+          existingIssueId: null,
+          blockedByIssueIds: Array.isArray(createBody.blockedByIssueIds) ? createBody.blockedByIssueIds : [],
+          unblockDescriptor: (createBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
         });
-        if (humanError) throw unprocessable(humanError);
       }
       const createAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId }),
@@ -12901,6 +12905,19 @@ export function issueRoutes(
           ? { assigneeAgentId: normalizedAssigneeAgentId }
           : {}),
       };
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: createBody.assigneeUserId,
+        description: createBody.description,
+        creatorAgentId: req.actor.agentId,
+      });
+      if (createBody.status === "blocked") {
+        await assertAgentBlockedAllowed(req, {
+          companyId: parent.companyId,
+          existingIssueId: null,
+          blockedByIssueIds: Array.isArray(createBody.blockedByIssueIds) ? createBody.blockedByIssueIds : [],
+          unblockDescriptor: (createBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
+        });
+      }
       const childAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId: parent.companyId, parentId: parent.id }),
         parentIssueId: parent.id,
@@ -13140,6 +13157,19 @@ export function issueRoutes(
             ? { assigneeAgentId: normalizedAssigneeAgentId }
             : {}),
         };
+        assertAgentHumanAssignmentAllowed(req, {
+          assigneeUserId: childBody.assigneeUserId,
+          description: childBody.description,
+          creatorAgentId: req.actor.agentId,
+        });
+        if (childBody.status === "blocked") {
+          await assertAgentBlockedAllowed(req, {
+            companyId: sourceIssue.companyId,
+            existingIssueId: null,
+            blockedByIssueIds: Array.isArray(childBody.blockedByIssueIds) ? childBody.blockedByIssueIds : [],
+            unblockDescriptor: (childBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
+          });
+        }
         requestedChildren.push(childBody);
         assertNoAgentHostWorkspaceCommandMutation(
           req,
@@ -13786,11 +13816,54 @@ export function issueRoutes(
     if (active) throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
   }
 
-  async function resolveLabelNames(companyId: string, labelIds: string[]): Promise<string[]> {
-    if (labelIds.length === 0) return [];
-    const wanted = new Set(labelIds);
-    const all = await svc.listLabels(companyId);
-    return all.filter((label) => wanted.has(label.id)).map((label) => label.name);
+  // AGE-11038 A: un agente non porta un task in blocked senza un blocker vivo.
+  async function assertAgentBlockedAllowed(
+    req: Request,
+    input: {
+      companyId: string;
+      existingIssueId: string | null;
+      blockedByIssueIds: string[] | null;
+      unblockDescriptor?: { owner?: unknown } | null;
+    },
+  ) {
+    if (req.actor.type !== "agent") return;
+    if ((await resolveTaskWatchdogMutationScope(db, req.actor)).kind !== "none") return;
+    const blockers = input.blockedByIssueIds
+      ? (
+          await Promise.all(
+            [...new Set(input.blockedByIssueIds)].map((blockerId) => svc.getById(blockerId)),
+          )
+        ).filter((row): row is NonNullable<typeof row> => !!row && row.companyId === input.companyId)
+      : input.existingIssueId
+        ? (await svc.getRelationSummaries(input.existingIssueId)).blockedBy
+        : [];
+    const owner = input.unblockDescriptor?.owner as { agentId?: string } | "board" | undefined;
+    const error = agentBlockedTransitionError({
+      blockers,
+      ownerAgentId:
+        owner && typeof owner === "object" && typeof owner.agentId === "string" ? owner.agentId : null,
+    });
+    if (error) throw unprocessable(error);
+  }
+
+  // AGE-11038 B: un agente non assegna task a utenti umani senza il marcatore per-jegor.
+  function assertAgentHumanAssignmentAllowed(
+    req: Request,
+    input: {
+      assigneeUserId: unknown;
+      currentAssigneeUserId?: string | null;
+      description: string | null | undefined;
+      creatorAgentId: string | null | undefined;
+    },
+  ) {
+    if (req.actor.type !== "agent") return;
+    if (typeof input.assigneeUserId !== "string") return;
+    if (input.assigneeUserId === (input.currentAssigneeUserId ?? null)) return;
+    const error = agentHumanAssignmentError({
+      description: input.description,
+      creatorAgentId: input.creatorAgentId,
+    });
+    if (error) throw unprocessable(error);
   }
 
   router.patch(
@@ -14398,40 +14471,12 @@ export function issueRoutes(
             );
         }
       }
-      if (req.actor.type === "agent") {
-        if (
-          updateFields.status === "blocked" &&
-          existing.status !== "blocked" &&
-          (await resolveTaskWatchdogMutationScope(db, req.actor)).kind === "none"
-        ) {
-          const requestedIds = Array.isArray(req.body.blockedByIssueIds)
-            ? [...new Set(req.body.blockedByIssueIds as string[])]
-            : null;
-          const blockers = requestedIds
-            ? (
-                await Promise.all(requestedIds.map((blockerId) => svc.getById(blockerId)))
-              ).filter((row): row is NonNullable<typeof row> => !!row && row.companyId === existing.companyId)
-            : (await svc.getRelationSummaries(existing.id)).blockedBy;
-          const blockedError = agentBlockedTransitionError({
-            blockers,
-            ownerAgentId:
-              descriptor && typeof descriptor === "object" && descriptor.owner !== "board" && "agentId" in descriptor.owner
-                ? descriptor.owner.agentId
-                : null,
-          });
-          if (blockedError) throw unprocessable(blockedError);
-        }
-        if (
-          typeof updateFields.assigneeUserId === "string" &&
-          updateFields.assigneeUserId !== existing.assigneeUserId
-        ) {
-          const labelIds = (updateFields.labelIds as string[] | undefined) ?? existing.labelIds ?? [];
-          const humanError = agentHumanAssignmentError({
-            labelNames: await resolveLabelNames(existing.companyId, labelIds),
-          });
-          if (humanError) throw unprocessable(humanError);
-        }
-      }
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: req.body.assigneeUserId,
+        currentAssigneeUserId: existing.assigneeUserId,
+        description: typeof req.body.description === "string" ? req.body.description : existing.description,
+        creatorAgentId: existing.createdByAgentId,
+      });
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
       if (enteringBlocked) {
@@ -14482,6 +14527,14 @@ export function issueRoutes(
             .limit(1)
             .then((rows) => rows[0] ?? null),
         ]);
+        if (!pendingInteraction && !pendingApproval) {
+          await assertAgentBlockedAllowed(req, {
+            companyId: existing.companyId,
+            existingIssueId: existing.id,
+            blockedByIssueIds: requestedBlockerIds,
+            unblockDescriptor: descriptor,
+          });
+        }
         if (
           !hasUnresolvedBlocker &&
           !pendingInteraction &&

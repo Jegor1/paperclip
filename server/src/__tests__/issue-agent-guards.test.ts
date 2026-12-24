@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  AGENT_HUMAN_ASSIGNMENT_LABELS,
   agentBlockedTransitionError,
   agentHumanAssignmentError,
 } from "../services/issue-agent-guards.js";
@@ -42,21 +41,41 @@ describe("agentBlockedTransitionError (AGE-11038 A)", () => {
     ).toBeNull();
   });
 
+  it("un blocker assegnato a un utente conta come vivo (per-jegor)", () => {
+    expect(
+      agentBlockedTransitionError({
+        blockers: [{ status: "todo", assigneeAgentId: null, assigneeUserId: "u1" }],
+        ownerAgentId: null,
+      }),
+    ).toBeNull();
+  });
+
   it("accetta un unblockDescriptor con owner.agentId anche senza blocker", () => {
     expect(agentBlockedTransitionError({ blockers: [], ownerAgentId: "agent-1" })).toBeNull();
   });
 });
 
 describe("agentHumanAssignmentError (AGE-11038 B)", () => {
-  it("rifiuta senza etichette", () => {
-    expect(agentHumanAssignmentError({ labelNames: [] })).toMatch(/spesa/);
+  it("rifiuta senza marcatore", () => {
+    expect(agentHumanAssignmentError({ description: "ciao", creatorAgentId: "a" })).toMatch(/per-jegor/);
+    expect(agentHumanAssignmentError({ description: null, creatorAgentId: null })).not.toBeNull();
   });
-  it("rifiuta con etichette qualunque", () => {
-    expect(agentHumanAssignmentError({ labelNames: ["bug"] })).not.toBeNull();
+  it("accetta Materia riservata: R<n> a inizio riga", () => {
+    expect(
+      agentHumanAssignmentError({ description: "Materia riservata: R3\n\ntesto", creatorAgentId: "a" }),
+    ).toBeNull();
+    expect(
+      agentHumanAssignmentError({ description: "x\n  materia riservata: r9 resto", creatorAgentId: "a" }),
+    ).toBeNull();
   });
-  it("accetta spesa e contatto-esterno", () => {
-    for (const name of AGENT_HUMAN_ASSIGNMENT_LABELS) {
-      expect(agentHumanAssignmentError({ labelNames: [name] })).toBeNull();
-    }
+  it("rifiuta il marcatore a meta' riga o con R0", () => {
+    expect(agentHumanAssignmentError({ description: "vedi Materia riservata: R3", creatorAgentId: "a" })).not.toBeNull();
+    expect(agentHumanAssignmentError({ description: "Materia riservata: R0", creatorAgentId: "a" })).not.toBeNull();
+  });
+  it("Impegno di Jegor solo per gli agenti in lista", () => {
+    const d = "Impegno di Jegor: chiamare";
+    expect(agentHumanAssignmentError({ description: d, creatorAgentId: "a", impegnoAgentIds: ["a"] })).toBeNull();
+    expect(agentHumanAssignmentError({ description: d, creatorAgentId: "b", impegnoAgentIds: ["a"] })).not.toBeNull();
+    expect(agentHumanAssignmentError({ description: d, creatorAgentId: "a", impegnoAgentIds: [] })).not.toBeNull();
   });
 });
