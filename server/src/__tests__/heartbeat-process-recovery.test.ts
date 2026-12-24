@@ -17006,6 +17006,46 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .where(eq(heartbeatRuns.id, runId));
     expect(runs).toHaveLength(1);
   });
+  describe("automation wakes while a reconciliation hold is active (AGE-8750)", () => {
+    async function seedReconciliationHold(input: { companyId: string; agentId: string; issueId: string }) {
+      const sourceRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: sourceRunId, companyId: input.companyId, agentId: input.agentId, invocationSource: "automation",
+        triggerDetail: "system", status: "interrupted", errorCode: "server_shutdown_interrupted",
+        startedAt: new Date(Date.now() - 60 * 60_000), finishedAt: new Date(Date.now() - 59 * 60_000),
+        createdAt: new Date(Date.now() - 60 * 60_000),
+        contextSnapshot: { issueId: input.issueId, taskId: input.issueId },
+      });
+      const [action] = await db.insert(issueRecoveryActions).values({
+        companyId: input.companyId, sourceIssueId: input.issueId, kind: "active_run_watchdog", status: "active",
+        // Agent-owned: a board-owned action is already skipped by the sweeper.
+        ownerType: "agent", ownerAgentId: input.agentId, cause: "uncertain_provider_action", fingerprint: sourceRunId,
+        evidence: { runId: sourceRunId }, nextAction: "Inspect the run before continuing.",
+      }).returning();
+      expect(await getExecutionBlocker(db, input.companyId, input.issueId)).not.toBeNull();
+      return { sourceRunId, actionId: action!.id };
+    }
+
+    it("does not schedule transient retries for a run the dispatch gate cancelled for reconciliation", async () => {
+      const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
+        status: "in_progress", runStatus: "cancelled", runErrorCode: "execution_reconciliation_required",
+        resultJson: { stopReason: "execution_reconciliation_required" },
+      });
+      await seedReconciliationHold({ companyId, agentId, issueId });
+      const heartbeat = heartbeatService(db);
+
+      for (let pass = 0; pass < 3; pass += 1) {
+        const result = await heartbeat.reconcileStrandedAssignedIssues();
+        expect(result.continuationRequeued).toBe(0);
+        expect(result.escalated).toBe(0);
+      }
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
+      const runs = await db.select().from(heartbeatRuns)
+        .where(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`);
+      expect(runs.filter((run) => ["queued", "running", "scheduled_retry"].includes(run.status))).toHaveLength(0);
+    });
+  });
+
   describe("accepted Cursor planning boundaries", () => {
   const nativeImplementation = mockExecutePaperclipNativeSession.getMockImplementation();
   beforeEach(() => {

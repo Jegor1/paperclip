@@ -96,7 +96,7 @@ import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService } from "../budgets.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { executionBlockerPredicate } from "../execution-blocker.js";
+import { executionBlockerPredicate, getExecutionBlocker } from "../execution-blocker.js";
 import {
   legacyExecutionNeedsReconciliationWithEvidence,
   terminalizeLegacyExecution,
@@ -5219,6 +5219,16 @@ export function recoveryService(
       }
 
       let latestRun = await getLatestIssueRun(issue.companyId, issue.id);
+      // An active reconciliation hold owns the next step (AGE-8750). Any wake
+      // or retry this sweep queued would be cancelled at dispatch with
+      // execution_reconciliation_required, then retried as a transient
+      // failure, in a loop. Deferred wakes and comments stay saved and are
+      // delivered once the hold clears.
+      if ((issue.status === "todo" || (latestRun && latestRun.status !== "succeeded"))
+        && await getExecutionBlocker(db, issue.companyId, issue.id)) {
+        result.skipped += 1;
+        continue;
+      }
       // Terminal run/wake rows survive a restart even if finalization never
       // reached the escalation transaction. Retry that idempotent disposition
       // before the participant-only review branch can skip pathless reviews.
