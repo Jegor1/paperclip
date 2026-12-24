@@ -550,6 +550,29 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.review_path_recovery_exhausted"))).toHaveLength(1);
   });
 
+  it("wakes the assignee of a stalled in_review issue with no step owner after 3 hours (AGE-11063)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const staleId = randomUUID();
+    const freshId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}`, defaultResponsibleUserId: "responsible-user" });
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", status: "idle", adapterType: "codex_local" });
+    const old = new Date(Date.now() - 4 * 60 * 60 * 1000);
+    await db.insert(issues).values([
+      { id: staleId, companyId, title: "Stalled review", status: "in_review", assigneeAgentId: agentId, createdAt: old, updatedAt: old },
+      { id: freshId, companyId, title: "Fresh review", status: "in_review", assigneeAgentId: agentId },
+    ]);
+    const recovery = heartbeatService(db);
+    const result = await recovery.reconcileStrandedAssignedIssues();
+    await recovery.drainActiveRunExecutions();
+    expect(result.issueIds).toEqual([staleId]);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.reason, "issue_review_path_lost"));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].idempotencyKey).toContain(staleId);
+  });
+
   it.each(["restart", "transaction_failure", "due_monitor", "claimed_monitor", "expired_monitor", "exhausted_monitor", "disabled_monitor"] as const)("reconciles a committed review repair after %s with a one-connection pool", async (gap) => {
     const companyId = randomUUID();
     const agentId = randomUUID();
