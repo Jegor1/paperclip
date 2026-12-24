@@ -4261,6 +4261,20 @@ async function listIssueBlockerAttentionMap(
           ),
         );
       for (const row of approvalRows) explicitWaitingIssueIds.add(row.issueId);
+
+      // A structured unblockDescriptor (owner + action) is a declared external
+      // wait with a named owner: it is not an unrouted blocked issue (AGE-11284).
+      const descriptorRows: Array<{ issueId: string }> = await dbOrTx
+        .select({ issueId: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            inArray(issues.id, chunk),
+            isNotNull(issues.unblockDescriptor),
+          ),
+        );
+      for (const row of descriptorRows) explicitWaitingIssueIds.add(row.issueId);
     }
 
     // Recovery rows are intentionally company-wide: a liveness escalation for
@@ -4613,6 +4627,17 @@ async function listIssueBlockerAttentionMap(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+    if (topLevelEdges.length === 0 && explicitWaitingIssueIds.has(root.id)) {
+      attentionMap.set(
+        root.id,
+        createIssueBlockerAttention({
+          state: "covered",
+          reason: "active_dependency",
+          terminalBlockerIssueId: null,
+        }),
+      );
+      continue;
+    }
     if (topLevelEdges.length === 0) {
       attentionMap.set(
         root.id,
