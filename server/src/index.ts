@@ -1939,6 +1939,15 @@ async function startServerWithDatabaseTeardown(
               }
             })
             .then(async () => {
+              const stale = await heartbeat.reconcileBlockedStaleIssues().catch((err) => {
+                logger.error({ err }, "periodic blocked-stale recovery failed");
+                return null;
+              });
+              if (stale && (stale.unblocked > 0 || stale.woken > 0 || stale.blockerStale > 0 || stale.escalated > 0 || stale.failed > 0)) {
+                logger.warn({ ...stale, issueIds: undefined }, "periodic blocked-stale recovery woke stuck blocked tasks");
+              }
+            })
+            .then(async () => {
               const reconciled = await heartbeat.reconcileTaskWatchdogs();
               if (reconciled.triggered > 0) {
                 logger.warn({ ...reconciled }, "periodic task-watchdog reconciliation triggered watchdog work");

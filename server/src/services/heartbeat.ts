@@ -1853,6 +1853,13 @@ export function heartbeatService(
     return recovery.reconcileResolvedDependencyWakeBackstop(opts);
   }
 
+  async function reconcileBlockedStaleIssues(opts?: {
+    now?: Date;
+    companyId?: string | null;
+  }) {
+    return recovery.reconcileBlockedStaleIssues(opts);
+  }
+
   async function reconcileBacklogBlockerAlarms(opts?: {
     now?: Date;
     companyId?: string | null;
@@ -5335,6 +5342,7 @@ export function heartbeatService(
     reconcileResolvedDependencyWakes,
 
     reconcileBacklogBlockerAlarms,
+    reconcileBlockedStaleIssues,
 
     scanSilentActiveRuns,
 
