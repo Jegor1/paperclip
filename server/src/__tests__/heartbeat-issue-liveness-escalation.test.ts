@@ -1368,7 +1368,9 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       const issueId = randomUUID();
       const runId = randomUUID();
       const issuePrefix = `Q${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
-      await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix, requireBoardApprovalForNewAgents: false });
+      await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix, defaultResponsibleUserId: "responsible-user", requireBoardApprovalForNewAgents: false });
+      await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
       await db.insert(agents).values([agentId, otherAgentId].map((id, i) => ({
         id,
         companyId,
@@ -1387,6 +1389,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
         status: "todo",
         priority: "medium",
         assigneeAgentId: agentId,
+        responsibleUserId: "responsible-user",
         issueNumber: 1,
         identifier: `${issuePrefix}-1`,
       });
