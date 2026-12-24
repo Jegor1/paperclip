@@ -3758,7 +3758,8 @@ export function recoveryService(
       evidence: { ...evidence, workspaceBranchRepair: { attempts: nextAttempt, phase: "repairing" } },
       updatedAt: new Date(),
     }).where(and(eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "active"),
-      eq(issueRecoveryActions.updatedAt, action.updatedAt))).returning();
+      eq(issueRecoveryActions.attemptCount, action.attemptCount),
+      eq(issueRecoveryActions.ownerType, action.ownerType))).returning();
     if (!claimed) return "skipped" as const;
 
     try {
