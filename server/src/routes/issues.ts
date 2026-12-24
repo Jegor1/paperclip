@@ -21165,6 +21165,10 @@ export function issueRoutes(
         assertBoard(req);
       }
 
+      assertAgentAssignmentToUserAllowed(req, {
+        assigneeUserId: req.body.addresseeUserId,
+        description: issue.description,
+      });
       const actor = getActorInfo(req);
       const agentSourceRunId =
         req.actor.type === "agent" ? requireAgentRunId(req, res) : null;
