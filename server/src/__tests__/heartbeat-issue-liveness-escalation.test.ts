@@ -555,7 +555,9 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     const agentId = randomUUID();
     const staleId = randomUUID();
     const freshId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}` });
+    await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}`, defaultResponsibleUserId: "responsible-user" });
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
     await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", status: "idle", adapterType: "codex_local" });
     const old = new Date(Date.now() - 4 * 60 * 60 * 1000);
     await db.insert(issues).values([
