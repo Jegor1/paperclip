@@ -1,6 +1,6 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
-import { agentBlockedTransitionError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
+import { agentBlockersGuardError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
 import { assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
@@ -13828,20 +13828,11 @@ export function issueRoutes(
   ) {
     if (req.actor.type !== "agent") return;
     if ((await resolveTaskWatchdogMutationScope(db, req.actor)).kind !== "none") return;
-    const blockers = input.blockedByIssueIds
-      ? (
-          await Promise.all(
-            [...new Set(input.blockedByIssueIds)].map((blockerId) => svc.getById(blockerId)),
-          )
-        ).filter((row): row is NonNullable<typeof row> => !!row && row.companyId === input.companyId)
-      : input.existingIssueId
-        ? (await svc.getRelationSummaries(input.existingIssueId)).blockedBy
-        : [];
-    const owner = input.unblockDescriptor?.owner as { agentId?: string } | "board" | undefined;
-    const error = agentBlockedTransitionError({
-      blockers,
-      ownerAgentId:
-        owner && typeof owner === "object" && typeof owner.agentId === "string" ? owner.agentId : null,
+    const error = await agentBlockersGuardError(svc, {
+      companyId: input.companyId,
+      existingIssueId: input.existingIssueId,
+      blockedByIssueIds: input.blockedByIssueIds,
+      unblockDescriptor: input.unblockDescriptor,
     });
     if (error) throw unprocessable(error);
   }
@@ -14485,7 +14476,7 @@ export function issueRoutes(
         existing.status === "blocked" &&
         nextStatus === "blocked" &&
         req.actor.type === "agent" &&
-        Array.isArray(req.body.blockedByIssueIds);
+        (Array.isArray(req.body.blockedByIssueIds) || req.body.unblockDescriptor === null);
       if (enteringBlocked || replacingBlockersWhileBlocked) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
@@ -14539,7 +14530,12 @@ export function issueRoutes(
             companyId: existing.companyId,
             existingIssueId: existing.id,
             blockedByIssueIds: requestedBlockerIds,
-            unblockDescriptor: descriptor ?? (replacingBlockersWhileBlocked ? existing.unblockDescriptor : null),
+            // Il descrittore esistente vale solo se la richiesta non lo nomina: un null esplicito lo toglie.
+            unblockDescriptor:
+              descriptor ??
+              (replacingBlockersWhileBlocked && req.body.unblockDescriptor === undefined
+                ? existing.unblockDescriptor
+                : null),
           });
         }
         if (

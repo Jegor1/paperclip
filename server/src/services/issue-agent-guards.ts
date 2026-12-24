@@ -70,3 +70,38 @@ export function agentHumanAssignmentError(input: {
   }
   return AGENT_HUMAN_ASSIGNMENT_MESSAGE;
 }
+
+interface AgentBlockerLookup {
+  getById(id: string): Promise<(AgentBlockerCandidate & { companyId: string }) | null>;
+  getRelationSummaries(issueId: string): Promise<{ blockedBy: AgentBlockerCandidate[] }>;
+}
+
+/**
+ * Regola unica per ogni percorso con cui un agente cambia i blocker o il descrittore
+ * di un task blocked (rotta PATCH, runner nativo, plugin): errore se resterebbe senza
+ * blocker vivo ne' owner agente nel descrittore, altrimenti null.
+ * `blockedByIssueIds` null = i blocker non cambiano, valgono quelli esistenti.
+ */
+export async function agentBlockersGuardError(
+  lookup: AgentBlockerLookup,
+  input: {
+    companyId: string;
+    existingIssueId: string | null;
+    blockedByIssueIds: string[] | null;
+    unblockDescriptor?: { owner?: unknown } | null;
+  },
+): Promise<string | null> {
+  const blockers = input.blockedByIssueIds
+    ? (
+        await Promise.all([...new Set(input.blockedByIssueIds)].map((id) => lookup.getById(id)))
+      ).filter((row): row is NonNullable<typeof row> => !!row && row.companyId === input.companyId)
+    : input.existingIssueId
+      ? (await lookup.getRelationSummaries(input.existingIssueId)).blockedBy
+      : [];
+  const owner = input.unblockDescriptor?.owner as { agentId?: string } | "board" | undefined;
+  return agentBlockedTransitionError({
+    blockers,
+    ownerAgentId:
+      owner && typeof owner === "object" && typeof owner.agentId === "string" ? owner.agentId : null,
+  });
+}
