@@ -11290,7 +11290,13 @@ export function issueService(db: Db) {
           );
         }
       }
-      if (nextExecutionWorkspaceId) {
+      // Rivalida la coppia solo se è cambiata: un update che non tocca workspace
+      // né progetto (es. solo status) non deve fallire su coppie già salvate.
+      const executionWorkspacePairChanged =
+        nextExecutionWorkspaceId !== existing.executionWorkspaceId ||
+        (nextProjectId ?? null) !== (existing.projectId ?? null) ||
+        issueData.executionWorkspaceSettings !== undefined;
+      if (nextExecutionWorkspaceId && executionWorkspacePairChanged) {
         if (!validatedExecutionWorkspace) {
           await assertValidExecutionWorkspace(
             existing.companyId,
