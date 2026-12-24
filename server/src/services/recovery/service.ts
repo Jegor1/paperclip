@@ -199,6 +199,7 @@ import {
 } from "./deliberate-wait-deadline.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { reconcileBacklogBlockerAlarms } from "./backlog-blocker-alarm.js";
+import { reconcileTerminalBlockerWakes } from "./terminal-blocker-wake.js";
 import {
   collectDispositionRepairSourceState,
   dispositionRepairIssueFields,
@@ -7756,6 +7757,8 @@ export function recoveryService(
     reconcileResolvedDependencyWakeBackstop,
     reconcileBacklogBlockerAlarms: (opts?: { now?: Date; companyId?: string | null; runId?: string | null }) =>
       reconcileBacklogBlockerAlarms(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
+    reconcileTerminalBlockerWakes: (opts?: { now?: Date; companyId?: string | null }) =>
+      reconcileTerminalBlockerWakes(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
     readRecoveryTimerIntervalMs,
   };
 }
