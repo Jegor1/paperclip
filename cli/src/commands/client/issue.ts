@@ -50,6 +50,13 @@ interface IssueBaseOptions extends BaseClientOptions {
   match?: string;
 }
 
+interface IssueListOptions extends IssueBaseOptions {
+  parentId?: string;
+  limit?: string;
+  fields?: string;
+  q?: string;
+}
+
 interface IssueCreateOptions extends BaseClientOptions {
   title: string;
   description?: string;
@@ -180,40 +187,89 @@ export function registerIssueCommands(program: Command): void {
       .option("--status <csv>", "Comma-separated statuses")
       .option("--assignee-agent-id <id>", "Filter by assignee agent ID")
       .option("--project-id <id>", "Filter by project ID")
-      .option("--match <text>", "Local text match on identifier/title/description")
-      .action(async (opts: IssueBaseOptions) => {
+      .option("--parent-id <id>", "Filter by parent issue ID (server-side)")
+      .option("--limit <n>", "Maximum number of issues to return (server-side, default 500, max 1000)")
+      .option("--fields <csv>", "Comma-separated issue fields to project (server-side, e.g. identifier,title,status; with --match, identifier/title/description are kept for the local refinement and not shown)")
+      .option("--q <text>", "Server-side text search over issues")
+      .option(
+        "--match <text>",
+        "Local text match on identifier/title/description. Also sent to the server as q (unless --q is given) so the search runs server-side; results are then refined locally. Use --limit to widen the server page.",
+      )
+      .action(async (opts: IssueListOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
           const params = new URLSearchParams();
           if (opts.status) params.set("status", opts.status);
           if (opts.assigneeAgentId) params.set("assigneeAgentId", opts.assigneeAgentId);
           if (opts.projectId) params.set("projectId", opts.projectId);
+          if (opts.parentId) params.set("parentId", opts.parentId);
+          if (opts.limit !== undefined) {
+            // QA AGE-6531: validate the whole string before converting. Number.parseInt
+            // would silently turn "5abc" into 5, but this option accepts a positive
+            // integer only (so "5abc" and "5.9" must be rejected).
+            const limit = parseStrictPositiveInt(opts.limit);
+            if (limit === undefined) {
+              throw new Error("--limit must be a positive integer");
+            }
+            params.set("limit", String(limit));
+          }
+          const requestedFields = opts.fields
+            ? [...new Set(opts.fields.split(",").map((field) => field.trim()).filter(Boolean))]
+            : undefined;
+          if (requestedFields) {
+            // --match refines locally on identifier/title/description. If the
+            // projection drops those fields, valid server-side matches would be
+            // lost locally (QA AGE-6531: `--match recovery --fields identifier,status`
+            // printed [] for a row matched on its title). So when --match is present
+            // we also ask the server to keep the refinement fields, and project the
+            // output back to the requested fields after refining.
+            const serverFields = opts.match?.trim()
+              ? [...new Set([...requestedFields, "identifier", "title", "description"])]
+              : requestedFields;
+            params.set("fields", serverFields.join(","));
+          }
+          // --match stays a local filter for compatibility, but the search is also
+          // pushed to the server as q (unless --q is given) so matches outside the
+          // server page are found; rows are then refined locally as before.
+          const serverSearch = opts.q ?? opts.match;
+          if (serverSearch) params.set("q", serverSearch);
 
           const query = params.toString();
           const path = `${apiPath`/api/companies/${ctx.companyId}/issues`}${query ? `?${query}` : ""}`;
           const rows = (await ctx.api.get<Issue[]>(path)) ?? [];
 
           const filtered = filterIssueRows(rows, opts.match);
+          // Project the rows back to the fields the user asked for: with --match
+          // the server rows also carry the refinement fields (identifier/title/
+          // description) added above, which must not leak into the output.
+          const output: Record<string, unknown>[] | Issue[] = requestedFields
+            ? filtered.map((row) => projectIssueRow(row, requestedFields))
+            : filtered;
           if (ctx.json) {
-            printOutput(filtered, { json: true });
+            printOutput(output, { json: true });
             return;
           }
 
-          if (filtered.length === 0) {
+          if (output.length === 0) {
             printOutput([], { json: false });
             return;
           }
 
-          for (const item of filtered) {
+          for (const item of output) {
+            if (requestedFields) {
+              console.log(formatInlineRecord(item as Record<string, unknown>));
+              continue;
+            }
+            const issue = item as Issue;
             console.log(
               formatInlineRecord({
-                identifier: item.identifier,
-                id: item.id,
-                status: item.status,
-                priority: item.priority,
-                assigneeAgentId: item.assigneeAgentId,
-                title: item.title,
-                projectId: item.projectId,
+                identifier: issue.identifier,
+                id: issue.id,
+                status: issue.status,
+                priority: issue.priority,
+                assigneeAgentId: issue.assigneeAgentId,
+                title: issue.title,
+                projectId: issue.projectId,
               }),
             );
           }
@@ -1378,6 +1434,29 @@ function parseOptionalInt(value: string | undefined): number | undefined {
     throw new Error(`Invalid integer value: ${value}`);
   }
   return parsed;
+}
+
+/**
+ * Strict positive-integer parser for options documented as integers (QA AGE-6531):
+ * the whole string must be digits, so malformed values like "5abc" or "5.9" are
+ * rejected instead of being silently truncated by Number.parseInt. Returns
+ * undefined when the value is not a positive integer.
+ */
+function parseStrictPositiveInt(value: string): number | undefined {
+  if (!/^\d+$/.test(value)) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return parsed > 0 ? parsed : undefined;
+}
+
+/** Keeps only the given fields on a row, in the given order (like the server projection). */
+function projectIssueRow(row: object, fields: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (Object.hasOwn(row, field)) {
+      out[field] = (row as Record<string, unknown>)[field];
+    }
+  }
+  return out;
 }
 
 function parseHiddenAt(value: string | undefined): string | null | undefined {

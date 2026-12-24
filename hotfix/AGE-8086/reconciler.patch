@@ -1,0 +1,69 @@
+--- a/service.js
++++ b/service.js
+@@ -1869,6 +1869,33 @@
+         }
+         return openChildren;
+     }
++    async function childrenNotBlockedBySource(issue, children) {
++        if (children.length === 0)
++            return children;
++        // A child reached from the source through blocker edges cannot block the source.
++        const edges = await db
++            .select({ blockerId: issueRelations.issueId, blockedId: issueRelations.relatedIssueId })
++            .from(issueRelations)
++            .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.type, "blocks")));
++        const adjacency = new Map();
++        for (const edge of edges) {
++            const blocked = adjacency.get(edge.blockerId) ?? [];
++            blocked.push(edge.blockedId);
++            adjacency.set(edge.blockerId, blocked);
++        }
++        const blockedBySource = new Set([issue.id]);
++        const pending = [issue.id];
++        while (pending.length > 0) {
++            const current = pending.pop();
++            for (const blockedId of adjacency.get(current) ?? []) {
++                if (blockedBySource.has(blockedId))
++                    continue;
++                blockedBySource.add(blockedId);
++                pending.push(blockedId);
++            }
++        }
++        return children.filter((child) => !blockedBySource.has(child.id));
++    }
+     async function resolveContinuationWaitingOnReview(issue) {
+         const [existingBlockers, openChildren] = await Promise.all([
+             existingUnresolvedBlockerIssues(issue.companyId, issue.id),
+@@ -2323,11 +2350,12 @@
+                 healthyOpenChildIssues(issue),
+                 sourceHasNewPathOutsideRecoveryAction(action),
+             ]);
++            const eligibleChildren = await childrenNotBlockedBySource(issue, healthyChildren);
+             const durablePathRestored = action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
+             if (durablePathRestored ||
+-                healthyChildren.length > 0 ||
++                eligibleChildren.length > 0 ||
+                 hasNewSourcePath) {
+-                if (healthyChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
++                if (eligibleChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
+                     const blockerIds = await existingUnresolvedBlockerIssueIds(issue.companyId, issue.id);
+                     try {
+                         await issuesSvc.update(issue.id, {
+@@ -2335,7 +2363,7 @@
+                             blockedByIssueIds: [
+                                 ...new Set([
+                                     ...blockerIds,
+-                                    ...healthyChildren.map((child) => child.id),
++                                    ...eligibleChildren.map((child) => child.id),
+                                 ]),
+                             ],
+                         });
+@@ -2356,7 +2384,7 @@
+                     outcome: "restored",
+                     resolutionNote: durablePathRestored
+                         ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
+-                        : healthyChildren.length > 0
++                        : eligibleChildren.length > 0
+                             ? "durable_path_restored:healthy_child"
+                             : "new_source_execution_path",
+                 });

@@ -673,6 +673,40 @@ describe("plugin tool and bridge authz", () => {
     );
   });
 
+  it("allows a projectless run to execute a plugin tool with projectId null", async () => {
+    const executeTool = vi.fn().mockResolvedValue({ content: "ok" });
+    const db = createSelectQueueDb([
+      [{ companyId: companyA }],
+      [{ companyId: companyA, agentId: agentA }],
+    ]);
+    const { app } = await createApp(boardActor(), {}, {
+      db,
+      toolDeps: {
+        toolDispatcher: {
+          listToolsForAgent: vi.fn(),
+          getTool: vi.fn(() => ({ name: "paperclip.example:search" })),
+          executeTool,
+        },
+      },
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: "paperclip.example:search",
+        parameters: {},
+        runContext: { agentId: agentA, runId: runA, companyId: companyA, projectId: null },
+      });
+
+    expect(res.status).toBe(200);
+    expect(db.select).toHaveBeenCalledTimes(2);
+    expect(executeTool).toHaveBeenCalledWith(
+      "paperclip.example:search",
+      {},
+      { agentId: agentA, runId: runA, companyId: companyA, projectId: null },
+    );
+  });
+
   it.each([
     ["legacy data", "post", `/api/plugins/${pluginId}/bridge/data`, { key: "health" }],
     ["legacy action", "post", `/api/plugins/${pluginId}/bridge/action`, { key: "sync" }],

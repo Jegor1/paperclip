@@ -11,6 +11,9 @@ import * as schema from "./schema/index.js";
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
 const DRIZZLE_MIGRATIONS_TABLE = "__drizzle_migrations";
 const MIGRATIONS_JOURNAL_JSON = fileURLToPath(new URL("./migrations/meta/_journal.json", import.meta.url));
+const LEGACY_MIGRATION_NAME_ALIASES: Readonly<Record<string, string>> = {
+  "0336_quota_window_observations.sql": "0419_quota_window_observations.sql",
+};
 
 function createUtilitySql(url: string) {
   return postgres(url, { max: 1, onnotice: () => {} });
@@ -950,7 +953,10 @@ async function loadAppliedMigrations(
 
   if (columnNames.has("name")) {
     const rows = await sql.unsafe<{ name: string }[]>(`SELECT name FROM ${qualifiedTable} ORDER BY id`);
-    return rows.map((row) => row.name).filter((name): name is string => Boolean(name));
+    return rows
+      .map((row) => row.name)
+      .filter((name): name is string => Boolean(name))
+      .map((name) => LEGACY_MIGRATION_NAME_ALIASES[name] ?? name);
   }
 
   if (columnNames.has("hash")) {
@@ -1227,6 +1233,23 @@ export async function applyPendingMigrations(url: string): Promise<void> {
       `Failed to apply pending migrations: ${finalState.pendingMigrations.join(", ")}`,
     );
   }
+}
+
+/**
+ * Porta un database VUOTO fino alla migrazione `lastFileName` compresa (es. «0333_normal_wild_pack.sql»)
+ * e si ferma lì. Serve alle prove di migrazione su copie isolate (AGE-7539): rifiuta database già usati.
+ */
+export async function applyMigrationsThrough(url: string, lastFileName: string): Promise<string[]> {
+  const state = await inspectMigrations(url);
+  if (state.status === "upToDate" || state.reason !== "no-migration-journal-empty-db") {
+    throw new Error("applyMigrationsThrough richiede un database vuoto, senza tabelle né journal");
+  }
+  const journal = await listJournalMigrationEntries();
+  const target = journal.find((entry) => entry.fileName === lastFileName);
+  if (!target) throw new Error(`Migrazione ${lastFileName} non presente nel journal`);
+  const files = journal.filter((entry) => entry.order <= target.order).map((entry) => entry.fileName);
+  await applyPendingMigrationsManually(url, files);
+  return files;
 }
 
 export type MigrationBootstrapResult =

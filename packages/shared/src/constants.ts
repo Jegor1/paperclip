@@ -56,6 +56,7 @@ export const AGENT_ROLES = [
   "qa",
   "devops",
   "researcher",
+  "lead-nextgroup",
   "general",
 ] as const;
 export type AgentRole = (typeof AGENT_ROLES)[number];
@@ -72,10 +73,11 @@ export const AGENT_ROLE_LABELS: Record<AgentRole, string> = {
   qa: "QA",
   devops: "DevOps",
   researcher: "Researcher",
+  "lead-nextgroup": "Lead Next Group",
   general: "General",
 };
 
-export const AGENT_DEFAULT_MAX_CONCURRENT_RUNS = 20;
+export const AGENT_DEFAULT_MAX_CONCURRENT_RUNS = 1;
 export const WORKSPACE_BRANCH_ROUTINE_VARIABLE = "workspaceBranch";
 
 // Config keys owned by Paperclip/company state rather than one concrete adapter.
@@ -1004,6 +1006,7 @@ export type JoinRequestStatus = (typeof JOIN_REQUEST_STATUSES)[number];
 export const PERMISSION_KEYS = [
   "agents:create",
   "agents:configure",
+  "agents:manage_keys",
   "agents:suggest-changes",
   "skills:create",
   "skills:suggest-changes",
@@ -1022,6 +1025,9 @@ export const PERMISSION_KEYS = [
   "tasks:assign",
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
+  "tasks:break_delegation_cycle",
+  "tasks:request_user_follow_up",
+  "issue:reroute_escalated_review",
   "joins:approve",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];

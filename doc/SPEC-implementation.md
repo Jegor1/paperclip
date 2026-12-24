@@ -995,6 +995,12 @@ The approved term set is:
 
 When multiple constraint families are present, assignment must satisfy all of them. Denials return `403` with a generic scope explanation and do not disclose details about hidden or unrelated resources.
 
+## 9.8.1 Bounded administrative delegations
+
+Agent API key management uses `agents:manage_keys`, delegated returns in an open task chain and recovery-source reassignment use `tasks:break_delegation_cycle`, and follow-up on a user-assigned task uses `tasks:request_user_follow_up`. These are explicit agent grants, never implied by role or broad board access. Every grant must name an `operation` and its target: `targetAgentIds` for keys, `issueIds` plus `targetAgentIds` for delegation, and `issueIds` plus `userIds` for user follow-up. The server checks the current grant and responsible-user ceiling on every request. Revoked, unscoped, and mismatched grants deny without a mutation. Authorized use and resulting mutations carry agent attribution in the activity log.
+
+The delegated return has two operations: `break_delegation_cycle` for creating a child assigned to the open ancestor's creator, and `reassign_recovery_source` for a recovery owner's assignment-only update. A delegated agent may not create or revoke its own persistent key. Revoking a delegation prevents future management requests; it does not revoke keys already issued, which retain their separate lifecycle and may be in use. Human-only recovery outcomes, board API keys, and personal account consent remain board operations. Tool profiles already use the same permission system through `connections:profiles` / `tools:manage_profiles`; their service reauthorizes before mutation.
+
 A protected-agent hard block is represented canonically as
 `authorizationPolicy.protectedAgent.blockAssignment: true`. It denies assignment
 even when the caller has a broad or scoped assignment grant. A company

@@ -392,9 +392,18 @@ Use it for:
 - explicit waiting relationships
 - automatic wakeups when all blockers resolve
 
-Blocked issues should stay idle while blockers remain unresolved. Paperclip should not create a queued heartbeat run for that issue until the final blocker is done and the `issue_blockers_resolved` wake can start real work.
+Blocked issues should stay idle while blockers remain unresolved. Paperclip should not create a queued heartbeat run for that issue until the final blocker is closed (`done` or `cancelled`) and the `issue_blockers_resolved` wake can start real work.
 
-`cancelled` is terminal for the blocker issue itself, but it does not satisfy the dependency. A cancelled blocker edge remains unresolved until the edge is removed or replaced, and Paperclip must surface blocker attention on the dependent regardless of whether that dependent is currently displayed as `blocked`, `todo`, `backlog`, or another non-terminal agent-owned status.
+`cancelled` is terminal for the blocker issue itself and closes its dependency edge, exactly like `done` for readiness, wake admission, blocker attention, liveness, plugin wake requests and Slack settlement. It does not claim the requested work succeeded, and Paperclip keeps the two apart:
+
+- the dependent's status is never changed automatically;
+- each `blocked` dependent with an agent assignee gets an immediate `issue_blocker_cancelled` wake (one per cancellation), admitted even while other blockers remain open;
+- every `issue_blocker_cancelled` or `issue_blockers_resolved` wake whose closed blockers include a cancellation carries `blockerOutcome` (`cancelled` or `mixed`), `cancelledBlockerIssueIds` and `cancelledBlockerSummaries` with the `Annullato perché:` reason, and the run prompt states that the cancelled work was not done;
+- blocker and wake diagnostics report the cancelled blocker as closed (`isDependencyReady: true`, `isCancelled: true`) and say its work was not completed.
+
+The assignee decides: proceed without that work, set a live replacement blocker, or cancel/escalate the dependent. The closed edge does not need to be removed.
+
+An agent can cancel its own `blocked` issue while blockers are still open: the resume-intent check does not apply to `cancelled`, while ownership checks and, for regulated issues, the `Annullato perché: <reason>` comment (at least 30 characters) still apply.
 
 If a parent is truly waiting on a child, model that with blockers. Do not rely on the parent/child relationship alone.
 

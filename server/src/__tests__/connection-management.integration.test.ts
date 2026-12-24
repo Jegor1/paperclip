@@ -57,7 +57,7 @@ describe("connection management with production default agents", () => {
   }, 90_000);
   afterAll(async () => { await lifecycle?.stop(); await server?.close(); providerFetch?.mockRestore(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
-  async function fixture() {
+  async function fixture(agentName = "Fresh standard agent") {
     const base = await server.fixture({ connectionScenario: "fresh" });
     const userId = base.responsibleUserId!;
     const access = accessService(server.db);
@@ -67,7 +67,7 @@ describe("connection management with production default agents", () => {
     const cookie = await server.humanSession(userId);
     const created = await fetch(`${server.apiUrl}/api/companies/${base.companyId}/agents`, {
       method: "POST", headers: { cookie, "Content-Type": "application/json", origin: server.apiUrl },
-      body: JSON.stringify({ name: "Fresh standard agent", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
+      body: JSON.stringify({ name: agentName, role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
         runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, permissions: {} }),
     });
     const agent = await created.json();
@@ -253,22 +253,36 @@ describe("connection management with production default agents", () => {
     expect(savedInstalls).toHaveLength(2);
   });
 
-  it("creates and configures tool connections and profiles with fresh grants and actual key/JWT authentication", async () => {
-    const f = await fixture();
-    const grants = await server.db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.principalId, f.agentId));
-    expect(grants.some(g => g.permissionKey === "tools:admin")).toBe(false);
-    expect(await f.request("GET", `/companies/${f.companyId}/tools/stdio-templates`)).toMatchObject({ status: 403 });
-    const created = await f.request("POST", `/companies/${f.companyId}/tools/connections`, { name: "Fixture tool", transport: "mcp_remote", authKind: "none", transportConfig: { url: "https://1.1.1.1/mcp" } });
-    expect(created, JSON.stringify(created)).toMatchObject({ status: 201 });
-    expect(await f.request("PATCH", `/tool-connections/${created.body.id}`, { name: "Updated tool" }, f.jwt)).toMatchObject({ status: 200, body: { name: "Updated tool" } });
-    const [saved] = await server.db.select().from(toolConnections).where(eq(toolConnections.id, created.body.id));
-    expect(saved.createdByUserId).toBe(f.userId);
-    const audit = await server.db.select().from(activityLog).where(eq(activityLog.entityId, saved.id));
-    expect(audit).toEqual(expect.arrayContaining([expect.objectContaining({ actorType: "agent", actorId: f.agentId, responsibleUserId: f.userId,
-      details: expect.objectContaining({ permissionDecision: expect.objectContaining({ action: "connections:configure", reason: expect.stringMatching(/^allow_/) }) }),
-    })]));
-    const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "fixture-profile", name: "Fixture profile", defaultAction: "deny", entries: [] });
-    expect(profile, JSON.stringify(profile)).toMatchObject({ status: 201 });
+  it.each(["Sicurezza", "Direzione"])(
+    "creates and configures tool connections and profiles for %s with fresh grants and actual key/JWT authentication", async (role) => {
+      const f = await fixture(role);
+      const grants = await server.db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.principalId, f.agentId));
+      expect(grants.some(g => g.permissionKey === "tools:admin")).toBe(false);
+      expect(await f.request("GET", `/companies/${f.companyId}/tools/stdio-templates`)).toMatchObject({ status: 403 });
+      const created = await f.request("POST", `/companies/${f.companyId}/tools/connections`, { name: "Fixture tool", transport: "mcp_remote", authKind: "none", transportConfig: { url: "https://1.1.1.1/mcp" } });
+      expect(created, JSON.stringify(created)).toMatchObject({ status: 201 });
+      expect(await f.request("PATCH", `/tool-connections/${created.body.id}`, { name: "Updated tool" }, f.jwt)).toMatchObject({ status: 200, body: { name: "Updated tool" } });
+      const [saved] = await server.db.select().from(toolConnections).where(eq(toolConnections.id, created.body.id));
+      expect(saved.createdByUserId).toBe(f.userId);
+      const audit = await server.db.select().from(activityLog).where(eq(activityLog.entityId, saved.id));
+      expect(audit).toEqual(expect.arrayContaining([expect.objectContaining({ actorType: "agent", actorId: f.agentId, responsibleUserId: f.userId,
+        details: expect.objectContaining({ permissionDecision: expect.objectContaining({ action: "connections:configure", reason: expect.stringMatching(/^allow_/) }) }),
+      })]));
+      const profile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "fixture-profile", name: "Fixture profile", defaultAction: "deny", entries: [] });
+      expect(profile, JSON.stringify(profile)).toMatchObject({ status: 201 });
+      expect(await server.db.select().from(activityLog).where(eq(activityLog.entityId, profile.body.id)))
+        .toEqual(expect.arrayContaining([expect.objectContaining({ actorType: "agent", actorId: f.agentId,
+          action: "tool_profile.created", details: expect.objectContaining({
+            permissionDecision: expect.objectContaining({ action: "connections:profiles" }),
+          }) })]));
+      await server.db.delete(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.principalId, f.agentId),
+        eq(principalPermissionGrants.permissionKey, "tools:manage_profiles"),
+      ));
+      expect(await f.request("POST", `/companies/${f.companyId}/tools/profiles`,
+        { profileKey: "revoked-profile", name: "Revoked profile", entries: [] }))
+        .toMatchObject({ status: 403 });
+      expect((await server.db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, "revoked-profile")))).toHaveLength(0);
   });
 
   it("checks effective-profile connection access once for hundreds of tools on the same account", async () => {

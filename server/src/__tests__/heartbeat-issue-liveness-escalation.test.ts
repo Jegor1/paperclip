@@ -497,7 +497,9 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       const issueId = randomUUID();
       await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}` });
       await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", adapterType: "codex_local" });
-      await db.insert(issues).values({ id: issueId, companyId, title: "Async review", status: "in_review", assigneeAgentId: agentId });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Async review", status: "in_review", assigneeAgentId: agentId,
+        description: "## Verifica\n- The simulated review completes when the source issue reaches done.",
+      });
       const [run] = await db.insert(heartbeatRuns).values({
         companyId, agentId, status: "succeeded", issueId,
         createdAt: new Date(Date.now() - 60_000),
@@ -548,6 +550,29 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.review_path_recovery_exhausted"))).toHaveLength(1);
   });
 
+  it("wakes the assignee of a stalled in_review issue with no step owner after 3 hours (AGE-11063)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const staleId = randomUUID();
+    const freshId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}`, defaultResponsibleUserId: "responsible-user" });
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", status: "idle", adapterType: "codex_local" });
+    const old = new Date(Date.now() - 4 * 60 * 60 * 1000);
+    await db.insert(issues).values([
+      { id: staleId, companyId, title: "Stalled review", status: "in_review", assigneeAgentId: agentId, createdAt: old, updatedAt: old },
+      { id: freshId, companyId, title: "Fresh review", status: "in_review", assigneeAgentId: agentId },
+    ]);
+    const recovery = heartbeatService(db);
+    const result = await recovery.reconcileStrandedAssignedIssues();
+    await recovery.drainActiveRunExecutions();
+    expect(result.issueIds).toEqual([staleId]);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.reason, "issue_review_path_lost"));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].idempotencyKey).toContain(staleId);
+  });
+
   it.each(["restart", "transaction_failure", "due_monitor", "claimed_monitor", "expired_monitor", "exhausted_monitor", "disabled_monitor"] as const)("reconciles a committed review repair after %s with a one-connection pool", async (gap) => {
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -559,7 +584,9 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
       status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", adapterType: "codex_local", runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Repair finalized before restart", status: "in_review", assigneeAgentId: agentId, responsibleUserId: "responsible-user" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Repair finalized before restart", status: "in_review", assigneeAgentId: agentId, responsibleUserId: "responsible-user",
+      description: "## Verifica\n- The simulated review completes when the source issue reaches done.",
+    });
     await db.insert(agentWakeupRequests).values({
       id: wakeId, companyId, agentId, source: "automation", status: "completed",
       reason: "issue_review_path_lost", payload: { issueId, reviewPathRecoveryAttempt: 1 },
@@ -772,6 +799,27 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     return { ...fixture, action: action! };
   }
 
+  it.each(["active", "resolved"] as const)("does not enqueue a resolved dependency wake while a %s legacy action has an unknown outcome", async (status) => {
+    const { companyId, agentId, blockedIssueId, action } = await seedExecutionWait(status);
+    const heartbeat = heartbeatService(db);
+
+    const held = await heartbeat.reconcileResolvedDependencyWakes();
+    expect(held.healed).toBe(0);
+    expect(held.executionHoldSkipped).toBe(1);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
+
+    // Recording a settled outcome clears the no-replay hold. The same ready
+    // dependency state is then eligible for exactly one ordinary wake.
+    await db.update(issueRecoveryActions).set({ status: "resolved", evidence: {} }).where(eq(issueRecoveryActions.id, action.id));
+    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(1);
+    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(0);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.reason).toBe("issue_blockers_resolved");
+    expect(wakes[0]?.agentId).toBe(agentId);
+  });
+
   it.each(["active", "resolved"] as const)("keeps repeated wakes behind a %s execution hold run-free, then resumes once", async (status) => {
     const { companyId, agentId, blockedIssueId, action } = await seedExecutionWait(status);
     const heartbeat = heartbeatService(db);
@@ -789,7 +837,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     const waits = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     expect(waits).toHaveLength(1);
     expect(waits[0]).toMatchObject({
-      status: "skipped", runId: null, reason: "execution_reconciliation_required", coalescedCount: 8,
+      status: "skipped", runId: null, reason: "execution_reconciliation_required", coalescedCount: 5,
       payload: { issueId: blockedIssueId, executionWait: { recoveryActionId: action.id } },
     });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);

@@ -1,0 +1,3 @@
+- [x] T1 test servizio (rosso), T2 test rotta (rosso)
+- [x] T3 migrazione + schema, T4 servizio, T5 aggancio quota-windows, T6 rotta/OpenAPI/tipi/client
+- [x] T7 test verdi su agenzia-build, typecheck mirati

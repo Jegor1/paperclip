@@ -51,6 +51,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
+import { sweepOrphanRunScopes, terminateRunScopeForRun } from "../run-scope-lifecycle.js";
 import {
   claimNativeRestartRecoveries,
   closeIdleWarmNativeSessionsForRestart,
@@ -874,6 +875,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     }
 
+    // AGE-7480: a run that could not be adopted must not leave a live scope behind.
+    for (const runId of lostRunIds) {
+      await terminateRunScopeForRun(runId, "hot_restart_adoption_failed").catch((error) => {
+        logger.error({ err: error, runId }, "failed to terminate run scope of a lost run");
+      });
+    }
+    await sweepOrphanRunScopes(db, { keepRunIds: new Set(adoptedRunIds) }).catch((error) => {
+      logger.warn({ err: error }, "run scope sweep after adoption failed");
+    });
     const report = await writeHotRestartReport({
       version: 1,
       requestedAt: intent.requestedAt,
@@ -2620,6 +2630,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       logger.error({ errorKind: "agent_status_reconciliation_failed" }, "stranded agent status repair failed");
     });
 
+    // AGE-7480: reap own run scopes whose run is no longer running (crash between the end of a
+    // run and its cleanup, or a failed adoption finalized by the loops above).
+    await sweepOrphanRunScopes(db).catch((error) => {
+      logger.warn({ err: error }, "run scope sweep failed");
+    });
     return { reaped: reaped.length, runIds: reaped };
   }
 

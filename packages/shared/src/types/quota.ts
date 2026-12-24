@@ -30,3 +30,29 @@ export interface ProviderQuotaResult {
   error?: string;
   windows: QuotaWindow[];
 }
+
+/** AGE-7565: one recorded plan-quota reading (percent of the window already used). */
+export interface QuotaHistoryPoint {
+  observedAt: string;
+  usedPercent: number;
+  resetsAt: string | null;
+}
+
+/** AGE-7565: chronological readings for one provider, account and window. */
+export interface QuotaHistorySeries {
+  provider: string;
+  /** Stable, non-secret hash of company, connection and grant. */
+  accountKey: string;
+  accountLabel: string | null;
+  windowLabel: string;
+  source: string;
+  points: QuotaHistoryPoint[];
+}
+
+/** AGE-7565: observed plan-quota history; `coverage` is the period actually observed. */
+export interface QuotaHistory {
+  from: string;
+  to: string;
+  coverage: { firstObservedAt: string; lastObservedAt: string } | null;
+  series: QuotaHistorySeries[];
+}

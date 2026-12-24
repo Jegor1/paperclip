@@ -150,6 +150,7 @@ export { statusDecisionEffects } from "./status_decision_effects.js";
 export { heartbeatRunWatchdogDecisions } from "./heartbeat_run_watchdog_decisions.js";
 export { smokeRuns, smokeRunSteps } from "./smoke_lab.js";
 export { costEvents } from "./cost_events.js";
+export { quotaWindowObservations } from "./quota_window_observations.js";
 export { financeEvents } from "./finance_events.js";
 export { approvals } from "./approvals.js";
 export { approvalComments } from "./approval_comments.js";
@@ -270,3 +271,39 @@ export { workflows } from "./workflows.js";
 export { userWorkspacePreferences } from "./user_workspace_preferences.js";
 
 export { issueThreadInteractionIdempotencyKeys } from "./issue_thread_interaction_idempotency_keys.js";
+export { sharedHumanRequests, sharedHumanRequestSubscribers } from "./shared_human_requests.js";
+export {
+  clipcityCities,
+  clipcityObjects,
+  clipcityRoadSegments,
+  clipcityContainerLinks,
+  clipcityBuildArea,
+  clipcityBuildingStates,
+  clipcityCitizens,
+  clipcityCompanies,
+  clipcityCompanyMembers,
+  clipcityCompanyLedgers,
+  clipcityParams,
+  clipcityPayGrades,
+  clipcityAccounts,
+  clipcityLedger,
+  clipcityBonusRuns,
+  clipcityMoneySupply,
+  clipcityShops,
+  clipcityItems,
+  clipcityOwnedItems,
+  clipcityCouncilCases,
+  clipcityCouncilOpinions,
+  clipcityNotices,
+  clipcityPatrols,
+  clipcityFines,
+  clipcityPromptVersions,
+  clipcityReferrals,
+  clipcityTherapySessions,
+  clipcityLaws,
+  clipcityCityRules,
+  clipcityPrecedents,
+  clipcityLawyerCalls,
+  CITY_LEDGER_KINDS,
+  CITY_OBJECT_ENTITY_TYPES,
+} from "./clipcity.js";

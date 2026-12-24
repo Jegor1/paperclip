@@ -30,6 +30,7 @@ import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heart
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
 import { selectHeartbeatEnvironment } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
+import { isHotRestartAdmissionClosed } from "./hot-restart.js";
 import { prepareHeartbeatWorkspace } from "./heartbeat/workspace-preparation.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -476,6 +477,9 @@ import {
 
 import { recoveryService } from "./recovery/service.js";
 import { promoteOrphanDeferredWake } from "./recovery/orphan-deferred-promotion.js";
+import { aiConnectionRecoveryService } from "./recovery/ai-connection-recovery.js";
+import { escalationRecoveryService } from "./recovery/escalation-recovery.js";
+import { recoveryGapsService } from "./recovery/recovery-gaps.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -796,7 +800,7 @@ export function resolveHeartbeatSchedulingSuppression(
 ): {
   suppressed: boolean;
   reason:
-    "worktree_instance" | "database_restore_in_progress" | "task_drain" | null;
+    "worktree_instance" | "database_restore_in_progress" | "task_drain" | "hot_restart_pending" | null;
 } {
   if (
     isTruthyRuntimeEnvValue(env.PAPERCLIP_IN_WORKTREE) &&
@@ -919,6 +923,8 @@ export function heartbeatService(
     return cachedWorktreeRunExecutionOverride;
   };
   const getSchedulingSuppression = async (fresh = false) => {
+    // AGE-7480: close admission as soon as a restart intent targets this process.
+    if (await isHotRestartAdmissionClosed()) return { suppressed: true, reason: "hot_restart_pending" as const };
     const override = await resolveWorktreeRunExecutionOverride(fresh);
     return resolveHeartbeatSchedulingSuppression(runtimeEnv, {
       allowWorktreeRunExecution: override.allowed,
@@ -1010,8 +1016,7 @@ export function heartbeatService(
       if (!run) return null;
       const agent = await getAgent(run.agentId);
       if (!agent || agent.companyId !== run.companyId) return null;
-      const result = await scheduleBoundedRetryForRun(run, agent);
-      return result.outcome === "scheduled" ? result.run : null;
+      return scheduleBoundedRetryForRun(run, agent);
     },
     // Mirrors scheduleBoundedRetryForRun's transient budget check: a failed
     // or interrupted run that has already consumed every bounded transient
@@ -1647,8 +1652,30 @@ export function heartbeatService(
     });
   }
 
+  // AGE-5847: blocked tasks whose AI connection is usable again restart with the original assignee.
+  // One instance for the life of the server: its cursor and caches carry over from one pass to the next.
+  let aiConnectionRecovery: ReturnType<typeof aiConnectionRecoveryService> | null = null;
+  async function reconcileAiConnectionBlockedIssues(opts?: Parameters<ReturnType<typeof aiConnectionRecoveryService>["reconcile"]>[0]) {
+    aiConnectionRecovery ??= aiConnectionRecoveryService(db, { enqueueWakeup });
+    return aiConnectionRecovery.reconcile(opts);
+  }
+
+  // AGE-5847 part 2: tasks blocked by a board escalation (assignee not invokable, retried dispatch or continuation, exhausted disposition).
+  let escalationRecovery: ReturnType<typeof escalationRecoveryService> | null = null;
+  async function reconcileEscalationBlockedIssues(opts?: Parameters<ReturnType<typeof escalationRecoveryService>["reconcile"]>[0]) {
+    escalationRecovery ??= escalationRecoveryService(db, { enqueueWakeup });
+    return escalationRecovery.reconcile(opts);
+  }
+
+  // AGE-6911: holds nobody lists, blocked tasks without an action, board escalations nobody classified; uncertain outcomes go to the manager.
+  let recoveryGaps: ReturnType<typeof recoveryGapsService> | null = null;
+  async function reconcileRecoveryGaps(opts?: Parameters<ReturnType<typeof recoveryGapsService>["reconcile"]>[0]) {
+    recoveryGaps ??= recoveryGapsService(db, { enqueueWakeup });
+    return recoveryGaps.reconcile(opts);
+  }
+
   async function sweepStaleIssueLocks() {
-    return recovery.sweepStaleIssueLocks();
+    return recovery.sweepStaleIssueLocks({ issueCreatedAtGte: await getWorktreeExecutionCutoff() });
   }
 
   function issueIdFromRunContext(contextSnapshot: unknown) {
@@ -1715,6 +1742,13 @@ export function heartbeatService(
 
   async function reconcileReassignCancelledWakes(opts?: { companyId?: string | null; now?: Date }) {
     return recovery.reconcileReassignCancelledWakes(opts);
+  }
+
+  async function reconcileBacklogBlockerAlarms(opts?: {
+    now?: Date;
+    companyId?: string | null;
+  }) {
+    return recovery.reconcileBacklogBlockerAlarms(opts);
   }
 
   // Await every background heartbeat execution that is currently in flight. A
@@ -2321,6 +2355,7 @@ export function heartbeatService(
                   sql`nullif(btrim(${projectWorkspaces.repoUrl}), '') is not null`))).mapWith(Boolean),
               env: projects.env,
               updatedAt: projects.updatedAt,
+              name: projects.name,
             })
             .from(projects)
             .where(
@@ -4295,6 +4330,9 @@ export function heartbeatService(
     scheduleBoundedRetry,
 
     reconcileStrandedAssignedIssues,
+    reconcileAiConnectionBlockedIssues,
+    reconcileEscalationBlockedIssues,
+    reconcileRecoveryGaps,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
 
@@ -4310,6 +4348,8 @@ export function heartbeatService(
 
     reconcileResolvedDependencyWakes,
     reconcileReassignCancelledWakes,
+
+    reconcileBacklogBlockerAlarms,
 
     scanSilentActiveRuns,
 

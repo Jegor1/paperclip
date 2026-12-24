@@ -235,7 +235,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
     // process is already awake, keep the existing reconciliation cadence so
     // new access or responses resume work even without a queue notification.
     maintenanceAt = !state.active && state.present ? Date.now() + 5_000 : null;
-    return state.active;
+    return state.active || satisfiedIntents.hasHistoricalAiPending();
   }
   return { deliver, hasPending, nextRunAt: () => maintenanceAt, tryDeliver: async (id: string) => { try { await deliver(id); } catch { /* Persisted delivery remains due after its lease. */ } }, sweepPending: async () => {
     await satisfiedIntents.sweepPending();

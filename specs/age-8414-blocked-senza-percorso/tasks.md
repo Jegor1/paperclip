@@ -1,0 +1,5 @@
+- [x] T1 test rossi (`server/src/__tests__/blocked-path-invariant.test.ts`)
+- [x] T2 modulo `blocked-path.ts`
+- [x] T3 aggancio in `create` e `update`
+- [x] T4 servizio di riparazione + script + voce in package.json
+- [ ] T5 test su agenzia-build, anteprima di produzione via API, PR verso develop

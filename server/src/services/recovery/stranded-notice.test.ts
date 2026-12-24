@@ -309,4 +309,5 @@ it("names the unavailable AI account instead of suggesting secret bindings", () 
   expect(notice.title).toBe("AI connection needs attention");
   expect(notice.body).toContain("Reconnect the account");
   expect(notice.body).not.toContain("secret/env");
+  expect(notice.body).toContain("Paperclip will resume this task by itself");
 });
