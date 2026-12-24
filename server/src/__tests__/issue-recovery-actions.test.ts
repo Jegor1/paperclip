@@ -1,5 +1,7 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +25,7 @@ import {
   documents,
   environmentLeases,
   environments,
+  executionWorkspaces,
   heartbeatRuns,
   issueComments,
   issueInboxArchives,
@@ -50,6 +53,7 @@ import { withNativeWorkspaceFinalizationOwnership } from "../services/native-run
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/successful-run-handoff.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_RECOVERY_ACTION_TEST_DATABASE_URL");
+const execFileAsync = promisify(execFile);
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
@@ -151,6 +155,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db: ReturnType<typeof createDb>;
   let operationLogRoot: string;
+  const gitFixtureRoots = new Set<string>();
   const priorOperationLogRoot = process.env.WORKSPACE_OPERATION_LOG_BASE_PATH;
 
   beforeAll(async () => {
@@ -170,6 +175,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(issueRecoveryActions);
     await db.delete(issueComments);
     await db.delete(environmentLeases);
+    await db.delete(executionWorkspaces);
     await db.delete(activityLog);
     await db.delete(costEvents);
     await db.delete(heartbeatRuns);
@@ -181,6 +187,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(agents);
     await db.delete(companies);
     await db.delete(authUsers);
+    for (const root of gitFixtureRoots) await fs.rm(root, { recursive: true, force: true });
+    gitFixtureRoots.clear();
   });
 
   afterAll(async () => {
@@ -1878,7 +1886,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       kind: "workspace_validation",
       cause: "workspace_validation_failed",
       status: "active",
-      attemptCount: 2,
+      ownerType: "system",
+      attemptCount: 0,
+      maxAttempts: 3,
+      timeoutAt: expect.any(Date),
       fingerprint: expect.stringContaining(workspaceFingerprint),
       evidence: expect.objectContaining({
         latestRunId: secondLatestRun.id,
@@ -1894,11 +1905,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         }),
       }),
       nextAction: expect.stringContaining("git worktree branch incoherence"),
-      wakePolicy: expect.objectContaining({
-        type: "board_escalation",
-        reason: "workspace_validation_failed",
-        preservesSourceAssignee: true,
-      }),
+      wakePolicy: expect.objectContaining({ type: "bounded_workspace_branch_repair" }),
     });
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
@@ -1912,6 +1919,121 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       title: "Workspace validation failed",
     });
     expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  it("repairs a clean forward branch and retries the original assignee while retaining the recovery action", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-recovery-"));
+    gitFixtureRoots.add(fixtureRoot);
+    const repoRoot = path.join(fixtureRoot, "repo");
+    const worktreePath = path.join(fixtureRoot, "worktree");
+    await fs.mkdir(repoRoot);
+    const git = async (cwd: string, ...args: string[]) => execFileAsync("git", args, { cwd });
+    await git(repoRoot, "init", "-b", "main");
+    await git(repoRoot, "config", "user.name", "Paperclip Test");
+    await git(repoRoot, "config", "user.email", "test@example.invalid");
+    await fs.writeFile(path.join(repoRoot, "README.md"), "base\n");
+    await git(repoRoot, "add", "README.md");
+    await git(repoRoot, "commit", "-m", "base");
+    await git(repoRoot, "branch", "feature/recorded");
+    await git(repoRoot, "branch", "feature/current", "feature/recorded");
+    await git(repoRoot, "worktree", "add", worktreePath, "feature/current");
+    await fs.writeFile(path.join(worktreePath, "work.txt"), "committed task work\n");
+    await git(worktreePath, "add", "work.txt");
+    await git(worktreePath, "commit", "-m", "task work");
+
+    const workspaceId = randomUUID();
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId,
+      sourceIssueId, mode: "isolated_workspace", strategyType: "git_worktree",
+      name: "feature/recorded", status: "idle", providerType: "git_worktree",
+      cwd: worktreePath, providerRef: worktreePath, branchName: "feature/recorded", baseRef: "main" });
+    await db.update(issues).set({ status: "blocked", executionWorkspaceId: workspaceId })
+      .where(eq(issues.id, sourceIssueId));
+    const failedRunId = randomUUID();
+    const validation = { reason: "git_worktree_branch_incoherence", persistedExecutionWorkspaceId: workspaceId };
+    await db.insert(heartbeatRuns).values({ id: failedRunId, companyId, agentId: coderId,
+      invocationSource: "automation", status: "failed", errorCode: "workspace_validation_failed",
+      contextSnapshot: { issueId: sourceIssueId }, resultJson: { workspaceValidation: validation },
+      finishedAt: new Date() });
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId, kind: "workspace_validation", ownerType: "system",
+      returnOwnerAgentId: coderId, cause: "workspace_validation_failed", fingerprint: "workspace:forward",
+      evidence: { latestRunId: failedRunId, workspaceValidation: validation },
+      nextAction: "Repair and retry", wakePolicy: { type: "bounded_workspace_branch_repair" },
+      attemptCount: 0, maxAttempts: 3,
+    });
+    const retryRunId = randomUUID();
+    const enqueueWakeup = vi.fn(async () => ({ id: retryRunId } as typeof heartbeatRuns.$inferSelect));
+
+    const result = await recoveryService(db, { enqueueWakeup }).reconcileStrandedAssignedIssues();
+    expect(result.continuationRequeued).toBe(1);
+    expect((await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId)))[0]?.branchName)
+      .toBe("feature/current");
+    expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0]?.status).toBe("todo");
+    const [active] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(active).toMatchObject({ status: "active", ownerType: "system", attemptCount: 1,
+      evidence: expect.objectContaining({ workspaceBranchRepair: expect.objectContaining({
+        attempts: 1, phase: "awaiting_run", runId: retryRunId, mode: "forward",
+      }) }),
+    });
+    expect(enqueueWakeup).toHaveBeenCalledWith(coderId,
+      expect.objectContaining({ reason: "workspace_branch_repaired",
+        payload: expect.objectContaining({ issueId: sourceIssueId, recoveryActionId: action.id }) }));
+  }, 20_000);
+
+  it("escalates an unsafe branch recovery to the assignee's lead once, without a board owner", async () => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, sourceIssueId));
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId, kind: "workspace_validation", ownerType: "board",
+      previousOwnerAgentId: coderId, returnOwnerAgentId: coderId,
+      cause: "workspace_validation_failed", fingerprint: "workspace:missing-binding",
+      evidence: { workspaceValidation: { reason: "git_worktree_branch_incoherence",
+        persistedExecutionWorkspaceId: randomUUID() } },
+      nextAction: "Repair the branch", wakePolicy: { type: "board_escalation" },
+    });
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    await recovery.reconcileStrandedAssignedIssues();
+    const [escalated] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(escalated).toMatchObject({ status: "escalated", ownerType: "agent",
+      ownerAgentId: managerId, maxAttempts: 3,
+      evidence: expect.objectContaining({ workspaceBranchRepair: expect.objectContaining({
+        phase: "escalated", reason: "workspace_binding_changed",
+      }) }),
+    });
+    expect(escalated?.timeoutAt).toBeInstanceOf(Date);
+    const [leadIssue] = await db.select().from(issues).where(eq(issues.id, escalated!.recoveryIssueId!));
+    expect(leadIssue).toMatchObject({ parentId: sourceIssueId, assigneeAgentId: managerId,
+      originKind: "stranded_issue_recovery", status: "todo" });
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId,
+      expect.objectContaining({ reason: "workspace_recovery_escalated" }));
+
+    await recovery.reconcileStrandedAssignedIssues();
+    expect((await db.select().from(issues).where(eq(issues.parentId, sourceIssueId)))).toHaveLength(1);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { label: "attempt budget", attempts: 3, timeoutOffsetMs: 60_000, reason: "attempt_budget_exhausted" },
+    { label: "deadline", attempts: 0, timeoutOffsetMs: -1_000, reason: "timeout" },
+  ])("escalates workspace repair at its $label", async ({ attempts, timeoutOffsetMs, reason }) => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, sourceIssueId));
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId, kind: "workspace_validation", ownerType: "system",
+      returnOwnerAgentId: coderId, cause: "workspace_validation_failed", fingerprint: `workspace:${reason}`,
+      evidence: { workspaceValidation: { reason: "git_worktree_branch_incoherence" },
+        workspaceBranchRepair: { attempts, phase: "pending" } },
+      nextAction: "Repair and retry", wakePolicy: { type: "bounded_workspace_branch_repair" },
+      attemptCount: attempts, maxAttempts: 3,
+      timeoutAt: new Date(Date.now() + timeoutOffsetMs),
+    });
+    await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileStrandedAssignedIssues();
+    const [row] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(row).toMatchObject({ status: "escalated", ownerType: "agent", ownerAgentId: managerId,
+      evidence: expect.objectContaining({ workspaceBranchRepair: expect.objectContaining({ reason }) }) });
   });
 
   it("keeps the source issue blocked when source-scoped wakeup is claimed synchronously", async () => {
