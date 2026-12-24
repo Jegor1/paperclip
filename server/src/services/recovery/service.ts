@@ -2379,6 +2379,22 @@ export function recoveryService(
       if (seen.has(candidate.id)) continue;
       seen.add(candidate.id);
 
+      // Work still pointing at a terminated agent is left alone while another
+      // lifecycle owns it: a board-owned recovery action (AGE-7227 escalation)
+      // or a wait owned elsewhere (pending interaction, unfinished session goal,
+      // operator Stop). Reassigning it would hand the wait to a new owner that a
+      // later sweep wakes. It is reassigned once that owner releases the wait.
+      if (candidate.assigneeAgentId) {
+        const activeAction = await recoveryActionsSvc.getActiveForIssue(candidate.companyId, candidate.id);
+        if (
+          activeAction?.ownerType === "board" ||
+          (await orphanWaitOwnedElsewhere(candidate.companyId, candidate.id))
+        ) {
+          skipped += 1;
+          continue;
+        }
+      }
+
       const ownerId = await resolveIssueFallbackAssignee(db, {
         companyId: candidate.companyId,
         projectId: candidate.projectId,
