@@ -16261,7 +16261,7 @@ export function issueRoutes(
             );
         }
       })().catch((err) =>
-        logger.warn({ err, issueId: issue.id }, "issue update follow-up failed"),
+        logger.error({ err, issueId: issue.id }, "issue update follow-up failed"),
       );
 
       await queueTaskWatchdogEvaluation(issue, actor.runId);
@@ -19731,7 +19731,7 @@ export function issueRoutes(
             );
         }
       })().catch((err) =>
-        logger.warn(
+        logger.error(
           { err, issueId: currentIssue.id },
           "issue comment follow-up failed",
         ),
