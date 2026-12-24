@@ -2559,19 +2559,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const sessionBefore =
       explicitResumeSession?.sessionDisplayId ??
       (await resolveSessionBeforeForWakeup(agent, effectiveTaskKey));
-    let hasResolvablePriorSessionWorkspace: boolean | null = null;
-    const resolveHasResolvablePriorSessionWorkspace = async () => {
-      if (hasResolvablePriorSessionWorkspace !== null)
-        return hasResolvablePriorSessionWorkspace;
-      hasResolvablePriorSessionWorkspace = issueId
-        ? await hasResolvablePriorSessionWorkspaceForWake({
-            agent,
-            contextSnapshot: enrichedContextSnapshot,
-            taskKey: effectiveTaskKey,
-            explicitResumeSession,
-          })
-        : false;
-      return hasResolvablePriorSessionWorkspace;
+    // Memoized promise: the lookup reads through the shared pool and the
+    // filesystem, so it is started before any transaction opens. A failure is
+    // held in the promise and rethrown where the value is used.
+    let hasResolvablePriorSessionWorkspacePromise: Promise<boolean> | null =
+      null;
+    const resolveHasResolvablePriorSessionWorkspace = () => {
+      hasResolvablePriorSessionWorkspacePromise ??= (async () =>
+        issueId
+          ? await hasResolvablePriorSessionWorkspaceForWake({
+              agent,
+              contextSnapshot: enrichedContextSnapshot,
+              taskKey: effectiveTaskKey,
+              explicitResumeSession,
+            })
+          : false)();
+      return hasResolvablePriorSessionWorkspacePromise;
     };
     const continuationAttempt = readContinuationAttempt(
       enrichedContextSnapshot.livenessContinuationAttempt,
@@ -2636,9 +2639,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       ? (await instanceSettings.getExperimental()).enableIsolatedWorkspaces
       : false;
     let operatorResponsibleUserId: string | null = opts.manualUserWake ? opts.requestedByActorId! : null;
-    let queuedResponsibleUserIdPromise: Promise<string> | null = null;
-    const resolveQueuedResponsibleUserId = () => {
-      if (operatorResponsibleUserId) return Promise.resolve(operatorResponsibleUserId);
+    let queuedResponsibleUserIdPromise: Promise<{
+      userId: string;
+      identityCause: { present: boolean; value: unknown };
+    }> | null = null;
+    // The seed resolver writes or removes executionIdentityCause on the
+    // snapshot it receives. The prefetch runs on every wake, including the ones
+    // later merged or deferred, so it works on a copy and the outcome is applied
+    // to the real snapshot only where the run row is inserted.
+    const computeQueuedResponsibleUserId = () => {
       queuedResponsibleUserIdPromise ??= (async () => {
         const queuedIssueContext = issueId
           ? await getIssueExecutionContext(agent.companyId, issueId)
@@ -2647,10 +2656,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           agent.companyId,
           queuedIssueContext,
         );
+        const seedContextSnapshot = { ...enrichedContextSnapshot };
         const queuedResponsibleUserId =
           await resolveResponsibleUserIdForRunSeed({
             companyId: agent.companyId,
-            contextSnapshot: enrichedContextSnapshot,
+            contextSnapshot: seedContextSnapshot,
             issueContext: queuedIssueContext,
             routineEnvContext: queuedRoutineEnvContext,
             requestedByActorType: opts.requestedByActorType ?? null,
@@ -2675,9 +2685,38 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           );
         }
-        return queuedResponsibleUserId;
+        return {
+          userId: queuedResponsibleUserId,
+          identityCause: {
+            present: "executionIdentityCause" in seedContextSnapshot,
+            value: seedContextSnapshot.executionIdentityCause,
+          },
+        };
       })();
       return queuedResponsibleUserIdPromise;
+    };
+    // Used at the run insert: applies the remembered executionIdentityCause
+    // (set or removed) to the real snapshot, then returns the user.
+    const resolveQueuedResponsibleUserId = async () => {
+      if (operatorResponsibleUserId) return operatorResponsibleUserId;
+      const { userId, identityCause } = await computeQueuedResponsibleUserId();
+      if (identityCause.present) {
+        enrichedContextSnapshot.executionIdentityCause = identityCause.value;
+      } else {
+        delete enrichedContextSnapshot.executionIdentityCause;
+      }
+      return userId;
+    };
+    // Starts the lookups outside any transaction. A failure is kept in the
+    // memoized promises and surfaces at the same place as before, where the
+    // run row is inserted or the prior session workspace is checked.
+    const prefetchQueuedResponsibleUserId = async () => {
+      const lookups: Promise<unknown>[] = [];
+      if (!operatorResponsibleUserId) lookups.push(computeQueuedResponsibleUserId());
+      if (issueId && isolatedWorkspacesEnabled) {
+        lookups.push(resolveHasResolvablePriorSessionWorkspace());
+      }
+      await Promise.all(lookups.map((lookup) => lookup.catch(() => undefined)));
     };
 
     const budgetBlock = await budgets.getInvocationBlock(
@@ -2836,6 +2875,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const agentNameKey = normalizeAgentNameKey(agent.name);
 
       const cancelledRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
+
+      // The responsible user is read through the shared pool. Resolve it before
+      // the transaction opens: awaiting it inside would need a second pool
+      // connection while this one holds the issue lock, and with the pool full
+      // of such transactions nobody can ever proceed. A receipt resumed from an
+      // execution wait rewrites the comment ids and the operator inside the
+      // locked transaction, so that path keeps resolving lazily.
+      if (!executionWaitRequestId) await prefetchQueuedResponsibleUserId();
 
       const outcome = await db
         .transaction(async (tx) => {
@@ -4408,6 +4455,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       return mergedRun;
     }
+
+    // Same rule as the issue path: never reach for the pool inside the agent transaction.
+    await prefetchQueuedResponsibleUserId();
 
     const queueOutcome = await db.transaction(async (tx) => {
       await tx.execute(
