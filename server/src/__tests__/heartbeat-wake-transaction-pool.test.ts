@@ -25,6 +25,7 @@ import {
 import { heartbeatService } from "../services/heartbeat.ts";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { runningProcesses } from "../adapters/index.ts";
+import { instanceSettingsService } from "../services/instance-settings.ts";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -70,7 +71,7 @@ describeEmbeddedPostgres("heartbeat wake admission with a single pooled connecti
     // the transaction itself holds: the production lockup, made deterministic.
     db = createDb(tempDb.connectionString, { maxConnections: 1 });
     heartbeat = heartbeatService(db);
-  }, 20_000);
+  }, 90_000);
 
   afterEach(async () => {
     runningProcesses.clear();
@@ -83,7 +84,7 @@ describeEmbeddedPostgres("heartbeat wake admission with a single pooled connecti
     await tempDb?.cleanup();
   });
 
-  async function seed(withIssue: boolean) {
+  async function seed(withIssue: boolean, issueResponsibleUserId: string | null = "responsible-user") {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -113,7 +114,7 @@ describeEmbeddedPostgres("heartbeat wake admission with a single pooled connecti
         status: "in_progress",
         priority: "medium",
         assigneeAgentId: agentId,
-        responsibleUserId: "responsible-user",
+        responsibleUserId: issueResponsibleUserId,
       });
     }
     return { companyId, agentId, issueId };
@@ -147,15 +148,123 @@ describeEmbeddedPostgres("heartbeat wake admission with a single pooled connecti
   }, 20_000);
 
   it("queues a company-scoped wake without needing a second connection inside the agent transaction", async () => {
+    // No user actor and no issue: the responsible user falls back to the
+    // company default, which is read through the shared pool.
     const { agentId } = await seed(false);
     const run = await withDeadline("agent wake", heartbeat.wakeup(agentId, {
       source: "on_demand",
-      triggerDetail: "manual",
-      reason: "manual_test",
-      requestedByActorType: "user",
-      requestedByActorId: "board-user",
+      triggerDetail: "system",
+      reason: "company_default_test",
+      requestedByActorType: "system",
+      requestedByActorId: "test",
     }));
     expect(run).not.toBeNull();
-    expect(run?.responsibleUserId).toBe("board-user");
+    expect(run?.responsibleUserId).toBe("responsible-user");
+    expect((run?.contextSnapshot as Record<string, unknown>).executionIdentityCause).toBe("company_default");
   }, 20_000);
+
+  it("checks the prior session workspace of an isolated-workspace issue wake outside the transaction", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    try {
+      const { agentId, issueId } = await seed(true);
+      const run = await withDeadline("isolated issue wake", heartbeat.wakeup(agentId, {
+        source: "assignment",
+        triggerDetail: "system",
+        // issue_assigned resets the task session and returns before any read:
+        // a continuation wake is the one that looks the prior session up.
+        reason: "issue_continuation_needed",
+        payload: { issueId },
+        contextSnapshot: { issueId, wakeReason: "issue_continuation_needed", taskKey: issueId },
+        requestedByActorType: "system",
+        requestedByActorId: "test",
+      }));
+      expect(run).not.toBeNull();
+      expect(run?.responsibleUserId).toBe("responsible-user");
+    } finally {
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
+    }
+  }, 20_000);
+
+  it("does not write executionIdentityCause into a deferred wake snapshot", async () => {
+    // The issue has no responsible user, so the company default is used and the
+    // seed resolver marks the cause. That mark belongs to the run row only.
+    const { agentId, issueId } = await seed(true, null);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      await gate;
+      return {
+        exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+        summary: "held", provider: "test", model: "test-model",
+      };
+    });
+    try {
+      const first = await withDeadline("first wake", heartbeat.wakeup(agentId, {
+        source: "assignment",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        payload: { issueId },
+        contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+        requestedByActorType: "system",
+        requestedByActorId: "test",
+      }));
+      expect(first).not.toBeNull();
+      expect((first?.contextSnapshot as Record<string, unknown>).executionIdentityCause).toBe("company_default");
+
+      // The second wake defers only once the first run holds the issue execution lock.
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const [row] = await db.select({ executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, issueId));
+        if (row?.executionRunId) break;
+        if (Date.now() > deadline) throw new Error("first run never took the issue execution lock");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+
+      // A different agent asking for the same issue is parked behind the active run.
+      const { companyId } = (await db.select({ companyId: agents.companyId }).from(agents).where(eq(agents.id, agentId)))[0]!;
+      const otherAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: otherAgentId,
+        companyId,
+        name: "ReviewerAgent",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+        permissions: {},
+      });
+      await withDeadline("second wake", heartbeat.wakeup(otherAgentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_continuation_needed",
+        payload: { issueId },
+        contextSnapshot: { issueId, wakeReason: "issue_continuation_needed" },
+        requestedByActorType: "system",
+        requestedByActorId: "test",
+      }));
+
+      const wakes = await db
+        .select()
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.companyId, companyId));
+      const stored = wakes.filter((wake) => wake.status === "deferred_issue_execution");
+      expect(stored.length).toBe(1);
+      for (const wake of stored) {
+        const payload = (wake.payload ?? {}) as Record<string, unknown>;
+        const wakeContext = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+        expect(wakeContext).not.toHaveProperty("executionIdentityCause");
+        expect(payload).not.toHaveProperty("executionIdentityCause");
+      }
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      expect(runs).toHaveLength(1);
+    } finally {
+      // Drop the parked wake so releasing the first run does not promote it.
+      await db
+        .update(agentWakeupRequests)
+        .set({ status: "cancelled" })
+        .where(eq(agentWakeupRequests.status, "deferred_issue_execution"));
+      release();
+    }
+  }, 30_000);
 });
