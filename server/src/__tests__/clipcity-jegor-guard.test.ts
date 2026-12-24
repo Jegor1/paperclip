@@ -38,6 +38,13 @@ describe("Jegor outside the world (T044, FR-033)", () => {
     },
   );
 
+  it("interaction addressed to Jegor (POST /issues/:id/interactions uses addresseeUserId as assignee): 422 without R1-R9, ok with it", () => {
+    const call = (description: string) => () => assertAgentAssignmentToUserAllowed(agent, { assigneeUserId: "u1", description });
+    expect(code(call("Decidi tu"))).toBe(JEGOR_OUTSIDE_WORLD_CODE);
+    expect(code(call("Materia riservata: R4\nx"))).toBeNull();
+    expect(code(() => assertAgentAssignmentToUserAllowed(agent, { assigneeUserId: null, description: "" }))).toBeNull();
+  });
+
   it("the comment itself can declare the matter", () => {
     expect(code(() => assertAgentMentionAllowed(agent, { commentBody: `Materia riservata: R7\n${mention}`, issueDescription: "" }))).toBeNull();
   });
