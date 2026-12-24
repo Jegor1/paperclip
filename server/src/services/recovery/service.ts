@@ -156,6 +156,10 @@ import {
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { reconcileBacklogBlockerAlarms } from "./backlog-blocker-alarm.js";
 import {
+  reconcileBlockedStaleIssues,
+  type BlockedStaleRecoveryOptions,
+} from "./blocked-stale-recovery.js";
+import {
   collectDispositionRepairSourceState,
   dispositionRepairDelayMs,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
@@ -7220,6 +7224,17 @@ export function recoveryService(
     reconcileResolvedDependencyWakeBackstop,
     reconcileBacklogBlockerAlarms: (opts?: { now?: Date; companyId?: string | null; runId?: string | null }) =>
       reconcileBacklogBlockerAlarms(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
+    reconcileBlockedStaleIssues: (opts?: BlockedStaleRecoveryOptions) =>
+      reconcileBlockedStaleIssues(
+        db,
+        {
+          enqueueWakeup: deps.enqueueWakeup,
+          isIssueBusy: async (companyId, issueId, agentId) =>
+            (await hasActiveExecutionPath(companyId, issueId, agentId)) ||
+            (await hasQueuedIssueWake(companyId, issueId, agentId)),
+        },
+        opts,
+      ),
     readRecoveryTimerIntervalMs,
   };
 }

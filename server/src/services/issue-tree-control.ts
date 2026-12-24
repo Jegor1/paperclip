@@ -87,6 +87,9 @@ export const ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS: ReadonlySet<string> = 
 export const DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS: ReadonlySet<string> = new Set([
   ...ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
   "issue_blocker_backlog_stale",
+  // AGE-11038: recupero dei task blocked fermi (B e C girano con bloccanti non risolti).
+  "blocked_without_live_blocker",
+  "blocked_blocker_stale",
 ]);
 const ISSUE_TREE_CONTROL_INTERACTION_WAKE_SOURCES: Readonly<Record<string, ReadonlySet<string>>> = {
   issue_commented: new Set(["issue.comment"]),
