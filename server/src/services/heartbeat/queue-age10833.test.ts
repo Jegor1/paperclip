@@ -9,7 +9,7 @@
 import type { Db } from "@paperclipai/db";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueue } from "./queue.js";
@@ -161,6 +161,8 @@ describe.skipIf(!support.supported)("AGE-10833 continuation runs never stay queu
     await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 3 * 60 * 60 * 1000) }).where(eq(heartbeatRuns.id, run.id));
 
     const deps = callbacks(db);
+    // resumeQueuedRuns → sweepOverdueQueuedRuns → cancelQueuedRunForAgeLimit needs getAgent to find the agent
+    deps.getAgent = vi.fn(async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
     await createHeartbeatQueue(db, deps).resumeQueuedRuns();
     const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     expect(after.status).toBe("cancelled");
