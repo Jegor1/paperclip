@@ -1233,6 +1233,20 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     ).rejects.toThrow(/assigneeAgentId/i);
   });
 
+  it("sets the terminal blocker object for a blocked issue without open blockers", async () => {
+    const { companyId } = await createCompany("PBN");
+    const rootId = await insertIssue({ companyId, identifier: "PBN-1", title: "Orphan blocked", status: "blocked" });
+
+    const root = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === rootId);
+
+    expect(root?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      terminalBlockerIssueId: rootId,
+      terminalBlocker: { id: rootId, identifier: "PBN-1", title: "Orphan blocked" },
+    });
+  });
+
   it("resolves the terminal blocker to the leaf of a chain deeper than the old depth cap, and a deep chain does not blank other chains", async () => {
     const { companyId, agentId } = await createCompany("PBD");
     const ids: string[] = [];

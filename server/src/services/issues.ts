@@ -4643,6 +4643,11 @@ async function listIssueBlockerAttentionMap(
           state: "needs_attention",
           reason: "attention_required",
           terminalBlockerIssueId: root.id,
+          terminalBlocker: {
+            id: root.id,
+            identifier: root.identifier,
+            title: root.title,
+          },
         }),
       );
       continue;
