@@ -7,7 +7,12 @@ import {
   createPromoteDueScheduledRetries,
   createPromoteScheduledRetry,
 } from "./application/use-cases.js";
-import type { RunDispatchWriter, ScheduledRetryReader } from "./application/ports.js";
+import type {
+  DecideQueuedRunOwnershipInput,
+  QueuedRunOwnershipReader,
+  RunDispatchWriter,
+  ScheduledRetryReader,
+} from "./application/ports.js";
 
 export {
   MAX_TURN_CONTINUATION_RETRY_REASON,
@@ -41,6 +46,7 @@ export type {
   StalenessDecision,
   QueuedRunFacts,
 } from "./domain/policy.js";
+export type { DecideQueuedRunOwnershipInput } from "./application/ports.js";
 export type {
   PostCommitEffect,
   PromoteScheduledRetryOutcome,
@@ -50,7 +56,7 @@ export { RunDispatchApplicationError } from "./application/types.js";
 
 export type RunDispatchDeps = {
   /** Overrides the Postgres adapter; a test builds its module against a fake instead. */
-  adapter?: ScheduledRetryReader & RunDispatchWriter;
+  adapter?: ScheduledRetryReader & RunDispatchWriter & QueuedRunOwnershipReader;
 };
 
 /**
@@ -79,6 +85,8 @@ export function createRunDispatch(db: Db, deps: RunDispatchDeps = {}) {
     dispatchResolvedInteractionIfCurrent: createDispatchResolvedInteractionIfCurrent({
       writer: adapter,
     }),
+    decideQueuedRunOwnership: (input: DecideQueuedRunOwnershipInput) =>
+      adapter.decideQueuedRunOwnershipInTx(input),
   };
 }
 

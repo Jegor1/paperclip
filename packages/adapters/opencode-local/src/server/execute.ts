@@ -41,9 +41,9 @@ import {
   ensurePathInEnv,
   refreshPaperclipWorkspaceEnvForExecution,
   renderTemplate,
+  fitCompactPromptSections,
   hydrateFreshSessionHandoff,
   selectPaperclipPromptSections,
-  selectInitialCommunicationGuidance,
   isPaperclipRecoveryWakePayload,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
@@ -576,6 +576,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       context,
     };
     const buildPrompt = (resumedSession: boolean) => {
+      // communication guide and fresh-session handoff go in the prompt too: for compact agents they count against the ceiling
+      const guidanceNote = resumedSession ? "" : asString(context.paperclipTaskCommunicationGuidance, "").trim();
+      const freshHandoffNote = resumedSession ? "" : asString(context.paperclipFreshSessionHandoffMarkdown, "").trim();
       const renderedBootstrapPrompt =
         !resumedSession && bootstrapPromptTemplate.trim().length > 0
           ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
@@ -583,22 +586,55 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const { taskContextNote, wakePrompt } = selectPaperclipPromptSections(context, {
         resumedSession,
         includeCommunicationGuidance: false,
+        compactWake: config.compactWake === true,
       });
       const shouldUseResumeDeltaPrompt = resumedSession && wakePrompt.length > 0;
       const renderedPrompt = shouldUseResumeDeltaPrompt || isPaperclipRecoveryWakePayload(context.paperclipWake)
         ? ""
         : renderTemplate(promptTemplate, templateData);
       const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
+      // AGE-5957: card of the project of the task (the server puts it in the context; none for a task without project)
+      let projectCard = asString(context.paperclipProjectCard, "").trim();
+      let promptWake = wakePrompt;
+      let promptTaskContext = taskContextNote;
+      let promptHandoff = sessionHandoffNote;
+      let promptFresh = freshHandoffNote;
+      let promptGuidance = guidanceNote;
+      let ceiling: { cuts: string[]; budget: number; estimated: number; over: boolean } = { cuts: [], budget: 0, estimated: 0, over: false };
+      // Compact agents have a prompt ceiling (config.promptBudgetTokens = 5,000 minus the measured fixed part of the role;
+      // 2.5 characters per token). Cut in a fixed order (handoffs, guide, agent messages, card -> pointer to its file,
+      // description beyond ## Verifica), never human messages or the Verifica section
+      if (config.compactWake === true) {
+        const budget = typeof config.promptBudgetTokens === "number" && config.promptBudgetTokens > 0 ? config.promptBudgetTokens : 1400;
+        const cardFile = asString(context.paperclipProjectCardFile, "").trim();
+        const fitted = fitCompactPromptSections(
+          { wakePrompt, taskContextNote, projectCard, sessionHandoffNote, freshHandoffNote, guidance: guidanceNote },
+          budget,
+          {
+            rewake: (n) => selectPaperclipPromptSections(context, { resumedSession, includeCommunicationGuidance: false, compactWake: true, compactAgentBodyChars: n }).wakePrompt,
+            cardPointer: cardFile ? `[project card: ${cardFile}]` : "[project card omitted for the prompt budget]",
+            handoffPointer: "[session summary omitted for the prompt budget; pc.commenti for the history]",
+            guidancePointer: "[communication guide omitted for the prompt budget]",
+          },
+        );
+        promptWake = fitted.wakePrompt; promptTaskContext = fitted.taskContextNote; projectCard = fitted.projectCard;
+        promptHandoff = fitted.sessionHandoffNote; promptFresh = fitted.freshHandoffNote; promptGuidance = fitted.guidance;
+        ceiling = { cuts: fitted.cuts, budget, estimated: fitted.estimatedTokens, over: fitted.overBudget };
+      }
       const basePrompt = joinPromptSections([
+        promptGuidance,
+        promptFresh,
         instructionsPrefix,
         renderedBootstrapPrompt,
-        wakePrompt,
-        taskContextNote,
-        sessionHandoffNote,
+        promptWake,
+        promptTaskContext,
+        projectCard,
+        promptHandoff,
         renderedPrompt,
       ]);
       return {
         basePrompt,
+        ceilingCuts: ceiling.cuts,
         promptMetrics: {
           promptChars: basePrompt.length,
           instructionsChars: instructionsPrefix.length,
@@ -607,6 +643,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           taskContextChars: taskContextNote.length,
           sessionHandoffChars: sessionHandoffNote.length,
           heartbeatPromptChars: renderedPrompt.length,
+          promptCuts: ceiling.cuts.length,
+          promptBudgetTokens: ceiling.budget,
+          promptEstimatedTokens: ceiling.estimated,
+          promptOverBudget: ceiling.over ? 1 : 0,
         },
       };
     };
@@ -640,11 +680,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const accountingEnv = executionTargetIsRemote ? preparedRuntimeConfig.env : runtimeEnv;
     const runAttempt = async (resumeSessionId: string | null) => {
       await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
-      const { basePrompt, promptMetrics } = buildPrompt(Boolean(resumeSessionId));
-      const prompt = joinPromptSections([
-        selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
-        basePrompt,
-      ]);
+      const { basePrompt, promptMetrics, ceilingCuts } = buildPrompt(Boolean(resumeSessionId));
+      if (promptMetrics.promptCuts > 0 || promptMetrics.promptOverBudget > 0) {
+        await onLog("stdout", `[paperclip] prompt ceiling: cut ${ceilingCuts.join(", ") || "nothing"}; ~${promptMetrics.promptEstimatedTokens} of ${promptMetrics.promptBudgetTokens} tokens${promptMetrics.promptOverBudget > 0 ? " (OVER the ceiling: human messages and Verifica are never cut)" : ""}\n`);
+      }
+      const prompt = basePrompt;
       const args = buildArgs(resumeSessionId);
       if (onMeta) {
         await onMeta({

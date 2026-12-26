@@ -6442,6 +6442,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             }
             return false;
           };
+          const importedIssueStatusById = new Map(issueRows.map((row) => [row.id, row.status] as const));
           const relationRows: Array<{ issueId: string; relatedIssueId: string }> = [];
           for (const [slug, blockerSlugs] of blockedByBySlug) {
             const blockedIssueId = importedIssueIdBySlug.get(slug);
@@ -6453,6 +6454,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 continue;
               }
               if (blockerIssueId === blockedIssueId) continue;
+              if (importedIssueStatusById.get(blockerIssueId) === "backlog") {
+                // Mirrors the issues service guard: Paperclip never wakes
+                // backlog work, so a backlog blocker would park the chain.
+                warnings.push(`Task ${slug} blocker ${blockerSlug} was skipped because the blocker is in backlog; use a monitor on the active task or move the blocker to todo.`);
+                continue;
+              }
               if (wouldCreateBlockingCycle(blockedIssueId, blockerIssueId)) {
                 warnings.push(`Task ${slug} blocker ${blockerSlug} was skipped because it would create a blocking cycle.`);
                 continue;

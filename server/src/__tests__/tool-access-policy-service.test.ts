@@ -267,6 +267,33 @@ describeEmbeddedPostgres("tool access policy service", () => {
     });
   });
 
+  it("grants only the agency verdict plugin to reviewer roles", async () => {
+    const companyId = "c924008f-c695-4f65-bd1a-9b77069cac37";
+    await db.insert(companies).values({ id: companyId, name: "Agency test", issuePrefix: `AT${randomUUID().slice(0, 6).toUpperCase()}` });
+    const otherCompany = await createCompany(db);
+    const [qa, cto, other, outsideQa] = await db.insert(agents).values([
+      { companyId, name: "QA", role: "qa" },
+      { companyId, name: "CTO", role: "general" },
+      { companyId, name: "IT", role: "general" },
+      { companyId: otherCompany.id, name: "QA", role: "qa" },
+    ]).returning();
+    const service = toolAccessPolicyService(db);
+    const decide = (agent: typeof qa, toolName: string, providerType = "paperclip_plugin") => service.decide({
+      companyId: agent.companyId,
+      actor: { actorType: "agent", actorId: agent.id, agentId: agent.id },
+      request: { toolName, providerType },
+    });
+
+    for (const agent of [qa, cto]) {
+      expect((await decide(agent, "agenzia.registro-valutazioni:registra_valutazione")).allowed).toBe(true);
+      expect((await decide(agent, "agenzia.registro-valutazioni:leggi_valutazioni")).allowed).toBe(true);
+    }
+    expect((await decide(other, "agenzia.registro-valutazioni:registra_valutazione")).allowed).toBe(false);
+    expect((await decide(outsideQa, "agenzia.registro-valutazioni:registra_valutazione")).allowed).toBe(false);
+    expect((await decide(qa, "agenzia.other:write")).allowed).toBe(false);
+    expect((await decide(qa, "agenzia.registro-valutazioni:registra_valutazione", "mcp_remote_http")).allowed).toBe(false);
+  });
+
   it("allows calls through an effective agent profile", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);

@@ -424,7 +424,7 @@ export function ProviderSubscriptionCard({
 }: {
   providerName: string;
   authorizationUrl?: string;
-  mode: "submitted_code" | "displayed_code" | "browser_redirect";
+  mode: "submitted_code" | "displayed_code" | "callback_url" | "browser_redirect";
   loading?: boolean;
   children: ReactNode;
 }) {
@@ -441,9 +441,10 @@ export function ProviderSubscriptionCard({
           >
             Sign in to {providerName}
           </a>
-          {mode === "browser_redirect" ? " then return here"
-            : mode === "submitted_code"
-            ? " then come back and enter authorization code"
+          {mode === "callback_url"
+            ? " then return with the complete localhost callback URL from your browser’s address bar"
+            : mode === "browser_redirect" ? " then return here"
+            : mode === "submitted_code" ? " then come back and enter authorization code"
             : " by providing the authorization code below"}
         </>
       }
@@ -471,21 +472,21 @@ export function ProviderApiKeyCard({
 /** Shared instructions for local subscription setup in every authentication host. */
 export function LocalProviderLoginInstructions({ adapterType, login }: {
   adapterType: string;
-  login?: { isolated?: boolean; command?: string; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; submitCode?: (code: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
+  login?: { isolated?: boolean; command?: string; authorizationUrl?: string | null; code?: string | null; accountLabel?: string | null; submitCallback?: (url: string) => Promise<void>; preparing: boolean; status?: "ready" | "sign_in_required" | "expired" | null; error: string | null; retry: () => void };
 }) {
   const [showCommand, setShowCommand] = useState(false);
-  const [browserCode, setBrowserCode] = useState("");
+  const [callbackUrl, setCallbackUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const provider = adapterType === "antigravity_runtime" ? "Google Antigravity" : adapterType === "claude_local" ? "Claude Code" : adapterType === "grok_local" ? "Grok CLI" : "Codex CLI";
   const isolated = login?.isolated ?? (adapterType === "codex_local" || adapterType === "grok_local");
   const command = login?.command;
   const browserLogin = adapterType === "claude_local" || adapterType === "codex_local" || adapterType === "antigravity_runtime";
-  async function submitBrowserCode() {
-    if (!browserCode.trim() || !login?.submitCode || submitting) return;
+  async function submitCallbackUrl() {
+    if (!callbackUrl.trim() || !login?.submitCallback || submitting) return;
     setSubmitting(true);
     try {
-      await login.submitCode(browserCode.trim());
-      setBrowserCode("");
+      await login.submitCallback(callbackUrl.trim());
+      setCallbackUrl("");
     } catch {
       // The login hook presents the request error beside the sign-in card.
     } finally {
@@ -503,16 +504,19 @@ export function LocalProviderLoginInstructions({ adapterType, login }: {
     {browserLogin && !ready && !login?.error && login?.authorizationUrl && <ProviderSubscriptionCard
       providerName={connectSourceName(adapterType)}
       authorizationUrl={login.authorizationUrl}
-      mode={adapterType === "antigravity_runtime" ? "browser_redirect" : adapterType === "claude_local" ? "submitted_code" : "displayed_code"}
+      mode={adapterType === "antigravity_runtime" ? "browser_redirect" : adapterType === "claude_local" ? "callback_url" : "displayed_code"}
     >
       {adapterType === "claude_local" ? <div className="flex flex-col gap-2">
         <OnboardingCardField
-          value={browserCode}
-          onChange={setBrowserCode}
-          onSubmit={() => void submitBrowserCode()}
+          value={callbackUrl}
+          onChange={setCallbackUrl}
+          onSubmit={() => void submitCallbackUrl()}
           disabled={submitting}
+          masked
+          label="Full localhost callback URL"
+          placeholder="Paste the complete http://localhost:…/callback URL"
         />
-        <Button type="button" disabled={!browserCode.trim() || submitting} onClick={() => void submitBrowserCode()}>Submit code</Button>
+        <Button type="button" disabled={!callbackUrl.trim() || submitting} onClick={() => void submitCallbackUrl()}>Complete sign-in</Button>
       </div> : adapterType === "antigravity_runtime" ? <p>Finish signing in in the Google browser window, then return here.</p> : <OnboardingLoginCodeRow code={login.code ?? ""} />}
     </ProviderSubscriptionCard>}
     {!browserLogin && (!ready || showCommand) && !login?.error && <>

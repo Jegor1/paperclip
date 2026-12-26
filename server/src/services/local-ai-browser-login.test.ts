@@ -1,14 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createServer } from "node:http";
+import { localCallbackTarget, startLocalBrowserLogin } from "./local-ai-browser-login.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { startLocalBrowserLogin } from "./local-ai-browser-login.js";
-import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
+import { resolveCodexCommand, startAntigravityBrowserLogin } from "../vendor/paperclip-runner/index.js";
 
 vi.mock("../vendor/paperclip-runner/index.js", () => ({
   resolveCodexCommand: vi.fn(),
+  startAntigravityBrowserLogin: vi.fn(),
 }));
 
 const initialPath = process.env.PATH;
@@ -61,6 +63,16 @@ function resolveFixtureCodexCommand(home: string): string {
 }
 
 describe.skipIf(process.platform === "win32")("local browser subscription login", () => {
+  it("routes Google login to Antigravity without starting a CLI device login", () => {
+    const home = "/private/google-login";
+    const login = { authorizationUrl: "https://accounts.google.com/fixture", abort: vi.fn() };
+    vi.mocked(startAntigravityBrowserLogin).mockReturnValue(login);
+
+    expect(startLocalBrowserLogin("google", home)).toBe(login);
+    expect(startAntigravityBrowserLogin).toHaveBeenCalledExactlyOnceWith(home);
+    expect(resolveCodexCommand).not.toHaveBeenCalled();
+  });
+
   it.each(["native", "arm32", "musl", "glibc-2.38", "glibc-3.0", "unknown"])("uses the selected Codex command with its credential home and ambient HOME/cwd (%s)", async platform => {
     const legacy = platform === "arm32";
     if (platform === "native") targetPlatform("linux", "x64");
@@ -194,22 +206,65 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     expect(login.code).toBe("ABCD-EFGHJ");
   });
 
-  it("accepts a Claude browser code and stores its token only in the attempt home", async () => {
-    const url = "https://claude.com/cai/oauth/authorize?client_id=cid&code=abcdefgh&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&response_type=code&scope=user&state=0123456789abcdef";
+  it("captures the localhost browser URL and delivers the full callback to its listener", async () => {
+    let receivedPath = "";
+    const server = createServer((request, response) => {
+      receivedPath = request.url ?? "";
+      response.writeHead(200).end("ok");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const auth = new URL("https://claude.com/cai/oauth/authorize");
+      auth.searchParams.set("code_challenge_method", "S256");
+      auth.searchParams.set("redirect_uri", `http://localhost:${address.port}/callback`);
+      auth.searchParams.set("state", "fixture-state-1234567890");
+      const home = await fakeCli("claude", [
+        '[ "$1 $2 $3" = "auth login --claudeai" ] || exit 11',
+        `"$BROWSER" '${auth.toString()}'`,
+        'printf "https://platform.claude.com/oauth/code/callback\\n"',
+        'sleep 2',
+      ].join("\n"));
+      const login = startLocalBrowserLogin("anthropic", home);
+      await vi.waitFor(() => expect(login.authorizationUrl).toBe(auth.toString()), { timeout: 5000 });
+      const urlFile = (await readdir(home)).find((name) => name.startsWith("browser-authorization-"));
+      expect(urlFile).toBeDefined();
+      expect((await stat(path.join(home, urlFile!))).mode & 0o777).toBe(0o600);
+      await login.submitCallback?.(`http://localhost:${address.port}/callback?code=fixture-code&state=fixture-state-1234567890`);
+      expect(receivedPath).toBe("/callback?code=fixture-code&state=fixture-state-1234567890");
+      login.abort();
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects callback hosts, ports, paths, states and duplicate parameters before any request", () => {
+    const auth = "https://claude.com/cai/oauth/authorize?code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A47123%2Fcallback&state=fixture-state-1234567890";
+    const valid = "http://localhost:47123/callback?code=fixture-code&state=fixture-state-1234567890";
+    expect(localCallbackTarget(valid, auth).hostname).toBe("127.0.0.1");
+    for (const bad of [
+      "fixture-code",
+      valid.replace("localhost", "evil.example"),
+      valid.replace("localhost", "localhost.evil.example"),
+      valid.replace("47123", "47124"),
+      valid.replace("/callback", "/other"),
+      valid.replace("fixture-state-1234567890", "other-state"),
+      `${valid}&state=fixture-state-1234567890`,
+      `${valid}&code=second`,
+      `${valid}#fragment`,
+    ]) expect(() => localCallbackTarget(bad, auth)).toThrow("Invalid callback URL");
+  });
+
+  it("does not fall back to Claude's printed code URL when the browser helper receives nothing", async () => {
     const home = await fakeCli("claude", [
-      'printf "Welcome to Claude Code\\nOpening browser to sign in…\\nBrowser didn\x27t open? Use the url below to sign in (c to copy)\\n"',
-      `printf '%s\\n' '${url}'`,
-      'printf "Paste code here if prompted >\\n"',
-      'read -r entered',
-      'printf "✓ Long-lived authentication token created successfully!\\n\\nYour OAuth token (valid for 1 year):\\n\\nsk-ant-oat01-AAAABBBBCCCCDDDDEEEE11112222FFFFGGGG_HHHH-IIII\\n\\nStore this token securely. You won\x27t be able to see it again.\\n"',
+      'printf "https://claude.com/cai/oauth/authorize?redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback\\n"',
+      'exit 1',
     ].join("\n"));
     const login = startLocalBrowserLogin("anthropic", home);
-    await vi.waitFor(() => expect(login.authorizationUrl).toBe(url), { timeout: 5000 });
-    login.submitCode?.("fixture-code");
-    await vi.waitFor(() => expect(login.outcome).toBe("success"), { timeout: 5000 });
-    const credential = JSON.parse(await readFile(path.join(home, ".credentials.json"), "utf8"));
-    expect(credential.claudeAiOauth.accessToken).toMatch(/^sk-ant-oat01-/);
-    expect((await stat(path.join(home, ".credentials.json"))).mode & 0o777).toBe(0o600);
+    await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
+    expect(login.authorizationUrl).toBeUndefined();
+    expect(login.error).toContain("did not provide a localhost sign-in link");
   });
 
   it("terminates the local provider process when sign-in is cancelled", async () => {
@@ -222,13 +277,11 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
   });
 
-  it("cancels Claude while waiting for its browser code and terminates the provider", async () => {
+  it("cancels Claude while waiting for its localhost callback and terminates the provider", async () => {
     const home = await fakeCli("claude", [
       'echo $$ > "$CLAUDE_CONFIG_DIR/login.pid"',
-      'printf "Welcome to Claude Code\\nOpening browser to sign in…\\nBrowser didn\x27t open? Use the url below to sign in (c to copy)\\n"',
-      'printf "https://claude.com/cai/oauth/authorize?client_id=cid&code=abcdefgh&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&redirect_uri=https%%3A%%2F%%2Fplatform.claude.com%%2Foauth%%2Fcode%%2Fcallback&response_type=code&scope=user&state=0123456789abcdef\\n"',
-      'printf "Paste code here if prompted >\\n"',
-      'read -r entered',
+      '"$BROWSER" "https://claude.com/cai/oauth/authorize?code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A47123%2Fcallback&state=fixture-state-1234567890"',
+      'sleep 60',
     ].join("\n"));
     const login = startLocalBrowserLogin("anthropic", home);
     await vi.waitFor(() => expect(login.authorizationUrl).toBeDefined());

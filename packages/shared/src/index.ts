@@ -1249,6 +1249,10 @@ export type {
   CostByBiller,
   CostByAgentModel,
   CostWindowSpendRow,
+  SubscriptionTrendProvider,
+  SubscriptionTrendProviderUsage,
+  SubscriptionTrendDay,
+  SubscriptionUsageTrend,
   CostByProject,
   FinanceEvent,
   FinanceSummary,
@@ -1621,6 +1625,9 @@ export type {
   OAuthRedirectConstraints,
   QuotaWindow,
   ProviderQuotaResult,
+  QuotaHistoryPoint,
+  QuotaHistorySeries,
+  QuotaHistory,
 } from "./types/index.js";
 export { WORKSPACE_READINESS_STATES, WORKSPACE_SOURCE_VERIFICATION_REASONS,
   type WorkspaceSourceVerificationFailure, type WorkspaceSourceInspection } from "./types/index.js";
@@ -1790,6 +1797,9 @@ export {
 
 export {
   MAX_TASK_DRAIN_TTL_MS,
+  MIN_GLOBAL_RUNNING_RUNS,
+  MAX_GLOBAL_RUNNING_RUNS,
+  DEFAULT_GLOBAL_RUNNING_RUNS,
   startTaskDrainRequestSchema,
   type StartTaskDrainRequest,
 } from "./validators/instance.js";
@@ -1890,6 +1900,7 @@ export {
   standardAgentKeyScopeSchema,
   taskBridgeAgentKeyScopeSchema,
   skillTestAgentKeyScopeSchema,
+  mailboxGatewayAgentKeyScopeSchema,
   createAgentKeySchema,
   agentMineInboxQuerySchema,
   wakeAgentSchema,
@@ -1971,6 +1982,7 @@ export {
   issueBlockedInboxStateSchema,
   updateIssueSchema,
   stalledReviewDecisionSchema,
+  rerouteEscalatedReviewSchema,
   issueExecutionPolicySchema,
   requiredQualityReviewSchema,
   issueExecutionMonitorPolicySchema,
@@ -2133,6 +2145,8 @@ export {
   resolveApprovalSchema,
   requestApprovalRevisionSchema,
   resubmitApprovalSchema,
+  withdrawApprovalSchema,
+  APPROVAL_WITHDRAW_REASON_MIN_LENGTH,
   addApprovalCommentSchema,
   type CreateApproval,
   type UpsertBudgetPolicy,
@@ -2140,6 +2154,7 @@ export {
   type ResolveApproval,
   type RequestApprovalRevision,
   type ResubmitApproval,
+  type WithdrawApproval,
   type AddApprovalComment,
   envBindingPlainSchema,
   envBindingSecretRefSchema,
@@ -2853,6 +2868,7 @@ export { prepareWorkspaceRepositorySchema, type PrepareWorkspaceRepository } fro
 export * from "./muse-protocol.js";
 export * from "./muse-invitations.js";
 export * from "./fast-response.js";
+export * from "./verification-change-queue.js";
 
 export { HUMAN_TASK_ORIGIN_KINDS, isAgentCreatedIssue, type IssueCreationSourceFields } from "./issue-creation-source.js";
 

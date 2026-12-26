@@ -1,0 +1,1 @@
+- [x] T1 test rossi · [x] T2 predicato pre-dispatch · [x] T3 stop pulito + prova · [ ] T4 test/typecheck su agenzia-build · [ ] T5 PR verso develop

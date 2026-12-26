@@ -11,7 +11,7 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
-import type { Agent, AttentionDetailImage, AttentionItem } from "@paperclipai/shared";
+import { VERIFICATION_CHANGE_APPROVAL_TYPE, type Agent, type AttentionDetailImage, type AttentionItem } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { accessApi } from "../api/access";
 import { approvalsApi } from "../api/approvals";
@@ -795,6 +795,15 @@ function InlineResolver({
   }
 
   if (item.sourceKind === "approval") {
+    // Modifica della Verifica: niente approve/reject generici, si decide dal dettaglio con motivazione (AGE-6372).
+    if (item.subject.metadata?.type === VERIFICATION_CHANGE_APPROVAL_TYPE) {
+      return (
+        <div className="flex flex-wrap items-center gap-2">
+          <Link to={item.subject.href ?? `/approvals/${item.subject.id}`} className="text-xs underline">Apri la richiesta per decidere con motivazione</Link>
+          {toggle}
+        </div>
+      );
+    }
     return <ApprovalResolver item={item} companyId={companyId} toggle={toggle} />;
   }
 

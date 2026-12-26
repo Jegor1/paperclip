@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useLocalAiLogin } from "./useLocalAiLogin";
 import { LocalProviderLoginInstructions } from "../AdapterLoginChrome";
 
-const api = vi.hoisted(() => ({ startLocalLogin: vi.fn(), checkLocalLogin: vi.fn(), submitLocalLoginCode: vi.fn(), cancelLocalLogin: vi.fn(), connectLocal: vi.fn() }));
+const api = vi.hoisted(() => ({ startLocalLogin: vi.fn(), checkLocalLogin: vi.fn(), submitLocalLoginCallback: vi.fn(), cancelLocalLogin: vi.fn(), connectLocal: vi.fn() }));
 vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: api }));
 let root: ReturnType<typeof createRoot>;
 let host: HTMLDivElement;
@@ -14,7 +14,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   api.startLocalLogin.mockImplementation(async () => ({ sessionId: "attempt-1", expiresAt: "2099-01-01T00:00:00Z" }));
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://auth.openai.com/codex/device", code: "ABCD-12345" });
-  api.submitLocalLoginCode.mockResolvedValue({ ok: true });
+  api.submitLocalLoginCallback.mockResolvedValue({ ok: true });
   api.cancelLocalLogin.mockResolvedValue({});
   api.connectLocal.mockResolvedValue({ connectionId: "connection", grantId: "grant" });
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
@@ -81,17 +81,18 @@ it("explicit retry can replace an attempt opened in another authentication host"
   expect(api.startLocalLogin).toHaveBeenLastCalledWith("company", expect.objectContaining({ restart: true }));
 });
 
-it("submits a Claude browser code through the owned local attempt", async () => {
+it("submits the complete Claude localhost callback through the owned local attempt", async () => {
   api.checkLocalLogin.mockResolvedValue({ status: "sign_in_required", authorizationUrl: "https://claude.ai/oauth/authorize?client_id=test" });
   flushSync(() => root.render(<Harness provider="anthropic" />));
-  await vi.waitFor(() => expect(host.querySelector('input[aria-label="Authorization code"]')).not.toBeNull());
-  const input = host.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+  await vi.waitFor(() => expect(host.querySelector('input[aria-label="Full localhost callback URL"]')).not.toBeNull());
+  const input = host.querySelector('input[aria-label="Full localhost callback URL"]') as HTMLInputElement;
+  const callback = "http://localhost:47123/callback?code=fixture-code&state=fixture-state";
   flushSync(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "fixture-code");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, callback);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  flushSync(() => Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Submit code")?.click());
-  await vi.waitFor(() => expect(api.submitLocalLoginCode).toHaveBeenCalledWith("company", "attempt-1", "fixture-code"));
+  flushSync(() => Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Complete sign-in")?.click());
+  await vi.waitFor(() => expect(api.submitLocalLoginCallback).toHaveBeenCalledWith("company", "attempt-1", callback));
   expect(host.textContent).not.toContain("claude auth login");
 });
 

@@ -13,8 +13,9 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { accountRunCost } from "../run-cost-accounting.js";
+import { retireAiConnectionIntentsAfterSuccessfulRun } from "../satisfied-connection-intents.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
-import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import { legacyExecutionNeedsReconciliationWithEvidence, recordShutdownInterruptionProof } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
@@ -700,6 +701,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .returning()
           .then((rows) => rows[0] ?? null);
       }
+      if (!persistedRun && persistedRunWrite.run?.status === "interrupted") {
+        // AGE-8749: graceful shutdown won the CAS. Keep only the adapter's
+        // stop proof so shutdown recovery can tell a clean stop from an
+        // unknown outcome. The shutdown path still owns the run's finalization.
+        await recordShutdownInterruptionProof(db, run.id, {
+          executionRecovery: adapterResult.executionRecovery,
+          resultJson: parseObject(adapterResult.resultJson),
+        }).catch((err) => {
+          logger.warn({ err, runId: run.id }, "Shutdown stop proof was not recorded; the run stays held");
+        });
+      }
       if (!persistedRun) {
         await measureRunPhase("completion.cost", () => accountRunCost(db, run.id, budgetHooks)).catch((err) => {
           logger.error({ err, runId: run.id }, "Late run accounting queued for recovery");
@@ -737,16 +749,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
 
     const finalizedRun = persistedRun ?? (await getRun(run.id));
+    let retryScheduled = false;
     const settleAgent = () => finalizeAgentStatus(agent.id, outcome, runErrorMessage, {
       keepIdleOnFailure:
         outcome === "failed" &&
-        ((finalizedRun
-          ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
-          : runErrorCode === "provider_quota") ||
+        (retryScheduled ||
+          (finalizedRun
+            ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
+            : runErrorCode === "provider_quota") ||
           isWorkspaceSyncConflictFailure(adapterResult.errorMessage)),
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
     if (finalizedRun) {
+      if (finalizedRun.status === "succeeded") {
+        await retireAiConnectionIntentsAfterSuccessfulRun(db, finalizedRun.id).catch(err => {
+          logger.warn({ err, runId: finalizedRun.id }, "Could not retire obsolete AI connection requests");
+        });
+      }
       await appendRunEvent(finalizedRun, {
         eventType: "lifecycle",
         stream: "system",
@@ -947,7 +966,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         outcome === "failed" &&
         readTransientRecoveryContractFromRun(livenessRun)
       ) {
-        await scheduleBoundedRetryForRun(livenessRun, agent);
+        retryScheduled = (await scheduleBoundedRetryForRun(livenessRun, agent))?.outcome === "scheduled";
       } else if (
         outcome === "failed" &&
         !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))

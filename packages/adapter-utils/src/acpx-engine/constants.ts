@@ -10,7 +10,16 @@ export const DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS = 0;
 // execution timeout: it bounds only the handshake, not the agent turn. A real
 // handshake completes in a few seconds; this value gives it generous room
 // before the host gives up and reports a closed timeout code.
-export const ACPX_HANDSHAKE_TIMEOUT_MS = 60_000;
+// Agenzia (AGE-8618, come la patch di produzione patch-acpx-handshake.sh): il
+// motore locale ha 4 posti e una sessione può aspettare in coda ben oltre un
+// minuto prima dell'handshake. Default 20 minuti, regolabile da ambiente.
+const ACPX_HANDSHAKE_TIMEOUT_DEFAULT_MS = 1_200_000;
+function readHandshakeTimeoutMs(): number {
+  const raw = typeof process !== "undefined" ? process.env?.PAPERCLIP_ACPX_HANDSHAKE_TIMEOUT_MS : undefined;
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : ACPX_HANDSHAKE_TIMEOUT_DEFAULT_MS;
+}
+export const ACPX_HANDSHAKE_TIMEOUT_MS = readHandshakeTimeoutMs();
 
 // How often the host polls the duplex control-channel disposition while the
 // handshake is in flight. The read is a cheap, non-mutating getter, so a

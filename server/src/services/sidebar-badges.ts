@@ -1,7 +1,8 @@
 import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
-import type { SidebarBadges } from "@paperclipai/shared";
+import { isHeartbeatRunVisibleInMine, type SidebarBadges } from "@paperclipai/shared";
+import { boardApprovalQueueCondition } from "../lib/board-approval-queue.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
 
@@ -44,6 +45,7 @@ export function sidebarBadgeService(db: Db) {
           and(
             eq(approvals.companyId, companyId),
             inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
+            boardApprovalQueueCondition(),
             extra?.approvalReadCondition,
           ),
         )

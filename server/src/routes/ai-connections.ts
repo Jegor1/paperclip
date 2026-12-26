@@ -20,7 +20,6 @@ import {
   aiConnectionLoginIntentSchema,
   localAiConnectionSchema,
   localAiLoginStartSchema,
-  browserCodeSchema,
   isAiConnectionCompatible,
   type AiConnectionLoginIntent,
   type AiProvider,
@@ -208,13 +207,13 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     await localLogin.cancel(req.params.companyId as string, responsibleUserForAiRequest(req)!, id, connectionRequestContext(req));
     res.json({ ok: true });
   });
-  router.post("/companies/:companyId/ai-connections/local/attempts/:sessionId/code", validate(z.object({ browserCode: browserCodeSchema })), async (req, res) => {
+  router.post("/companies/:companyId/ai-connections/local/attempts/:sessionId/code", validate(z.object({ callbackUrl: z.string().max(8192) })), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertLocalLoginAvailable();
     assertBoard(req);
     assertCompanyAccess(req, companyId);
     const id = z.string().uuid().parse(req.params.sessionId);
-    await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, browserCodeSchema.parse(req.body.browserCode));
+    await localLogin.submitCallback(companyId, getActorInfo(req).actorId, id, req.body.callbackUrl as string);
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true });
   });

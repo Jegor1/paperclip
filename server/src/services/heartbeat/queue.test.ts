@@ -121,6 +121,40 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     return { company, agent, issue, wake, run };
   }
 
+  it("releases a former assignee's queued run even when that agent has no free slot", async () => {
+    const { company, agent, issue, run } = await fixture("queued");
+    const [recipient] = await db.insert(agents).values({ companyId: company.id, name: "New assignee",
+      role: "engineer", status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+    await db.update(issues).set({ assigneeAgentId: recipient.id }).where(eq(issues.id, issue.id));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agent.id));
+    await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running",
+      invocationSource: "assignment", startedAt: new Date(), contextSnapshot: {} });
+    const [pending] = await db.insert(agentWakeupRequests).values({ companyId: company.id,
+      agentId: recipient.id, source: "assignment", reason: "issue_execution_deferred",
+      status: "deferred_issue_execution", payload: { issueId: issue.id,
+        _paperclipWakeContext: { issueId: issue.id, wakeReason: "issue_assigned" } } }).returning();
+
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue({ ...agent, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, {
+      resolveResponsibleUserId: async () => "responsible-user",
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null,
+    }), recovery: { escalateStrandedAssignedIssue: async () => undefined,
+      escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+    const controlDeps = runControlCallbacks(db);
+    vi.mocked(controlDeps.wakeQueue.releaseIssueExecution).mockImplementation(release);
+    deps.releaseIssueExecutionAndPromote.mockImplementation(
+      createHeartbeatRunControl(db, controlDeps).releaseIssueExecutionAndPromote);
+
+    expect(await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id)).toEqual([]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
+      .toMatchObject({ status: "cancelled", errorCode: "issue_assignee_changed", startedAt: null });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pending.id)))[0])
+      .toMatchObject({ status: "queued" });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
   async function strandedMention(runtimeMode = "legacy") {
     const seeded = await fixture("succeeded");
     await db.update(heartbeatRuns).set({ runtimeMode, nativeIssueId: runtimeMode === "native" ? seeded.issue.id : null, finishedAt: new Date() }).where(eq(heartbeatRuns.id, seeded.run.id));

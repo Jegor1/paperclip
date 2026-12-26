@@ -19,23 +19,23 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-export const ClaudeBrowserCode: Story = {
+export const ClaudeCallbackUrl: Story = {
   args: {
     adapterType: "claude_local",
     login: {
       isolated: true, preparing: false, status: "sign_in_required", error: null,
       authorizationUrl: "#storybook-provider-simulator",
-      submitCode: async () => {}, retry: () => {},
+      submitCallback: async () => {}, retry: () => {},
     },
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await waitFor(() => expect(canvas.getByRole("link", { name: "Sign in to Claude" })).toBeVisible());
-    await waitFor(() => expect(canvas.getByLabelText("Authorization code")).toBeVisible());
+    await waitFor(() => expect(canvas.getByLabelText("Full localhost callback URL")).toBeVisible());
     await expect(canvas.queryByText(/claude auth login|CLAUDE_CONFIG_DIR/)).not.toBeInTheDocument();
-    await userEvent.type(canvas.getByLabelText("Authorization code"), "fixture-code");
-    await userEvent.click(canvas.getByRole("button", { name: "Submit code" }));
-    await expect(canvas.getByLabelText("Authorization code")).toHaveValue("");
+    await userEvent.type(canvas.getByLabelText("Full localhost callback URL"), "http://localhost:47123/callback?code=fixture-code&state=fixture-state");
+    await userEvent.click(canvas.getByRole("button", { name: "Complete sign-in" }));
+    await expect(canvas.getByLabelText("Full localhost callback URL")).toHaveValue("");
   },
 };
 

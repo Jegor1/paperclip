@@ -445,6 +445,56 @@ describe("AttentionQueueRow", () => {
     expect(link?.getAttribute("href")).toBe("/PAP/issues/PAP-23");
   });
 
+  it("shows task, motivo and proposta on a board verification change, without generic verbs (AGE-6372)", () => {
+    render(
+      <AttentionQueueRow
+        item={buildItem({
+          subject: {
+            kind: "approval",
+            id: "vc-1",
+            companyId: "c1",
+            title: "Modifica della Verifica di PAP-42",
+            identifier: null,
+            status: "pending",
+            href: "/PAP/approvals/vc-1",
+            metadata: { type: "verification_change", issueId: "i42" },
+          },
+          whyNow: "Modifica della Verifica in attesa della decisione del board: si decide dal dettaglio, con motivazione.",
+          decisionVerbs: [],
+          inlineResolvable: false,
+          relatedIssue: {
+            kind: "issue",
+            id: "i42",
+            companyId: "c1",
+            title: "Task con Verifica",
+            identifier: "PAP-42",
+            status: "in_progress",
+            href: "/PAP/issues/PAP-42",
+          },
+          detail: {
+            kind: "approval",
+            approvalType: "verification_change",
+            summaryExcerpt: "Motivo: la prova 2 non è misurabile — Proposta: - PROVA 2 misurata in CI",
+            images: [],
+          },
+        })}
+        companyId="c1"
+        expanded={false}
+        onToggleExpand={noop}
+        onDismiss={noop}
+      />,
+    );
+
+    const text = container?.textContent ?? "";
+    expect(text).toContain("Modifica della Verifica di PAP-42");
+    expect(text).toContain("Motivo: la prova 2 non è misurabile");
+    expect(text).toContain("Proposta: - PROVA 2 misurata in CI");
+    const link = Array.from(container?.querySelectorAll("a") ?? []).find((a) => a.textContent === "PAP-42");
+    expect(link?.getAttribute("href")).toBe("/PAP/issues/PAP-42");
+    const buttons = Array.from(container?.querySelectorAll("button") ?? []).map((b) => b.textContent ?? "");
+    expect(buttons.some((label) => /approve|reject|request revision/i.test(label))).toBe(false);
+  });
+
   it("shows no task key on a row that is not attached to a task", () => {
     render(
       <AttentionQueueRow

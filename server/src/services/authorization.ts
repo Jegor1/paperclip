@@ -242,6 +242,17 @@ function scopeIncludesId(ids: string[], id: string | null | undefined) {
   return Boolean(id && ids.includes(id));
 }
 
+function hasRequiredDelegationScope(permissionKey: PermissionKey, scope: Record<string, unknown> | null) {
+  if (!["agents:manage_keys", "tasks:break_delegation_cycle", "tasks:request_user_follow_up"].includes(permissionKey)) return true;
+  if (!scope || scopeValueList(scope.operation).length === 0) return false;
+  const targets = scopeValuesForKeys(scope, ["agentId", "agentIds", "targetAgentId", "targetAgentIds"]);
+  const issues = scopeValuesForKeys(scope, ["issueId", "issueIds"]);
+  const users = scopeValuesForKeys(scope, ["userId", "userIds"]);
+  if (permissionKey === "agents:manage_keys") return targets.length > 0;
+  if (permissionKey === "tasks:break_delegation_cycle") return targets.length > 0 && issues.length > 0;
+  return issues.length > 0 && users.length > 0;
+}
+
 function isSimpleAssignableAgentStatus(status: string | null | undefined) {
   return status !== "pending_approval" && status !== "terminated";
 }
@@ -434,7 +445,7 @@ async function scopeAllows(
   companyId: string,
   grantScope: Record<string, unknown> | null,
   requestedScope: Record<string, unknown> | null | undefined,
-  options: { requireStructuredScope?: boolean } = {},
+  options: { requireStructuredScope?: boolean; checkIssueId?: boolean } = {},
 ) {
   if (!grantScope || Object.keys(grantScope).length === 0) return !options.requireStructuredScope;
   if (!requestedScope) return false;
@@ -448,6 +459,12 @@ async function scopeAllows(
   const requestedProjectId = typeof requestedScope.projectId === "string" ? requestedScope.projectId : null;
   const requestedUserId = typeof requestedScope.userId === "string" ? requestedScope.userId : null;
   let constrained = false;
+
+  const issueIds = options.checkIssueId ? scopeValuesForKeys(grantScope, ["issueId", "issueIds"]) : [];
+  if (issueIds.length > 0) {
+    constrained = true;
+    if (!scopeIncludesId(issueIds, typeof requestedScope.issueId === "string" ? requestedScope.issueId : null)) return false;
+  }
 
   for (const key of ["connection", "profile", "gateway", "provider", "purpose", "operation"] as const) {
     const idKey = ["connection", "profile", "gateway"].includes(key) ? `${key}Id` : key;
@@ -1015,9 +1032,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
+    if (!hasRequiredDelegationScope(input.permissionKey, grant.scope)) {
+      return deny({ action: input.action, reason: "deny_scope",
+        explanation: `Permission ${input.permissionKey} requires a bounded delegation scope.` });
+    }
+
     if (
       !(await scopeAllows(db, input.companyId, grant.scope, input.scope, {
-        requireStructuredScope: input.permissionKey === "tasks:assign_scope",
+        requireStructuredScope: ["tasks:assign_scope", "agents:manage_keys", "tasks:break_delegation_cycle", "tasks:request_user_follow_up"].includes(input.permissionKey),
+        checkIssueId: input.permissionKey === "tasks:break_delegation_cycle" || input.permissionKey === "tasks:request_user_follow_up",
       }))
     ) {
       return deny({
@@ -1342,6 +1365,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // the effective execution context (agent, project, issue, or run
       // policy) resolves to low trust.
       input.action === "agents:create" ||
+      input.action === "agents:manage_keys" ||
+      input.action === "tasks:break_delegation_cycle" ||
+      input.action === "tasks:request_user_follow_up" ||
       input.action === "decision_queue:manage" ||
       input.action === "decision_queue:read" ||
       input.action === "decision_triage:manage" ||
@@ -2249,6 +2275,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         if (policyEffect.kind === "restricted") return denyRestrictedAssignmentPolicy(policyEffect);
         return grantDecision;
       }
+      if (input.action === "agents:manage_keys") {
+        return decidePrincipalGrant({ companyId, principalType: "user", principalId: input.actor.userId,
+          action: input.action, permissionKey: "agents:create", scope: input.scope });
+      }
+      if (input.action === "tasks:break_delegation_cycle") {
+        return decideBase({ ...input, action: "tasks:assign" });
+      }
+      if (input.action === "tasks:request_user_follow_up") {
+        return decideBase({ ...input, action: "issue:mutate" });
+      }
       return decidePrincipalGrant({
         companyId,
         principalType: "user",
@@ -2737,6 +2773,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     agentDecision: AuthorizationDecision,
   ): Promise<AuthorizationDecision> {
     const responsibleUserId = input.actor.onBehalfOfUserId?.trim();
+    const administrativeDelegation = input.action === "agents:manage_keys" ||
+      input.action === "tasks:break_delegation_cycle" ||
+      input.action === "tasks:request_user_follow_up";
+    if (input.actor.type === "agent" && administrativeDelegation && !responsibleUserId) {
+      return deny({ action: input.action, reason: "deny_missing_membership", code: "RESPONSIBLE_USER_UNAVAILABLE",
+        explanation: "Administrative delegation requires an authenticated responsible user." });
+    }
     if (input.actor.type === "agent" && isConnectionManagementAction(input.action) && !responsibleUserId) {
       return deny({ action: input.action, reason: "deny_missing_membership", code: "RESPONSIBLE_USER_UNAVAILABLE",
         explanation: "Connection management requires an authenticated responsible user." });
@@ -2825,7 +2868,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       responsibleUserId,
     }, "responsible-user authorization intersection denied");
 
-    return input.action !== "agent_instructions:update" && !isConnectionManagementAction(input.action) && responsibleUserAuthzShadowMode() ? agentDecision : denied;
+    return input.action !== "agent_instructions:update" && !administrativeDelegation && !isConnectionManagementAction(input.action) && responsibleUserAuthzShadowMode() ? agentDecision : denied;
   }
 
   async function applyAuthorizingUserIntersection(

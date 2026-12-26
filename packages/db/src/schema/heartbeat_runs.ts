@@ -64,6 +64,11 @@ export const heartbeatRuns = pgTable(
     usageJson: jsonb("usage_json").$type<Record<string, unknown>>(),
     resultJson: jsonb("result_json").$type<Record<string, unknown>>(),
     runtimeMode: text("runtime_mode").notNull().default("legacy"),
+    // Resolved at dispatch time, after task overrides and native model fallback.
+    adapterTypeSnapshot: text("adapter_type_snapshot"),
+    providerSnapshot: text("provider_snapshot"),
+    modelSnapshot: text("model_snapshot"),
+    taskPhaseSnapshot: text("task_phase_snapshot"),
     runtimeModeResolverVersion: text("runtime_mode_resolver_version"),
     runtimeModeReason: text("runtime_mode_reason"),
     runtimeModeResolvedAt: timestamp("runtime_mode_resolved_at", { withTimezone: true }),
@@ -184,6 +189,9 @@ export const heartbeatRuns = pgTable(
       table.livenessState,
       table.createdAt,
     ),
+    activeStatusCreatedIdx: index("heartbeat_runs_active_status_created_idx")
+      .on(table.status, table.createdAt)
+      .where(sql`${table.status} in ('queued', 'running')`),
     companyStatusLastOutputIdx: index("heartbeat_runs_company_status_last_output_idx").on(
       table.companyId,
       table.status,
@@ -212,6 +220,13 @@ export const heartbeatRuns = pgTable(
       table.companyId,
       sql`(${table.contextSnapshot} ->> 'taskKey')`,
       table.createdAt.desc(),
+    ),
+    companySecretRedactionsIdx: index("heartbeat_runs_company_secret_redactions_idx")
+      .on(table.companyId)
+      .where(sql`${table.contextSnapshot} ? 'paperclipSecretRedactions'`),
+    companyCtxPaperclipIssueIdx: index("heartbeat_runs_company_ctx_paperclip_issue_idx").on(
+      table.companyId,
+      sql`((${table.contextSnapshot} -> 'paperclipIssue') ->> 'id')`,
     ),
     companyCtxPaperclipIssueCreatedIdx: index("heartbeat_runs_company_ctx_paperclip_issue_created_idx")
       .on(table.companyId, sql`(${table.contextSnapshot} -> 'paperclipIssue' ->> 'id')`, table.createdAt.desc())

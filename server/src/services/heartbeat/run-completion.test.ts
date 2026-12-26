@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agents, agentWakeupRequests, caseHandoffs, cases, companies, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, caseHandoffs, cases, companies, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -120,6 +120,22 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
   }
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
 
+  it("retires an earlier AI connection request after a successful provider turn", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({ companyId: f.agent.companyId, title: "Provider work",
+      status: "in_progress", assigneeAgentId: f.agent.id }).returning();
+    const [intent] = await db.insert(issueThreadInteractions).values({ companyId: f.agent.companyId, issueId: issue.id,
+      kind: "connection_intent", status: "pending", createdAt: new Date("2026-01-01"),
+      payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Anthropic",
+        requestingAgentId: f.agent.id, requestingAgentName: f.agent.name, phase: "requested" } }).returning();
+    f.input.issueId = issue.id;
+    f.input.issueRef = issue;
+    f.input.adapterResult.provider = "anthropic";
+    await f.completion.completeRun(f.input);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, intent.id)))[0])
+      .toMatchObject({ status: "expired", result: { outcome: "expired" } });
+  });
+
   it.each(["completeRun", "failRun"] as const)("settles the outgoing agent after a case handoff in %s", async operation => {
     const f = await fixture();
     await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, f.agent.id));
@@ -168,6 +184,30 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await f.completion.completeRun(f.input);
     expect(await read(f.run.id)).toMatchObject({ status: expected, errorCode: result.errorCode });
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, expected, expect.any(String), expect.objectContaining({ keepIdleOnFailure: result.errorCode === "provider_quota" }));
+  });
+
+  it.each(["acpx_handshake_timeout", "acpx_connection_close", "duplex_channel_lost"])(
+    "returns the agent to idle only when retry is scheduled for %s",
+    async (errorCode) => {
+      const f = await fixture();
+      Object.assign(f.input.adapterResult, { exitCode: 1, errorCode, errorMessage: errorCode });
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled", run: f.run, dueAt: new Date(), reusedExisting: false } as never);
+      await f.completion.completeRun(f.input);
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledOnce();
+      expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", errorCode, expect.objectContaining({ keepIdleOnFailure: true }));
+    },
+  );
+
+  it("keeps the agent in error after the retry budget is exhausted", async () => {
+    const f = await fixture();
+    Object.assign(f.input.adapterResult, {
+      exitCode: 1, errorCode: "acpx_handshake_timeout", errorMessage: "acpx_handshake_timeout",
+    });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 });
+    await f.completion.completeRun(f.input);
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      f.agent.id, "failed", "acpx_handshake_timeout", expect.objectContaining({ keepIdleOnFailure: false }),
+    );
   });
 
   it.each(["completeRun", "failRun"] as const)("waits for an owned Stop before %s can write a competing outcome", async operation => {

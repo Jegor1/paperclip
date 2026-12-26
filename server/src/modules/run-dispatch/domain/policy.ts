@@ -176,7 +176,7 @@ type OwnershipFacts = {
   isAuthorizedSourceScopedRecovery?: boolean;
 };
 
-type OwnershipOutcome = "current_owner" | "reassigned";
+export type OwnershipOutcome = "current_owner" | "reassigned";
 
 /**
  * Decides whether the run's agent still owns the issue. A caller passes
@@ -190,6 +190,25 @@ function decideIssueOwnership(facts: OwnershipFacts): OwnershipOutcome {
   if (facts.isCurrentReviewParticipant) return "current_owner";
   if (facts.isAuthorizedSourceScopedRecovery) return "current_owner";
   return "reassigned";
+}
+
+/**
+ * Decides whether a queued run's agent still owns its issue, with every
+ * bypass the queued-run staleness gate grants. Wake admission uses it before
+ * adopting an unlocked queued run as the issue's execution holder.
+ */
+export function decideQueuedRunOwnership(facts: QueuedRunFacts): OwnershipOutcome {
+  return decideIssueOwnership({
+    runAgentId: facts.runAgentId,
+    issueAssigneeAgentId: facts.issueAssigneeAgentId,
+    isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
+    isInteractionWake: facts.isInteractionWake,
+    isCurrentReviewParticipant:
+      facts.reviewParticipant.isInReview &&
+      facts.reviewParticipant.participantIsAgent &&
+      facts.reviewParticipant.participantAgentId === facts.runAgentId,
+    isAuthorizedSourceScopedRecovery: facts.isAuthorizedSourceScopedRecovery,
+  });
 }
 
 type IssueStatusFacts = {
@@ -569,17 +588,7 @@ export function decideQueuedRunStaleness(
     };
   }
 
-  const ownership = decideIssueOwnership({
-    runAgentId: facts.runAgentId,
-    issueAssigneeAgentId: facts.issueAssigneeAgentId,
-    isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
-    isInteractionWake: facts.isInteractionWake,
-    isCurrentReviewParticipant:
-      facts.reviewParticipant.isInReview &&
-      facts.reviewParticipant.participantIsAgent &&
-      facts.reviewParticipant.participantAgentId === facts.runAgentId,
-    isAuthorizedSourceScopedRecovery: facts.isAuthorizedSourceScopedRecovery,
-  });
+  const ownership = decideQueuedRunOwnership(facts);
   if (ownership === "reassigned") {
     return {
       stale: true,

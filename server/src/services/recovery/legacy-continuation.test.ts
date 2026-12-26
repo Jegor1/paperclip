@@ -5,11 +5,14 @@ const input: LegacyContinuationInput = {
   issue: { id: "issue", companyId: "company", status: "in_progress", assigneeAgentId: "agent" },
   agent: { id: "agent", companyId: "company", status: "idle" },
   episode: { id: "run", attempt: 0, maxAttempts: 2 },
-  gates: { stopped: false, paused: false, budgetBlocked: false, pendingWait: false, activeExecution: false, ownedLifecycle: false, conversation: false, agentInvokable: true },
+  gates: { stopped: false, paused: false, budgetBlocked: false, pendingWait: false, activeExecution: false, ownedLifecycle: false, conversation: false, agentInvokable: true, wakeOnDemandEnabled: true },
 };
 describe("legacy continuation authority", () => {
   it("requests agent repair for a successful process without a task disposition", () => {
     expect(decideLegacyContinuation(input)).toMatchObject({ kind: "enqueue", nextAttempt: 1 });
+  });
+  it("identifies a disabled on-demand wake separately from an unavailable agent", () => {
+    expect(decideLegacyContinuation({ ...input, gates: { ...input.gates, wakeOnDemandEnabled: false } })).toEqual({ kind: "skip", reason: "wake_disabled" });
   });
   it.each(["done", "cancelled", "blocked", "in_review"])("respects persisted %s disposition", status => {
     expect(decideLegacyContinuation({ ...input, issue: { ...input.issue!, status } }).kind).toBe("skip");

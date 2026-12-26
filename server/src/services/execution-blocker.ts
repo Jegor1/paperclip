@@ -99,8 +99,9 @@ export function executionBlockerPredicate() {
     not(preDispatchExecutionWaitRecoveryActionPredicate()),
     or(unreconciledNativeExportPredicate(), and(
       inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
-      or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
+      // Literal statuses keep the partial index usable under cached plans.
+      sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+        or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked')`,
     )),
   );
 }
@@ -230,6 +231,11 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
     }
   } else if (!restoreHold && run?.status === "cancelled" && !eligibleContinuation && !canRetry && action.cause === "legacy_execution_requires_reconciliation") {
     nextAction += " Inspect the run before sending a new message to request continuation.";
+  }
+
+  if (action.cause === "legacy_execution_requires_reconciliation" &&
+      (action.evidence.automaticRecovery as { replay?: string } | undefined)?.replay === "blocked") {
+    nextAction = "Inspect the stopped source run and recorded actions. A board operator must submit verified provider-stop and action-outcome evidence through the recovery-action resolution API for this issue; an already-resolved hold has no Resolve button. The hold stays active until that evidence is accepted; the original action is never replayed automatically.";
   }
 
   if (withoutWorkspace && (restoreHold || run?.status === "cancelled") && !run?.resultJson?.externalWorkspaceInspection) {

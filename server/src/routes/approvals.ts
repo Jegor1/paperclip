@@ -7,6 +7,7 @@ import {
   requestApprovalRevisionSchema,
   resolveApprovalSchema,
   resubmitApprovalSchema,
+  withdrawApprovalSchema,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { logger } from "../middleware/logger.js";
@@ -23,6 +24,7 @@ import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
+import { approvalListCondition } from "../lib/board-approval-queue.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
@@ -217,7 +219,8 @@ export function approvalRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
-    const result = await svc.list(companyId, status, await approvalReadSqlCondition(db, req.actor));
+    // Il board non riceve in coda le modifiche della Verifica indirizzate a un agente (AGE-6372).
+    const result = await svc.list(companyId, status, approvalListCondition(req.actor, await approvalReadSqlCondition(db, req.actor)));
     res.json(result.map((approval) => redactApprovalPayload(approval)));
   });
 
@@ -470,6 +473,48 @@ export function approvalRoutes(
       res.json(redactApprovalPayload(approval));
     },
   );
+
+  // The requesting agent withdraws its own still-pending request_board_approval
+  // (e.g. when it became obsolete). Not a board decision: the approval closes as
+  // cancelled with decidedByUserId left null and the audit names the agent.
+  router.post("/approvals/:id/withdraw", validate(withdrawApprovalSchema), async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
+    if (!existing) return;
+
+    if (req.actor.type !== "agent" || !req.actor.agentId || req.actor.agentId !== existing.requestedByAgentId) {
+      res.status(403).json({ error: "Only the requesting agent can withdraw this approval" });
+      return;
+    }
+    if (existing.type !== "request_board_approval") {
+      res.status(422).json({ error: "Only request_board_approval approvals can be withdrawn" });
+      return;
+    }
+    if (existing.status === "cancelled") {
+      res.json(redactApprovalPayload(existing));
+      return;
+    }
+    if (existing.status !== "pending") {
+      res.status(409).json({ error: `Approval is ${existing.status} and can no longer be withdrawn` });
+      return;
+    }
+    if (!(await assertApprovalMutationAllowedByRunContext(req, res, existing.companyId))) return;
+
+    const agentId = req.actor.agentId;
+    const reason = req.body.reason as string;
+    const approval = await svc.withdraw(id, agentId, reason, req.actor.runId ?? null);
+    if (!approval) {
+      const current = await svc.getById(id);
+      if (current?.status === "cancelled") {
+        res.json(redactApprovalPayload(current));
+        return;
+      }
+      res.status(409).json({ error: `Approval is ${current?.status ?? "missing"} and can no longer be withdrawn` });
+      return;
+    }
+
+    res.json(redactApprovalPayload(approval));
+  });
 
   router.post("/approvals/:id/resubmit", validate(resubmitApprovalSchema), async (req, res) => {
     const id = req.params.id as string;
