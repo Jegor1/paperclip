@@ -1,4 +1,4 @@
-// Vendored from Jegor1/clipcity packages/generator/src/inventory.ts @ 7f2e67e. Do not edit here: change it in clipcity and copy it again.
+// Vendored from Jegor1/clipcity packages/generator/src/inventory.ts @ 7b41c7c. Do not edit here: change it in clipcity and copy it again.
 import { CIVIC_KINDS, type EntityInput, type ObjectKind, type Zone } from "./types.js";
 
 /** What the server reads from the Paperclip DB to populate the city (plan, generator step 1). */

@@ -400,6 +400,17 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  it("treats a blocked issue with an unblockDescriptor and no blockers as a covered external wait", async () => {
+    const { companyId, agentId } = await createCompany("PBD");
+    const withId = await insertIssue({ companyId, identifier: "PBD-1", title: "Waiting external", status: "blocked", assigneeAgentId: agentId });
+    const withoutId = await insertIssue({ companyId, identifier: "PBD-2", title: "No way out", status: "blocked", assigneeAgentId: agentId });
+    await db.update(issues).set({ unblockDescriptor: { owner: { agentId }, action: "Wait for vendor reply" } }).where(eq(issues.id, withId));
+
+    const list = await svc.list(companyId, { status: "blocked" });
+    expect(list.find((i) => i.id === withId)?.blockerAttention).toMatchObject({ state: "covered", reason: "active_dependency" });
+    expect(list.find((i) => i.id === withoutId)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
+  });
+
   it("keeps mixed blockers attention-required when any path lacks active work", async () => {
     const { companyId, agentId } = await createCompany("PBM");
     const parentId = await insertIssue({ companyId, identifier: "PBM-1", title: "Parent", status: "blocked" });
@@ -1234,5 +1245,43 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       terminalBlockerIssueId: rootId,
       terminalBlocker: { id: rootId, identifier: "PBN-1", title: "Orphan blocked" },
     });
+  });
+
+  it("resolves the terminal blocker to the leaf of a chain deeper than the old depth cap, and a deep chain does not blank other chains", async () => {
+    const { companyId, agentId } = await createCompany("PBD");
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      ids.push(
+        await insertIssue({
+          companyId,
+          identifier: `PBD-${i + 1}`,
+          title: `Link ${i + 1}`,
+          status: i < 11 ? "blocked" : "todo",
+          assigneeAgentId: i === 11 ? agentId : null,
+        }),
+      );
+    }
+    for (let i = 0; i < 11; i += 1) {
+      await block({ companyId, blockerIssueId: ids[i + 1]!, blockedIssueId: ids[i]! });
+    }
+    const otherRootId = await insertIssue({ companyId, identifier: "PBD-100", title: "Other", status: "blocked" });
+    const otherLeafId = await insertIssue({
+      companyId,
+      identifier: "PBD-101",
+      title: "Other leaf",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: otherLeafId, blockedIssueId: otherRootId });
+
+    const rows = await svc.list(companyId, { status: "blocked" });
+    const deepRoot = rows.find((issue) => issue.id === ids[0]);
+    const otherRoot = rows.find((issue) => issue.id === otherRootId);
+
+    expect(deepRoot?.blockerAttention).toMatchObject({
+      terminalBlockerIssueId: ids[11],
+      terminalBlocker: { id: ids[11], identifier: "PBD-12" },
+    });
+    expect(otherRoot?.blockerAttention?.terminalBlockerIssueId).toBe(otherLeafId);
   });
 });

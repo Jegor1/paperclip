@@ -199,6 +199,7 @@ import {
 } from "./deliberate-wait-deadline.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { reconcileBacklogBlockerAlarms } from "./backlog-blocker-alarm.js";
+import { reconcileTerminalBlockerWakes } from "./terminal-blocker-wake.js";
 import {
   collectDispositionRepairSourceState,
   dispositionRepairIssueFields,
@@ -7257,6 +7258,116 @@ export function recoveryService(
     return result;
   }
 
+  // AGE-11256: the issue PATCH route cancels the active run ("issue_reassigned")
+  // before the reassignment mutation commits. When the mutation then fails or
+  // does not change the assignee, the run stays cancelled and nobody wakes the
+  // owner. Level-triggered backstop: an open, assigned, visible issue whose
+  // newest run is a reassign-cancel by the SAME current assignee, with no live
+  // path, gets one wake. The idempotency key pins one wake per cancelled run.
+  async function reconcileReassignCancelledWakes(opts?: {
+    companyId?: string | null;
+    now?: Date;
+    limit?: number;
+  }) {
+    const result = { checked: 0, healed: 0, livePathSkipped: 0, pauseHoldSkipped: 0, deferredOrFailed: 0, issueIds: [] as string[] };
+    const now = opts?.now ?? new Date();
+    const minAgeMs = 2 * 60_000;
+    const maxAgeMs = 48 * 3_600_000;
+    const filters = [
+      inArray(issues.status, ["todo", "in_progress"]),
+      isNull(issues.conversationAgentId),
+      visibleIssueCondition(),
+      sql`${issues.assigneeAgentId} is not null`,
+    ];
+    if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
+    const rows = await db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        assigneeAgentId: issues.assigneeAgentId,
+        runId: sql<string>`last_run.id`,
+      })
+      .from(issues)
+      .innerJoin(
+        sql`lateral (
+          select r.id, r.status, r.error_code, r.finished_at, r.agent_id
+          from heartbeat_runs r
+          where r.company_id = ${issues.companyId}
+            and r.context_snapshot->>'issueId' = ${issues.id}::text
+          order by r.created_at desc
+          limit 1
+        ) last_run`,
+        sql`true`,
+      )
+      .where(and(
+        ...filters,
+        sql`last_run.status = 'cancelled'`,
+        sql`last_run.error_code = 'issue_reassigned'`,
+        sql`last_run.agent_id = ${issues.assigneeAgentId}`,
+        sql`last_run.finished_at < ${new Date(now.getTime() - minAgeMs).toISOString()}::timestamptz`,
+        sql`last_run.finished_at > ${new Date(now.getTime() - maxAgeMs).toISOString()}::timestamptz`,
+      ))
+      .limit(opts?.limit ?? 100);
+    result.checked = rows.length;
+    for (const row of rows) {
+      const agentId = row.assigneeAgentId;
+      if (!agentId) continue;
+      if (
+        (await hasActiveExecutionPath(row.companyId, row.id, agentId)) ||
+        (await hasQueuedIssueWake(row.companyId, row.id, agentId))
+      ) {
+        result.livePathSkipped += 1;
+        continue;
+      }
+      if (await isAutomaticRecoverySuppressedByPauseHold(db, row.companyId, row.id, treeControlSvc)) {
+        result.pauseHoldSkipped += 1;
+        continue;
+      }
+      try {
+        const wake = await deps.enqueueWakeup(agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_assigned",
+          payload: { issueId: row.id, backstop: "reassign_cancel_reconciliation", cancelledRunId: row.runId },
+          idempotencyKey: `reassign_cancel_wake:${row.runId}`,
+          requestedByActorType: "system",
+          requestedByActorId: "reassign_cancel_backstop",
+          contextSnapshot: {
+            issueId: row.id,
+            taskId: row.id,
+            wakeReason: "issue_assigned",
+            source: "reassign_cancel_reconciliation",
+            interruptedRunId: row.runId,
+          },
+        });
+        if (!wake) {
+          result.deferredOrFailed += 1;
+          continue;
+        }
+        result.healed += 1;
+        result.issueIds.push(row.id);
+        await logActivity(db, {
+          companyId: row.companyId,
+          actorType: "system",
+          actorId: "reassign_cancel_backstop",
+          agentId,
+          runId: null,
+          action: "issue.reassign_cancel_wake_emitted",
+          entityType: "issue",
+          entityId: row.id,
+          details: { wakeupRunId: wake.id, cancelledRunId: row.runId },
+        });
+      } catch (err) {
+        result.deferredOrFailed += 1;
+        logger.warn({ err, issueId: row.id, agentId }, "failed to enqueue reassign-cancel wake");
+      }
+    }
+    if (result.healed > 0) {
+      logger.warn({ healed: result.healed, issueIds: result.issueIds }, "reassign-cancel backstop restored task wakes");
+    }
+    return result;
+  }
+
   function readRecoveryTimerIntervalMs(raw: unknown, fallback: number) {
     return Math.max(1, Math.floor(asNumber(raw, fallback)));
   }
@@ -7754,8 +7865,11 @@ export function recoveryService(
     legacyRepairDispatchBlock,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
+    reconcileReassignCancelledWakes,
     reconcileBacklogBlockerAlarms: (opts?: { now?: Date; companyId?: string | null; runId?: string | null }) =>
       reconcileBacklogBlockerAlarms(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
+    reconcileTerminalBlockerWakes: (opts?: { now?: Date; companyId?: string | null }) =>
+      reconcileTerminalBlockerWakes(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
     readRecoveryTimerIntervalMs,
   };
 }

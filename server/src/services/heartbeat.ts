@@ -1740,11 +1740,22 @@ export function heartbeatService(
     return recovery.reconcileResolvedDependencyWakeBackstop(opts);
   }
 
+  async function reconcileReassignCancelledWakes(opts?: { companyId?: string | null; now?: Date }) {
+    return recovery.reconcileReassignCancelledWakes(opts);
+  }
+
   async function reconcileBacklogBlockerAlarms(opts?: {
     now?: Date;
     companyId?: string | null;
   }) {
     return recovery.reconcileBacklogBlockerAlarms(opts);
+  }
+
+  async function reconcileTerminalBlockerWakes(opts?: {
+    now?: Date;
+    companyId?: string | null;
+  }) {
+    return recovery.reconcileTerminalBlockerWakes(opts);
   }
 
   // Await every background heartbeat execution that is currently in flight. A
@@ -4343,8 +4354,11 @@ export function heartbeatService(
     sweepStaleIssueLocks,
 
     reconcileResolvedDependencyWakes,
+    reconcileReassignCancelledWakes,
 
     reconcileBacklogBlockerAlarms,
+
+    reconcileTerminalBlockerWakes,
 
     scanSilentActiveRuns,
 

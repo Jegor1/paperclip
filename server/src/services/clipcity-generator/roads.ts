@@ -1,4 +1,4 @@
-// Vendored from Jegor1/clipcity packages/generator/src/roads.ts @ 7f2e67e. Do not edit here: change it in clipcity and copy it again.
+// Vendored from Jegor1/clipcity packages/generator/src/roads.ts @ 7b41c7c. Do not edit here: change it in clipcity and copy it again.
 import { ROAD_KINDS, type CityLayout, type RoadCell, type RoadKind, type RoadSegment } from "./types.js";
 
 const rank = (k: RoadKind) => ROAD_KINDS.indexOf(k);

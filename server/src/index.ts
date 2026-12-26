@@ -2209,9 +2209,16 @@ async function startServerWithDatabaseTeardown(
               }
             })
             .then(async () => {
+              await heartbeat.reconcileReassignCancelledWakes();
               const alarms = await heartbeat.reconcileBacklogBlockerAlarms();
               if (alarms.alarmed > 0 || alarms.failed > 0) {
                 logger.warn({ ...alarms }, "periodic backlog-blocker alarm warned blocked dependents");
+              }
+            })
+            .then(async () => {
+              const woken = await heartbeat.reconcileTerminalBlockerWakes();
+              if (woken.woken > 0 || woken.failed > 0) {
+                logger.warn({ ...woken }, "periodic terminal-blocker wake called back agents with no run");
               }
             })
             .then(async () => {
