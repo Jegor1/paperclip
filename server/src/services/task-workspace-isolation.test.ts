@@ -9,7 +9,7 @@ import {
   cleanupPerTaskWorkspaceOnClose,
   inspectTaskWorkspaceDirt,
 } from "./task-workspace-isolation.js";
-import { createHeartbeatWorkspaceResolver } from "./workspaces.js";
+import { createHeartbeatWorkspaceResolver } from "./heartbeat/workspaces.js";
 
 const runGit = promisify(execFile);
 let testRoot: string;
