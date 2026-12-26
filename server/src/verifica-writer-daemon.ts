@@ -1,6 +1,6 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createDb } from "@paperclipai/db";
 import { createSqlVerificaWriter } from "./services/verifica-sql-writer.js";
@@ -40,7 +40,13 @@ async function main() {
   if (process.env.LISTEN_PID !== String(process.pid) || process.env.LISTEN_FDS !== "1") {
     throw new Error("Il demone crea-task richiede un solo socket passato da systemd");
   }
-  assertSocketIsolated(fstatSync(3));
+  // fstat on the inherited fd always reports 0140777 on Linux: check the socket path and its directory instead.
+  const socketPath = process.env.PAPERCLIP_CREA_TASK_SOCKET?.trim();
+  if (socketPath) {
+    assertSocketIsolated(lstatSync(socketPath));
+    const dir = lstatSync(dirname(socketPath));
+    if (!dir.isDirectory() || (dir.mode & 0o077) !== 0) throw new Error("La cartella del socket crea-task deve essere 0700");
+  }
   const writer = createSqlVerificaWriter(createDb(readIsolatedVerificaUrl(file)));
   const server = createVerificaSocketServer(writer);
   server.listen({ fd: 3 });
