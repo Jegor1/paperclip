@@ -5283,7 +5283,37 @@ export function recoveryService(
       // previous owner. The legacy continuation skips it (owner_changed), so the
       // current assignee gets the normal initial dispatch below, once per handover.
       let ownerChangedTodoDispatchKey: string | null = null;
-      if (latestRun?.status === "succeeded" && issue.status !== "in_review") {
+      // A non-invokable owner can never run the legacy continuation; the
+      // repair would skip silently forever. Fall through to the board
+      // escalation below (assignment unchanged, no wake).
+      const legacyOwner = latestRun?.status === "succeeded" && issue.status !== "in_review"
+        ? await getAgent(agentId)
+        : null;
+      const legacyOwnerUninvokable = Boolean(
+        legacyOwner &&
+        legacyOwner.companyId === issue.companyId &&
+        !isAgentAwaitingSetup(legacyOwner) &&
+        legacyOwner.status !== "paused" &&
+        !(await isAgentInvokable(legacyOwner)) &&
+        !(await hasPendingWakeInteraction(issue.companyId, issue.id)) &&
+        (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id))?.ownerType !== "board" &&
+        !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)),
+      );
+      // A pending interaction owns the wait: neither the legacy continuation
+      // nor the board escalation may act while it is open.
+      if (
+        legacyOwner &&
+        legacyOwner.companyId === issue.companyId &&
+        !legacyOwnerUninvokable &&
+        !isAgentAwaitingSetup(legacyOwner) &&
+        legacyOwner.status !== "paused" &&
+        !(await isAgentInvokable(legacyOwner)) &&
+        (await hasPendingWakeInteraction(issue.companyId, issue.id))
+      ) {
+        result.skipped += 1;
+        continue;
+      }
+      if (latestRun?.status === "succeeded" && issue.status !== "in_review" && !legacyOwnerUninvokable) {
         const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
         if (source?.runtimeMode !== "native") {
           const outcome = await reconcileLegacyContinuation(latestRun.id);
@@ -5325,6 +5355,22 @@ export function recoveryService(
         continue;
       }
       if (issue.status !== "in_review" && !agentInvokable) {
+        if (
+          latestRun?.agentId === agentId &&
+          (await readChatControlRecoveryStop(db, {
+            companyId: issue.companyId,
+            issueId: issue.id,
+            agentId,
+            sourceRunId: latestRun.id,
+          })).kind !== "clear"
+        ) {
+          result.skipped += 1;
+          continue;
+        }
+        if (isOperatorCancelledRun(latestRun, agentId)) {
+          result.operatorCancelExempted += 1;
+          continue;
+        }
         const classification = classifyContinuationFailure(latestRun);
         if (
           classification.kind === "deliberate_wait_without_target" ||
