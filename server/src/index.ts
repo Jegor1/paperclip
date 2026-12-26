@@ -1948,6 +1948,12 @@ async function startServerWithDatabaseTeardown(
               }
             })
             .then(async () => {
+              const woken = await heartbeat.reconcileTerminalBlockerWakes();
+              if (woken.woken > 0 || woken.failed > 0) {
+                logger.warn({ ...woken }, "periodic terminal-blocker wake called back agents with no run");
+              }
+            })
+            .then(async () => {
               const reconciled = await heartbeat.reconcileTaskWatchdogs();
               if (reconciled.triggered > 0) {
                 logger.warn({ ...reconciled }, "periodic task-watchdog reconciliation triggered watchdog work");

@@ -155,6 +155,7 @@ import {
 } from "./deliberate-wait-deadline.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { reconcileBacklogBlockerAlarms } from "./backlog-blocker-alarm.js";
+import { reconcileTerminalBlockerWakes } from "./terminal-blocker-wake.js";
 import {
   reconcileBlockedStaleIssues,
   type BlockedStaleRecoveryOptions,
@@ -7252,6 +7253,8 @@ export function recoveryService(
         },
         opts,
       ),
+    reconcileTerminalBlockerWakes: (opts?: { now?: Date; companyId?: string | null }) =>
+      reconcileTerminalBlockerWakes(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
     readRecoveryTimerIntervalMs,
   };
 }
