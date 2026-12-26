@@ -67,7 +67,7 @@ async function findTaskWorkspaceRepositories(root: string): Promise<string[]> {
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     if (await fs.lstat(path.join(nested, entry.name, ".git")).catch(() => null)) {
-      found.push(path.join(nested, entry.name));
+      found.push(path.join(nested, entry.name)); // debug
     }
   }
   return found;
