@@ -6,6 +6,7 @@ import { runSetupTokenLogin } from "@paperclipai/adapter-claude-local/server";
 import { runDeviceLogin } from "@paperclipai/adapter-codex-local/server";
 import { ensureCommandResolvable, resolveCommandForLogs } from "@paperclipai/adapter-utils/server-utils";
 import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
+import { dedicatedAgentBaseEnvironment, dedicatedAgentLaunchEnabled, prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
 
 export type LocalBrowserLoginState = {
   authorizationUrl?: string;
@@ -75,7 +76,7 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai", home: s
         }
       }
       if (controller.signal.aborted) throw new Error("Local sign-in cancelled before launch");
-      const env = { ...process.env,
+      const env = { ...(dedicatedAgentLaunchEnabled() ? dedicatedAgentBaseEnvironment(process.env) : process.env),
         ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "",
         OPENAI_API_KEY: "", CODEX_API_KEY: "",
         CLAUDE_CONFIG_DIR: provider === "anthropic" ? home : process.env.CLAUDE_CONFIG_DIR,
@@ -83,7 +84,8 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai", home: s
         BROWSER: "true",
       };
       return new Promise((resolve, reject) => {
-        child = spawn("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, executable, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+        const launch = prepareAgentProcessLaunch("python3", ["-u", "-c", PYTHON_PTY_BRIDGE, executable, ...args], env);
+        child = spawn(launch.command, launch.args, { env: launch.env, stdio: ["pipe", "pipe", "pipe"] });
         child.stdout.on("data", (bytes: Buffer) => onData(bytes.toString("utf8")));
         // Provider output may contain secrets. Never log or retain stderr.
         child.stderr.resume();

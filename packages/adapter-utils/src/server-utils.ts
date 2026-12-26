@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
+import { dedicatedAgentBaseEnvironment, dedicatedAgentLaunchEnabled, prepareAgentProcessLaunch } from "./agent-process-launch.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
   type LocalProcessSandboxOptions,
@@ -4726,7 +4727,9 @@ export async function runChildProcess(
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
   return new Promise<RunProcessResult>((resolve, reject) => {
     const rawMerged: NodeJS.ProcessEnv = {
-      ...sanitizeInheritedPaperclipEnv(process.env),
+      ...(dedicatedAgentLaunchEnabled()
+        ? dedicatedAgentBaseEnvironment(process.env)
+        : sanitizeInheritedPaperclipEnv(process.env)),
       ...opts.env,
     };
 
@@ -4764,7 +4767,7 @@ export async function runChildProcess(
         let runScope: { ctx: RunScopeContext; unit: string } | null = null;
         let spawnCommand = target.command;
         let spawnArgs = target.args;
-        if (!opts.remoteExecution && isRunScopeRequested(process.env)) {
+        if (!opts.remoteExecution && !dedicatedAgentLaunchEnabled() && isRunScopeRequested(process.env)) {
           try {
             if (await probeRunScopeCapability(process.env)) {
               const ctx = resolveRunScopeContext(
@@ -4805,9 +4808,12 @@ export async function runChildProcess(
             onLogError(err, runId, "run scope finalization failed; the sweep will reap it"),
           );
         };
-        const child = spawn(spawnCommand, spawnArgs, {
+        const launch = opts.remoteExecution
+          ? { command: spawnCommand, args: spawnArgs, env: childEnv }
+          : prepareAgentProcessLaunch(spawnCommand, spawnArgs, childEnv);
+        const child = spawn(launch.command, launch.args, {
           cwd: target.cwd ?? opts.cwd,
-          env: childEnv,
+          env: launch.env,
           detached: process.platform !== "win32",
           shell: false,
           stdio: [opts.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
