@@ -55,6 +55,7 @@ export async function inspectTaskWorkspaceDirt(root: string): Promise<"absent" |
       .catch(() => null);
     if (status) return "dirty";
   }
+  console.log("ROOT:", root, "entries:", entries.length, "first:", entries[0]);
   const entries = await fs.readdir(root);
   return entries.length === 0 ? "clean" : "dirty";
 }
