@@ -32,7 +32,11 @@ describe.skipIf(!support.supported)("AGE-10833 continuation runs never stay queu
     await database?.cleanup();
   });
   beforeEach(async () => {
+    // AGE-10833: il CASCADE reaching here tables with TRUNCATE triggers (clipcity_ledger append-only,
+    // verifica.revisioni, verifica.issue_verifiche). Disabilitiamo i trigger per la pulizia.
+    await db.execute(sql`set session_replication_role = replica`);
     await db.execute(sql`truncate table companies restart identity cascade`);
+    await db.execute(sql`set session_replication_role = origin`);
   });
 
   async function fixture() {
