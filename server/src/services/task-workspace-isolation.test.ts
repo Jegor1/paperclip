@@ -93,7 +93,7 @@ describe("per-task workspace isolation (AGE-10967)", () => {
     await fs.writeFile(path.join(first.cwd, "task-a.txt"), "only in task A\n");
     const secondEntries = await fs.readdir(second.cwd);
     expect(secondEntries).not.toContain("task-a.txt");
-    const sharedEntries = await fs.readdir(path.join(testRoot, "isolated-workspaces", COMPANY));
+    const sharedEntries = await fs.readdir(path.join(testRoot, "instances", "per-task-workspace-test", "isolated-workspaces", COMPANY));
     expect(sharedEntries.sort()).toEqual([ISSUE_A, ISSUE_B].sort());
   });
 
