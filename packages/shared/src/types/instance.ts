@@ -65,6 +65,15 @@ export interface InstanceExperimentalSettings {
    * overrides a project that stores its own policy.
    */
   enableIsolatedWorkspacesByDefault: boolean;
+  /**
+   * Give every task its own workspace directory (`isolated-workspaces/…`)
+   * instead of the shared agent or project checkout, so two tasks of one agent
+   * can run in parallel without sharing files or branches. Later runs of the
+   * same task find the same directory again. Closing the task removes the
+   * directory, or keeps and flags it when it holds unsaved work. Requires
+   * `enableIsolatedWorkspaces`.
+   */
+  enablePerTaskWorkspaces: boolean;
   enableStreamlinedLeftNavigation: boolean;
   /**
    * Use the streamlined shell, navigation, and contextual-sidebar experience.

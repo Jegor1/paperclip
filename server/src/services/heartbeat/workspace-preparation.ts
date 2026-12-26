@@ -112,6 +112,8 @@ export interface HeartbeatWorkspacePreparationInput {
     effectiveExecutionWorkspaceMode: ParsedExecutionWorkspaceMode;
     requestedExecutionWorkspaceMode: ParsedExecutionWorkspaceMode;
     useIsolatedTaskDirectory: boolean;
+    /** Per-task workspace isolation flag (AGE-10967); reaches the anchor resolver. */
+    perTaskWorkspaceIsolation?: boolean;
     nativeChatWorkspaceScope: NativeChatWorkspaceScope | null;
     projectExecutionWorkspacePolicy: ProjectExecutionWorkspacePolicy | null;
     issueExecutionWorkspaceSettings: IssueExecutionWorkspaceSettings | null;
@@ -183,6 +185,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     effectiveExecutionWorkspaceMode,
     requestedExecutionWorkspaceMode,
     useIsolatedTaskDirectory,
+    perTaskWorkspaceIsolation,
     nativeChatWorkspaceScope,
     projectExecutionWorkspacePolicy,
     issueExecutionWorkspaceSettings,
@@ -311,6 +314,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         }
         return resolveWorkspaceForRun(agent, context, previousSessionParams, {
           executionEnvironmentDriver: selectedEnvironmentForConfig?.driver ?? null,
+          perTaskWorkspaceIsolation,
           anchorWorkspace: {
             cwd,
             source: "task_session",
@@ -352,6 +356,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           useProjectWorkspace:
             requestedExecutionWorkspaceMode !== "agent_default",
           configuredCwd: readNonEmptyString(mergedConfig.cwd),
+          perTaskWorkspaceIsolation,
           storageProviderPluginId: projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null,
           anchorWorkspace: !pluginTaskWorkspace && requestedShouldReuseExisting && reusableExistingExecutionWorkspace?.strategyType === "git_worktree"
             ? await resolveReusedGitWorkspaceAnchor({

@@ -3426,7 +3426,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     agent: typeof agents.$inferSelect,
     context: Record<string, unknown>,
     previousSessionParams: Record<string, unknown> | null,
-    opts?: { useProjectWorkspace?: boolean | null; configuredCwd?: string | null; executionEnvironmentDriver?: string | null; storageProviderPluginId?: string | null },
+    opts?: { useProjectWorkspace?: boolean | null; configuredCwd?: string | null; executionEnvironmentDriver?: string | null; storageProviderPluginId?: string | null; perTaskWorkspaceIsolation?: boolean },
   ): Promise<ResolvedAnchorWorkspaceForRun> {
     const issueId =
       readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
@@ -3494,6 +3494,70 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       repoUrl: readNonEmptyString(workspace.repoUrl),
       repoRef: readNonEmptyString(workspace.repoRef),
     }));
+
+    // Per-task workspace isolation (AGE-10967): with the flag on, every task
+    // run gets its own directory instead of the shared agent/project checkout.
+    // Two tasks of one agent then run in parallel without sharing files or
+    // branches, and later runs of the same task find the same directory again
+    // (it is stable per company+issue). Explicit task-directory selection and
+    // the operator's `useProjectWorkspace: false` keep their existing meaning;
+    // a bound execution workspace and plugin drivers are handled before this
+    // point and stay untouched.
+    if (issueId && opts?.perTaskWorkspaceIsolation && workspaceSelection?.kind !== "configured_source" && workspaceSelection?.kind !== "existing") {
+      const taskCwd = await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId });
+      const warnings: string[] = [];
+      const useProjectRepositories = workspaceProjectId !== null;
+      if (useProjectRepositories && projectWorkspaceRows.length > 0) {
+        try {
+          const prepared = await prepareProjectRepositoryWorkspaces({
+            cwd: taskCwd,
+            anchorRepoUrl: null,
+            workspaces: projectWorkspaceRows.map((workspace) => ({
+              id: workspace.id,
+              repoUrl: readNonEmptyString(workspace.repoUrl),
+              repoRef: readNonEmptyString(workspace.repoRef),
+              cwd: readNonEmptyString(workspace.cwd),
+            })),
+            resolveGitAuth,
+            sharedBase: resolvedProjectId ? { companyId: agent.companyId, projectId: resolvedProjectId } : undefined,
+          });
+          const anchor = preferredProjectWorkspaceId
+            ? prepared.find((workspace) => workspace.workspaceId === preferredProjectWorkspaceId) ?? prepared[0]
+            : prepared[0];
+          if (anchor) {
+            return {
+              cwd: taskCwd,
+              source: "task_session",
+              projectId: resolvedProjectId,
+              workspaceId: anchor.workspaceId,
+              repoUrl: anchor.repoUrl,
+              repoRef: anchor.repoRef,
+              workspaceHints,
+              warnings,
+              baseCwdFallback: false,
+              materializationFailures: [],
+            };
+          }
+        } catch (error) {
+          // Isolation is the guarantee that matters here: when the per-task
+          // worktree cannot be prepared, keep the task's own directory and
+          // surface the failure instead of falling back to the shared checkout.
+          warnings.push(scrubGitCredentialText(error instanceof Error ? error.message : String(error)));
+        }
+      }
+      return {
+        cwd: taskCwd,
+        source: "task_session",
+        projectId: useProjectRepositories ? resolvedProjectId : null,
+        workspaceId: null,
+        repoUrl: null,
+        repoRef: null,
+        workspaceHints,
+        warnings,
+        baseCwdFallback: false,
+        materializationFailures: [],
+      };
+    }
 
     if (opts?.executionEnvironmentDriver === "plugin" && agent.adapterType === "paperclip_runner") {
       if (workspaceProjectId) {
@@ -3700,6 +3764,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       configuredCwd?: string | null;
       executionEnvironmentDriver?: string | null;
       storageProviderPluginId?: string | null;
+      perTaskWorkspaceIsolation?: boolean;
       anchorWorkspace?: ResolvedAnchorWorkspaceForRun;
     },
   ): Promise<ResolvedWorkspaceForRun> {
