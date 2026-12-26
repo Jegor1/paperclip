@@ -8263,6 +8263,48 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(takeoverWakes).toHaveLength(0);
   });
 
+  it("arms an unbounded gap-owner action and queues one status-only recovery wake", async () => {
+    const { companyId, agentId, runId, issueId } = await seedStrandedIssueFixture({
+      status: "in_progress", runStatus: "cancelled", runErrorCode: "issue_reassigned",
+    });
+    const managerId = randomUUID();
+    const recoveryOwnerId = randomUUID();
+    await db.insert(agents).values(recoveryAgentRow(managerId, companyId, "Direction", "ceo", "idle"));
+    await db.insert(agents).values({ ...recoveryAgentRow(recoveryOwnerId, companyId, "Lead", "cto", "idle"), reportsTo: managerId });
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    const [legacyAction] = await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "stranded_assigned_issue", status: "active",
+      ownerType: "agent", ownerAgentId: recoveryOwnerId, previousOwnerAgentId: agentId,
+      returnOwnerAgentId: agentId, cause: "stranded_assigned_issue", fingerprint: `legacy:${issueId}`,
+      evidence: { latestRunId: runId, latestRunErrorCode: "issue_reassigned" },
+      nextAction: "Inspect the source run", wakePolicy: { type: "gap_owner" },
+      attemptCount: 1, maxAttempts: null, timeoutAt: null,
+    }).returning();
+
+    await heartbeatService(db).reconcileStrandedAssignedIssues();
+    const first = await selectRecoveryActionForIssue(companyId, issueId);
+    expect(first?.id).toBe(legacyAction!.id);
+    expect(first?.ownerAgentId).toBe(recoveryOwnerId);
+    expect(first?.maxAttempts).toBe(3);
+    expect(first?.timeoutAt).toBeInstanceOf(Date);
+    const ownerWakes = (await selectRecoveryWakesByAgent(recoveryOwnerId))
+      .filter((wake) => wake.reason === "source_scoped_recovery_action");
+    expect(ownerWakes).toHaveLength(1);
+    expect(ownerWakes[0]?.payload).toMatchObject({
+      issueId, recoveryActionId: legacyAction!.id, recoveryIntent: "status_only",
+      allowDeliverableWork: false, allowDocumentUpdates: false,
+    });
+
+    await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect((await selectRecoveryWakesByAgent(recoveryOwnerId))
+      .filter((wake) => wake.reason === "source_scoped_recovery_action")).toHaveLength(1);
+    expect((await selectRecoveryIssueById(issueId))?.assigneeAgentId).toBe(agentId);
+
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+    await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, legacyAction!.id)))[0]?.status).toBe("resolved");
+  });
+
   it("does not consume a disposition-repair attempt when on-demand wakes are disabled", async () => {
     const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",

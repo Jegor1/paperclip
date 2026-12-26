@@ -38,6 +38,7 @@ import {
 const STALLED_REVIEW_GRACE_MS = 3 * 60 * 60 * 1000;
 const STALLED_REVIEW_MAX_WAKES = 3;
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
+import { isLegacyStrandedRecoveryAction, LEGACY_STRANDED_WAKE_POLICY, reconcileLegacyStrandedDeadline } from "./legacy-stranded-deadline.js";
 import { accountingForScheduledRetry, executionFailureRetryCount, executionRetryAccounting } from "../execution-recovery-attempt.js";
 import { providerQuotaBackoffMs } from "../provider-quota-backoff.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
@@ -3029,6 +3030,12 @@ export function recoveryService(
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
+    const existing = await actions.getActiveForIssue(input.issue.companyId, input.issue.id);
+    if (
+      existing &&
+      parseObject(existing.wakePolicy).type === LEGACY_STRANDED_WAKE_POLICY &&
+      existing.evidence.latestRunId === input.latestRun?.id
+    ) return existing;
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -4095,6 +4102,7 @@ export function recoveryService(
       if (
         wakePolicyType !== "bounded_recovery_owner" &&
         wakePolicyType !== "bounded_owner_disposition_repair" &&
+        !isLegacyStrandedRecoveryAction(action) &&
         action.ownerType !== "board"
       ) {
         continue;
@@ -4202,6 +4210,35 @@ export function recoveryService(
           result.escalated += 1;
           result.issueIds.push(issue.id);
         } else {
+          result.skipped += 1;
+        }
+        continue;
+      }
+
+      if (isLegacyStrandedRecoveryAction(action)) {
+        try {
+          const outcome = await reconcileLegacyStrandedDeadline(db, action, issue, {
+            isAgentInvokable: async (agentId) => isAgentInvokable(await getAgent(agentId)),
+            wakeOwner: (agentId, { action: current, level }) => deps.enqueueWakeup(agentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "source_scoped_recovery_action",
+              idempotencyKey: `legacy_stranded_recovery:${current.id}:${level}`,
+              payload: withRecoveryContext({ issueId: issue.id, recoveryActionId: current.id,
+                recoveryCause: current.cause, recoveryOwnerLevel: level }, "status_only"),
+              requestedByActorType: "system",
+              requestedByActorId: null,
+              contextSnapshot: withRecoveryContext({ issueId: issue.id, taskId: issue.id,
+                recoveryActionId: current.id, recoveryCause: current.cause, recoveryOwnerLevel: level,
+                wakeReason: "source_scoped_recovery_action" }, "status_only"),
+            }),
+          });
+          if (outcome === "woken") result.requeued += 1;
+          else if (outcome === "escalated") result.escalated += 1;
+          else result.skipped += 1;
+          if (outcome !== "skipped") result.issueIds.push(issue.id);
+        } catch (error) {
+          logger.error({ error, actionId: action.id, issueId: issue.id }, "legacy stranded recovery reconciliation failed");
           result.skipped += 1;
         }
         continue;
