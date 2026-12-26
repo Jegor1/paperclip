@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   cleanupPerTaskWorkspaceOnClose,
   inspectTaskWorkspaceDirt,
-} from "../task-workspace-isolation.js";
+} from "./task-workspace-isolation.js";
 import { createHeartbeatWorkspaceResolver } from "./workspaces.js";
 
 const runGit = promisify(execFile);
@@ -131,7 +131,7 @@ describe("per-task workspace isolation (AGE-10967)", () => {
     const { calls } = activityDb();
     const db = { insert: vi.fn(async () => { throw new Error("activity db unused"); }) } as unknown as Db;
     // Stub the activity logger: the cleanup must flag nothing on a clean tree.
-    const isolation = await import("../task-workspace-isolation.js");
+    const isolation = await import("./task-workspace-isolation.js");
     const logSpy = vi.spyOn(isolation, "logActivity").mockResolvedValue({} as never);
     void calls;
     void db;
@@ -146,7 +146,7 @@ describe("per-task workspace isolation (AGE-10967)", () => {
     const cwd = path.join(testRoot, "isolated-workspaces", COMPANY, ISSUE_B);
     await fs.mkdir(cwd, { recursive: true });
     await fs.writeFile(path.join(cwd, "unsaved.txt"), "work in progress\n");
-    const isolation = await import("../task-workspace-isolation.js");
+    const isolation = await import("./task-workspace-isolation.js");
     const logSpy = vi.spyOn(isolation, "logActivity").mockResolvedValue({} as never);
     const db = {} as unknown as Db;
     const result = await cleanupPerTaskWorkspaceOnClose({ db, companyId: COMPANY, issueId: ISSUE_B });
@@ -170,7 +170,7 @@ describe("per-task workspace isolation (AGE-10967)", () => {
     await fs.writeFile(path.join(nested, "README.md"), "committed\nuncommitted\n");
     expect(await inspectTaskWorkspaceDirt(taskDir)).toBe("dirty");
     // The dirty tree survives the close cleanup.
-    const isolation = await import("../task-workspace-isolation.js");
+    const isolation = await import("./task-workspace-isolation.js");
     const logSpy = vi.spyOn(isolation, "logActivity").mockResolvedValue({} as never);
     const result = await cleanupPerTaskWorkspaceOnClose({ db: {} as Db, companyId: COMPANY, issueId: ISSUE_A });
     expect(result.outcome).toBe("flagged_dirty");
@@ -179,7 +179,7 @@ describe("per-task workspace isolation (AGE-10967)", () => {
   });
 
   it("treats a missing workspace as already removed", async () => {
-    const isolation = await import("../task-workspace-isolation.js");
+    const isolation = await import("./task-workspace-isolation.js");
     const logSpy = vi.spyOn(isolation, "logActivity").mockResolvedValue({} as never);
     const result = await cleanupPerTaskWorkspaceOnClose({ db: {} as Db, companyId: COMPANY, issueId: ISSUE_B });
     expect(result.outcome).toBe("removed");
