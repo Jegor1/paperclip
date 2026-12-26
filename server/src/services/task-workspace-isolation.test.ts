@@ -125,7 +125,7 @@ describe("per-task workspace isolation (AGE-10967)", () => {
   });
 
   it("removes the workspace when the closed task left it clean", async () => {
-    const cwd = path.join(testRoot, "isolated-workspaces", COMPANY, ISSUE_A);
+    const cwd = path.join(testRoot, "instances", "per-task-workspace-test", "isolated-workspaces", COMPANY, ISSUE_A);
     await fs.mkdir(cwd, { recursive: true });
     await fs.writeFile(path.join(cwd, "committed.txt"), "safe to delete\n");
     const { calls } = activityDb();
@@ -143,7 +143,7 @@ describe("per-task workspace isolation (AGE-10967)", () => {
   });
 
   it("keeps and flags the workspace when the closed task left unsaved changes", async () => {
-    const cwd = path.join(testRoot, "isolated-workspaces", COMPANY, ISSUE_B);
+    const cwd = path.join(testRoot, "instances", "per-task-workspace-test", "isolated-workspaces", COMPANY, ISSUE_B);
     await fs.mkdir(cwd, { recursive: true });
     await fs.writeFile(path.join(cwd, "unsaved.txt"), "work in progress\n");
     const isolation = await import("./task-workspace-isolation.js");
@@ -162,7 +162,7 @@ describe("per-task workspace isolation (AGE-10967)", () => {
 
   it("classifies a git workspace with uncommitted changes as dirty", async () => {
     const repo = await createRepository("dirty-repo", "committed\n");
-    const taskDir = path.join(testRoot, "isolated-workspaces", COMPANY, ISSUE_A);
+    const taskDir = path.join(testRoot, "instances", "per-task-workspace-test", "isolated-workspaces", COMPANY, ISSUE_A);
     const nested = path.join(taskDir, ".paperclip-repositories", "repo");
     await fs.mkdir(path.dirname(nested), { recursive: true });
     await runGit("git", ["clone", repo, nested]);
