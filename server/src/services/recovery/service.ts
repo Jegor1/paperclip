@@ -5,7 +5,15 @@ import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.j
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
-import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
+import {
+  decideIssueReviewPathRecovery,
+  isIssueReviewPathRecoveryRun,
+  isReviewPathRecoveryIdempotencyConflict,
+  ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+} from "./review-path-recovery.js";
+
+const STALLED_REVIEW_GRACE_MS = 3 * 60 * 60 * 1000;
+const STALLED_REVIEW_MAX_WAKES = 3;
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting } from "../execution-recovery-attempt.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
@@ -5118,6 +5126,56 @@ export function recoveryService(
     );
   }
 
+  async function wakeStalledReviewWithoutOwner(
+    issue: { id: string; companyId: string; assigneeAgentId: string | null; updatedAt: Date | null },
+    latestRun: { id: string } | null,
+  ) {
+    const agentId = issue.assigneeAgentId;
+    if (!agentId || !issue.updatedAt) return false;
+    if (Date.now() - new Date(issue.updatedAt).getTime() < STALLED_REVIEW_GRACE_MS) return false;
+    const attention = (await issuesSvc.listReviewAttention(issue.companyId, [issue as any])).get(issue.id);
+    if (!attention || attention.state !== "stalled") return false;
+
+    const priorWakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId),
+        sql`${agentWakeupRequests.idempotencyKey} like ${`${ISSUE_REVIEW_PATH_LOST_WAKE_REASON}:${issue.id}:%`}`,
+        notInArray(agentWakeupRequests.status, ["skipped"]),
+      ));
+    if (priorWakes.length >= STALLED_REVIEW_MAX_WAKES) return false;
+
+    const decision = decideIssueReviewPathRecovery({
+      issueId: issue.id,
+      sourceRunId: latestRun?.id ?? null,
+      assigneeAgentId: agentId,
+      contextSnapshot: {
+        source: "recovery.stalled_review_sweep",
+        reviewPathConsumedRef: `stalled-review:${issue.id}:${priorWakes.length + 1}`,
+      },
+      reviewAttention: attention,
+      existingWake: false,
+    });
+    if (decision.kind !== "enqueue") return false;
+    const queued = await deps
+      .enqueueWakeup(agentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+        idempotencyKey: decision.idempotencyKey,
+        payload: decision.payload,
+        contextSnapshot: decision.contextSnapshot,
+        requestedByActorType: "system",
+        requestedByActorId: "recovery",
+      })
+      .catch((error: unknown) => {
+        if (isReviewPathRecoveryIdempotencyConflict(error)) return null;
+        throw error;
+      });
+    return Boolean(queued);
+  }
+
   async function reconcileStrandedAssignedIssues(opts?: {
     issueCreatedAtGte?: Date | null;
   }) {
@@ -5921,7 +5979,12 @@ export function recoveryService(
 
       if (issue.status === "in_review") {
         if (!participantAgentId || !pendingExecutionState) {
-          result.skipped += 1;
+          if (agentInvokable && await wakeStalledReviewWithoutOwner(issue, latestRun)) {
+            result.reviewParticipantRequeued += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
           continue;
         }
         const participantLatestRun = participantLatestRunForRecovery;
