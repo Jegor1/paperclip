@@ -1741,9 +1741,10 @@ async function startServerWithDatabaseTeardown(
     const recoveryStepDeadlineMs = Math.max(5 * 60_000, config.heartbeatSchedulerIntervalMs * 10);
     const periodicRecoveryTick = createIndependentTicker({
       name: "periodic heartbeat recovery",
-      maxInFlightMs: config.heartbeatSchedulerIntervalMs * 3,
+      // Each step has its own deadline; the gate is a last resort so passes never stack.
+      maxInFlightMs: 30 * 60_000,
       onSkip: () => logger.debug("periodic heartbeat recovery still running; skipping this tick"),
-      onGateReleased: () => logger.warn("periodic heartbeat recovery exceeded 3 intervals; releasing the gate for a new pass"),
+      onGateReleased: () => logger.warn("periodic heartbeat recovery exceeded 30 minutes; releasing the gate for a new pass"),
       onError: (_name, err) => logger.error({ err }, "periodic heartbeat recovery failed"),
       run: () => runStepsIsolated([
             { name: "reap-orphaned-runs", run: () => heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60 * 1000 }) },
@@ -1853,9 +1854,9 @@ async function startServerWithDatabaseTeardown(
     // Retry promotion and queued-run resume must not depend on the slow recovery chain.
     const retryPromotionTick = createIndependentTicker({
       name: "scheduled retry promotion",
-      maxInFlightMs: config.heartbeatSchedulerIntervalMs * 3,
+      maxInFlightMs: 5 * 60_000,
       onSkip: () => logger.debug("scheduled retry promotion still running; skipping this tick"),
-      onGateReleased: () => logger.warn("scheduled retry promotion exceeded 3 intervals; releasing the gate"),
+      onGateReleased: () => logger.warn("scheduled retry promotion exceeded 5 minutes; releasing the gate"),
       onError: (_name, err) => logger.error({ err }, "scheduled retry promotion failed"),
       run: () => runStepsIsolated([
         { name: "promote-scheduled-retries", run: async () => {
