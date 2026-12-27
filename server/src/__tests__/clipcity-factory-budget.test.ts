@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { clipcityCompanies, companies, costEvents, createDb, projects,
   startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } from "@paperclipai/db";
-import { factoryBudgetSnapshot } from "../services/clipcity-factory-budget.js";
+import { factoryBudgetSnapshot, factoryBudgetSnapshots } from "../services/clipcity-factory-budget.js";
 
 describe("FR-044 soft dollar budget per factory", () => {
   let database: EmbeddedPostgresTestDatabase;
@@ -49,5 +49,12 @@ describe("FR-044 soft dollar budget per factory", () => {
 
   it("FR-044 refuses a factory from another company", async () => {
     await expect(factoryBudgetSnapshot(db, otherCompanyId, factoryId, "2027-01")).rejects.toThrow();
+  });
+
+  it("FR-044 lists the factory budgets for a company balance", async () => {
+    expect(await factoryBudgetSnapshots(db, companyId, "2027-01")).toEqual([
+      expect.objectContaining({ factoryId, spentUsdCents: 1_250, exceeded: true }),
+    ]);
+    expect(await factoryBudgetSnapshots(db, otherCompanyId, "2027-01")).toEqual([]);
   });
 });
