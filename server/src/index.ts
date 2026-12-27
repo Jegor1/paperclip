@@ -112,6 +112,7 @@ import detectPort from "detect-port";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { logger } from "./middleware/logger.js";
+import { startClipcityLiveState } from "./services/clipcity-state.js";
 import { createIncompleteTaskWatchdogScanReporter } from "./services/task-watchdog-diagnostics.js";
 import { setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import {
@@ -1144,6 +1145,7 @@ async function startServerWithDatabaseTeardown(
     });
   });
   startupListenerBound = true;
+  startClipcityLiveState(db as any, (err, companyId) => logger.warn({ err, companyId }, "building state round failed"));
 
   try {
     const result = await workspaceOperationService(db as any)
