@@ -114,6 +114,8 @@ import {
 } from "@paperclipai/shared";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
+import { describeIssueBlockerCancelledWake } from "../issue-blocker-cancelled-wakeups.js";
+import { describeCancelledBlockerOutcomeWake } from "../issue-blocker-outcome.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
 
@@ -161,6 +163,7 @@ const ISSUE_RESPONSIBLE_USER_WAKE_REASONS = new Set([
   "issue_comment_mentioned",
   "issue_reopened_via_comment",
   "issue_blockers_resolved",
+  "issue_blocker_cancelled",
   "issue_children_completed",
   "issue_status_changed",
   "issue_tree_restored",
@@ -2723,8 +2726,14 @@ export async function buildPaperclipWakePayload(input: {
       sourceRunId: input.contextSnapshot.retryOfRunId,
       instruction: input.contextSnapshot.dispositionRepairInstruction,
     } : null,
+    // AGE-9022: a «blocco annullato» wake (or a dependency wake whose closed
+    // blockers include a cancellation) says explicitly that the work was not done.
     livenessContinuation:
-      readNonEmptyString(input.contextSnapshot.livenessContinuationState) ||
+      describeIssueBlockerCancelledWake(input.contextSnapshot) ??
+      (input.contextSnapshot.wakeReason === "issue_blockers_resolved"
+        ? describeCancelledBlockerOutcomeWake(input.contextSnapshot, "issue_blockers_resolved")
+        : null) ??
+      (readNonEmptyString(input.contextSnapshot.livenessContinuationState) ||
       readNonEmptyString(
         input.contextSnapshot.livenessContinuationInstruction,
       ) ||
@@ -2748,7 +2757,7 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        : null),
     interactionKind,
     interactionStatus,
     interactionId,

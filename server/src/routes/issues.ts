@@ -5,6 +5,9 @@ import { verificationApproverWork } from "../services/verification-approver-work
 import { assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
+import {
+  buildBlockerCancelledWakeup,
+} from "../services/issue-blocker-cancelled-wakeups.js";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { listExecutionHolds } from "../services/recovery/recovery-gaps.js";
@@ -1436,6 +1439,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "chat_task_completed",
   "issue_assigned",
   "issue_blockers_resolved",
+  "issue_blocker_cancelled",
   "issue_commented",
   "issue_comment_mentioned",
   "issue_dependencies_blocked",
@@ -15801,6 +15805,27 @@ export function issueRoutes(
           mutation: string;
           resolvedBlockerOutcome?: "done" | "cancelled";
         }) => {
+          if (input.resolvedBlockerOutcome === "cancelled") {
+            // A cancelled blocker never fires «resolved»: the dependent gets the
+            // explicit «blocco annullato» wake, once per cancellation.
+            const cancelledWake = await buildBlockerCancelledWakeup(db, {
+              companyId: issue.companyId,
+              dependentIssueId: input.dependentIssueId,
+              cancelledBlockerIssueId: input.resolvedBlockerIssueId,
+              blockerIssueIds: input.blockerIssueIds,
+              mutation: input.mutation,
+              source: input.source,
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              onLookupError: (err) =>
+                logger.warn(
+                  { err, issueId: input.dependentIssueId },
+                  "failed to check existing blocker-cancelled wake",
+                ),
+            });
+            if (cancelledWake) addWakeup(input.agentId, cancelledWake);
+            return;
+          }
           const idempotencyKey = buildIssueBlockersResolvedWakeStateKey({
             dependentIssueId: input.dependentIssueId,
             blockerIssueIds: input.blockerIssueIds,
@@ -19438,6 +19463,27 @@ export function issueRoutes(
           blockedTransitionAt?: Date | string | null;
           resolvedBlockerOutcome?: "done" | "cancelled";
         }) => {
+          if (input.resolvedBlockerOutcome === "cancelled") {
+            // A cancelled blocker never fires «resolved»: the dependent gets the
+            // explicit «blocco annullato» wake, once per cancellation.
+            const cancelledWake = await buildBlockerCancelledWakeup(db, {
+              companyId: currentIssue.companyId,
+              dependentIssueId: input.dependentIssueId,
+              cancelledBlockerIssueId: input.resolvedBlockerIssueId,
+              blockerIssueIds: input.blockerIssueIds,
+              mutation: "comment",
+              source: "issue.blocker_cancelled",
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              onLookupError: (err) =>
+                logger.warn(
+                  { err, issueId: input.dependentIssueId },
+                  "failed to check existing blocker-cancelled wake",
+                ),
+            });
+            if (cancelledWake) addWakeup(input.agentId, cancelledWake);
+            return;
+          }
           const idempotencyKey = buildIssueBlockersResolvedWakeStateKey({
             dependentIssueId: input.dependentIssueId,
             blockerIssueIds: input.blockerIssueIds,
