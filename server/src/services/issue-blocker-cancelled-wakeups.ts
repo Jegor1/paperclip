@@ -262,9 +262,15 @@ export async function buildBlockerCancelledWakeup(
     onLookupError?: (err: unknown) => void;
   },
 ) {
-  const [summary] = await listCancelledBlockerSummaries(db, input.companyId, [
-    input.cancelledBlockerIssueId,
-  ]);
+  let summary: Awaited<ReturnType<typeof listCancelledBlockerSummaries>>[number] | undefined;
+  try {
+    [summary] = await listCancelledBlockerSummaries(db, input.companyId, [
+      input.cancelledBlockerIssueId,
+    ]);
+  } catch (err) {
+    // The reason is context only: never lose the wake because it could not be read.
+    input.onLookupError?.(err);
+  }
   const idempotencyKey = buildIssueBlockerCancelledWakeIdempotencyKey({
     dependentIssueId: input.dependentIssueId,
     cancelledBlockerIssueId: input.cancelledBlockerIssueId,

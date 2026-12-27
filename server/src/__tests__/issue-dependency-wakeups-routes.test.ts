@@ -268,16 +268,23 @@ describe("issue dependency wakeups in issue routes", () => {
       expect(mockWakeup).toHaveBeenCalledWith(
         "agent-2",
         expect.objectContaining({
-          reason: "issue_blockers_resolved",
+          // AGE-9022: a cancelled blocker never fires «resolved»; the dependent gets «blocco annullato».
+          reason: "issue_blocker_cancelled",
           payload: expect.objectContaining({
             issueId: "issue-2",
-            resolvedBlockerIssueId: "issue-1",
-            // AGE-10350: the wake says the blocker was cancelled, not completed.
-            resolvedBlockerOutcome: "cancelled",
+            cancelledBlockerIssueId: "issue-1",
+            blockerOutcomeEvent: "cancelled",
             mutation: "blocker_cancelled",
           }),
-          contextSnapshot: expect.objectContaining({ resolvedBlockerOutcome: "cancelled" }),
+          contextSnapshot: expect.objectContaining({
+            wakeReason: "issue_blocker_cancelled",
+            blockerOutcome: "cancelled",
+          }),
         }),
+      );
+      expect(mockWakeup).not.toHaveBeenCalledWith(
+        "agent-2",
+        expect.objectContaining({ reason: "issue_blockers_resolved" }),
       );
     });
     expect(mockIssueService.update).toHaveBeenCalledWith("issue-2", { status: "todo" });
