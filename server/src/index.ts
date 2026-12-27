@@ -46,6 +46,8 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { configureVerificaWriterFromEnv } from "./services/verifica-store.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
+import { registerClipcityEconomyWork } from "./services/clipcity-economy-scheduler.js";
+import type { VerifiedPerformanceReader } from "./services/clipcity-performance.js";
 import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
@@ -103,6 +105,7 @@ import {
   runDatabaseBackup,
   authUsers,
   companies,
+  plugins,
   companyMemberships,
   instanceUserRoles,
   closeLivenessDb,
@@ -1443,6 +1446,19 @@ async function startServerWithDatabaseTeardown(
   });
   const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting);
   server.on("close", accountingWorker.stop);
+  if (config.heartbeatSchedulerEnabled) {
+    const readVerifiedPerformance: VerifiedPerformanceReader = async (companyId, key, params) => {
+      const [registry] = await db.select({ id: plugins.id }).from(plugins)
+        .where(and(eq(plugins.pluginKey, "agenzia.registro-valutazioni"), eq(plugins.status, "ready"))).limit(1);
+      if (!registry) throw new Error("Verified evaluation registry is unavailable");
+      return pluginWorkerManager.call(registry.id, "getData", {
+        key, companyId, params: { ...params, companyId }, renderEnvironment: null,
+      });
+    };
+    const economyWorker = registerClipcityEconomyWork(db, deliveryWork, readVerifiedPerformance);
+    trackHeartbeatSchedulerWork(economyWorker.ready);
+    server.on("close", () => { void economyWorker.stop(); });
+  }
   skillSourceSync.start(deliveryWork);
   skillPackageWork(db).start(deliveryWork);
   const runtimeAssetCleanup = runtimeAssetRetention(db).start(deliveryWork);
