@@ -1,3 +1,4 @@
+import { reconcileParentsOfCompletedChildren } from "./services/children-completed-reconciler.js";
 import { createIndependentTicker, runStepsIsolated } from "./services/independent-ticker.js";
 import { sharedHumanRequestService } from "./services/shared-human-requests.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
@@ -1224,6 +1225,8 @@ async function startServerWithDatabaseTeardown(
     ["status_delivery", () => deliverExecutionStatuses(db)],
     ["automatic_disposition", () => settleUnrecoverableExecutions(db)],
     ["local_ai_login_cleanup", () => localAiLoginService(db).reapExpired()],
+    // AGE-11875: a parent whose children are all closed is always woken, even if the route-side wake was lost.
+    ["children_completed", () => heartbeat ? reconcileParentsOfCompletedChildren(db, { issues: issueService(db), enqueueWakeup: heartbeat.wakeup as never }) : undefined],
   ] as const;
   const sweepExecutionControl = () => {
     if (isIdleTaskDrainActive() || heartbeatSchedulerStopped || isWarmStandby()) return;

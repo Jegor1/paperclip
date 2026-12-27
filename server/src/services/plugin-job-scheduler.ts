@@ -169,6 +169,14 @@ export interface PluginJobScheduler {
   tick(): Promise<void>;
 
   /**
+   * Mark `pending`/`queued`/`running` run rows that no live dispatch owns and
+   * that are older than the job timeout as failed ("orphaned"). A crash or
+   * restart leaves such rows behind, and a stale `running` row makes every
+   * later dispatch of that job refuse to start. Returns the rows closed.
+   */
+  reapOrphanedRuns(): Promise<number>;
+
+  /**
    * Get diagnostic information about the scheduler state.
    */
   diagnostics(): SchedulerDiagnostics;
@@ -239,6 +247,44 @@ export function createPluginJobScheduler(
   let tickInProgress = false;
 
   // -----------------------------------------------------------------------
+  // Orphaned run rows
+  // -----------------------------------------------------------------------
+
+  async function reapOrphanedRuns(): Promise<number> {
+    if (options.isBackgroundWorkEnabled?.() === false) return 0;
+    try {
+      const cutoff = new Date(Date.now() - jobTimeoutMs);
+      const candidates = await db
+        .select({ id: pluginJobRuns.id, jobId: pluginJobRuns.jobId, startedAt: pluginJobRuns.startedAt, createdAt: pluginJobRuns.createdAt })
+        .from(pluginJobRuns)
+        .where(and(
+          or(
+            eq(pluginJobRuns.status, "pending"),
+            eq(pluginJobRuns.status, "queued"),
+            eq(pluginJobRuns.status, "running"),
+          ),
+          lte(pluginJobRuns.createdAt, cutoff),
+        ));
+      let closed = 0;
+      for (const row of candidates) {
+        if (activeJobs.has(row.jobId)) continue;
+        if (row.startedAt && row.startedAt > cutoff) continue;
+        await jobStore.completeRun(row.id, {
+          status: "failed",
+          error: "orphaned",
+          durationMs: row.startedAt ? Date.now() - row.startedAt.getTime() : null,
+        });
+        closed += 1;
+      }
+      if (closed > 0) log.warn({ closed }, "closed orphaned plugin job runs");
+      return closed;
+    } catch (err) {
+      log.error({ err: err instanceof Error ? err.message : String(err) }, "failed to reap orphaned plugin job runs");
+      return 0;
+    }
+  }
+
+  // -----------------------------------------------------------------------
   // Core: tick
   // -----------------------------------------------------------------------
 
@@ -258,6 +304,8 @@ export function createPluginJobScheduler(
     lastTickAt = new Date();
 
     try {
+      // Stale rows would make dispatch refuse the job forever.
+      await reapOrphanedRuns();
       const now = new Date();
 
       // Query for jobs whose nextRunAt has passed and are active.
@@ -698,6 +746,7 @@ export function createPluginJobScheduler(
     }
 
     running = true;
+    void reapOrphanedRuns();
     tickTimer = setInterval(() => {
       void tick();
     }, tickIntervalMs);
@@ -750,6 +799,7 @@ export function createPluginJobScheduler(
     unregisterPlugin,
     triggerJob,
     tick,
+    reapOrphanedRuns,
     diagnostics,
   };
 }
