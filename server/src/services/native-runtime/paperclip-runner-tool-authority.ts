@@ -102,6 +102,7 @@ import {
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { rehydratePinnedSkillAssets, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
+import { callClipcityAgentTool, clipcityAgentToolDefinitions } from "../clipcity-agent-tools.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../connection-tool-definitions.js";
 import { connectionsSearchInputSchema, connectionRequestInputSchema, CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
@@ -768,6 +769,7 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
+    if (workMode === "standard" && !this.binding.firstPartyOnly) definitions.push(...clipcityAgentToolDefinitions());
     // Budget API guidance before selecting optional connector tools.
     const scriptDefinition = this.binding.codeModeEnabled === true
       ? scriptDefinitionWithTools(definitions, false)
@@ -1027,6 +1029,15 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
     if (call.tool === RUN_PAPERCLIP_SCRIPT) {
       return this.#runPaperclipScript(call, { forceReadOnly: options?.forceScriptReadOnly });
+    }
+    const cityTool = clipcityAgentToolDefinitions().find((tool) => tool.name === call.tool);
+    if (cityTool) {
+      const current = await this.#boundContext();
+      if (current.issue.workMode !== "standard" || this.binding.firstPartyOnly)
+        throw forbidden("City economy tools require a standard agent run");
+      await this.binding.assertBridgeAuthority?.();
+      return callClipcityAgentTool({ db: this.db, companyId: this.binding.companyId, agentId: this.binding.agentId },
+        cityTool.name, call.arguments, `${this.binding.runId}:${call.callId}`);
     }
     if (Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool)) {
       const authorize = async () => {

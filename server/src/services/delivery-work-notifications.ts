@@ -99,6 +99,7 @@ export const DELIVERY_QUEUES = {
   localLoginCleanup: "local-login-cleanup",
   budgetEnforcement: "budget-enforcement",
   accounting: "cost-accounting",
+  clipcityEconomy: "clipcity-economy",
   taskDrainExpiry: "task-drain-expiry",
   controllerInstanceLease: "controller-instance-lease",
   agentLifecycle: "agent-lifecycle",

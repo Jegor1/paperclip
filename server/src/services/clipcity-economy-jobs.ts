@@ -1,7 +1,8 @@
 import { and, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
-import { agents, clipcityBuildingStates, clipcityObjects, issues, type Db } from "@paperclipai/db";
+import { agents, clipcityBonusRuns, clipcityBuildingStates, clipcityMoneySupply, clipcityObjects, issues, type Db } from "@paperclipai/db";
 import { clipcityEconomyService } from "./clipcity-economy.js";
 import { issueService } from "./issues.js";
+import { verifiedPerformanceScores, type VerifiedPerformanceReader } from "./clipcity-performance.js";
 
 /** Local wall-clock schedules; the owning scheduler registers their next real deadline. */
 export const CHARGE_SCHEDULES = {
@@ -57,6 +58,18 @@ export function clipcityEconomyJobs(db: Db) {
 
   async function runMonthlyRegulator(companyId: string, month: string) {
     return economy.regulateMonthly(companyId, month);
+  }
+
+  async function runMonthlyBonus(companyId: string, earnedMonth: string, payoutDay: string,
+    read: VerifiedPerformanceReader) {
+    const [paid] = await db.select({ month: clipcityBonusRuns.month }).from(clipcityBonusRuns)
+      .where(and(eq(clipcityBonusRuns.companyId, companyId), eq(clipcityBonusRuns.month, earnedMonth))).limit(1);
+    if (paid) return { applied: false, reason: "already paid" };
+    const [snapshot] = await db.select({ month: clipcityMoneySupply.month }).from(clipcityMoneySupply)
+      .where(and(eq(clipcityMoneySupply.companyId, companyId), eq(clipcityMoneySupply.month, earnedMonth))).limit(1);
+    if (!snapshot) return { applied: false, reason: "no earned-month snapshot" };
+    const scores = await verifiedPerformanceScores(db, companyId, earnedMonth, payoutDay, read);
+    return economy.payMonthlyBonus(companyId, earnedMonth, payoutDay, scores);
   }
 
   async function runFood(companyId: string, slot: FoodSlot, at: Date, prices: { dailyFoodCoins: number }) {
@@ -143,5 +156,5 @@ export function clipcityEconomyJobs(db: Db) {
     return { createdTasks };
   }
 
-  return { runDailyPay, runMonthlyRegulator, runFood, runRent, runDiskBills, assignWealthTasks };
+  return { runDailyPay, runMonthlyRegulator, runMonthlyBonus, runFood, runRent, runDiskBills, assignWealthTasks };
 }

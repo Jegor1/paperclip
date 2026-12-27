@@ -3,25 +3,37 @@ import { eq } from "drizzle-orm";
 import { companies, type Db } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
+import { callClipcityAgentTool, clipcityAgentToolDefinitions } from "../services/clipcity-agent-tools.js";
 import { assertCompanyAccess } from "./authz.js";
-import { forbidden } from "../errors.js";
+import { badRequest, forbidden } from "../errors.js";
 import { mcpStructuredContent } from "./mcp-structured-content.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
 export function projectToolRoutes(db: Db) {
   const router = Router();
   router.post("/mcp/project-tools", async (req, res) => {
-    const context = await projectToolContext(db, req.actor);
+    const toolName = req.body?.params?.name;
+    const cityTools = clipcityAgentToolDefinitions();
+    const cityTool = cityTools.find((tool) => tool.name === toolName);
+    const context = await projectToolContext(db, req.actor, toolName === "buy", "City purchase");
     assertCompanyAccess(req, context.run.companyId);
     const { id = null, method, params } = req.body;
     const send = (result: unknown) => res.json({ jsonrpc: "2.0", id, result });
     if (method === "initialize") return send({ protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "paperclip-project-tools", version: "1" } });
     if (method === "notifications/initialized") return res.status(202).end();
-    const definitions = projectToolDefinitions(context.issue.workMode, true);
+    const definitions = [...projectToolDefinitions(context.issue.workMode, true),
+      ...(context.issue.workMode === "standard" ? cityTools : [])];
     if (method === "tools/list") return send({ tools: definitions });
     if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {
       if (!definitions.some(tool => tool.name === params?.name)) throw forbidden("Tool is unavailable in this mode");
+      if (cityTool) {
+        if (cityTool.name === "buy" && (typeof id !== "string" && typeof id !== "number"))
+          throw badRequest("A JSON-RPC call ID is required for a purchase");
+        const result = await callClipcityAgentTool({ db, companyId: context.run.companyId, agentId: context.run.agentId },
+          cityTool.name, params.arguments ?? {}, `${context.run.id}:${String(id)}:${String(params.arguments?.itemId ?? "")}`);
+        return send({ content: [{ type: "text", text: JSON.stringify(result) }], ...mcpStructuredContent(result) });
+      }
       const apiUrl = process.env.PAPERCLIP_API_URL;
       if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
       const result = await callProjectTool({
