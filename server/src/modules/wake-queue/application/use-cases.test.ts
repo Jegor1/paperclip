@@ -346,8 +346,8 @@ describe("releaseIssueExecution", () => {
         now: new Date(),
       });
 
-      expect(transaction.queueImmediateRecoveryRun).not.toHaveBeenCalled();
       if (hasDeferredInput) {
+        expect(transaction.queueImmediateRecoveryRun).not.toHaveBeenCalled();
         expect(transaction.isImmediateRecoverySourceBlocked).not.toHaveBeenCalled();
         expect(result.outcome.kind).toBe("promoted");
       } else {
@@ -355,7 +355,11 @@ describe("releaseIssueExecution", () => {
           companyId: RUN.companyId,
           runId: RUN.id,
         });
-        expect(result.outcome.kind).toBe("blocked");
+        // AGE-11875: no longer parked in blocked; the recovery is queued after a backoff.
+        expect(result.outcome.kind).toBe("queued_recovery");
+        expect(transaction.queueImmediateRecoveryRun).toHaveBeenCalledWith(
+          expect.objectContaining({ delayMs: 120_000 }),
+        );
       }
     },
   );

@@ -396,6 +396,31 @@ describe("decideReleaseRecovery", () => {
       expected: { kind: "blocked", notice: "configuration_incomplete" },
     },
     {
+      name: "queue_recovery with backoff: automatic recovery already failed but the agent is invokable (AGE-11875)",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        immediate: { ...baseReleaseRecoveryFacts.immediate, applies: true, automaticRecoveryAlreadyFailed: true },
+      },
+      expected: { kind: "queue_recovery", withBackoff: true },
+    },
+    {
+      name: "queue_recovery with backoff: the source run requires explicit recovery but the agent is invokable (AGE-11875)",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        immediate: { ...baseReleaseRecoveryFacts.immediate, applies: true, sourceRequiresExplicitRecovery: true },
+      },
+      expected: { kind: "queue_recovery", withBackoff: true },
+    },
+    {
+      name: "blocked: already-failed recovery with a non-invokable agent still cannot queue",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        immediate: { ...baseReleaseRecoveryFacts.immediate, applies: true, automaticRecoveryAlreadyFailed: true },
+        shared: { ...baseReleaseRecoveryFacts.shared, recoveryAgentInvokable: false },
+      },
+      expected: { kind: "blocked", notice: "immediate_execution_path" },
+    },
+    {
       name: "queue_recovery: immediate recovery applies and no suppression or block condition fires",
       facts: {
         ...baseReleaseRecoveryFacts,

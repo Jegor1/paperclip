@@ -1,6 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { environmentService } from "./environments.js";
+import { createSetupTokenReapBackoff } from "./setup-token-reap-backoff.js";
 import {
   reapSetupTokenLeases,
   type SetupTokenCleanupStore,
@@ -43,8 +44,15 @@ export interface SetupTokenReaperDeps {
  */
 export function createSetupTokenReaper(deps: SetupTokenReaperDeps) {
   const now = deps.now ?? Date.now;
+  const backoff = createSetupTokenReapBackoff();
+  // Single flight: a sweep that is still releasing leases (a slow provider call)
+  // is never overlapped by the next interval tick; the caller joins it instead.
+  let inFlight: Promise<SetupTokenReapResult> | null = null;
   async function sweep(): Promise<SetupTokenReapResult> {
-    return reapSetupTokenLeases({ store: deps.store, leases: deps.leases, log: deps.log }, now());
+    if (inFlight) return inFlight;
+    inFlight = reapSetupTokenLeases({ store: deps.store, leases: deps.leases, log: deps.log, backoff }, now())
+      .finally(() => { inFlight = null; });
+    return inFlight;
   }
   return { sweep };
 }

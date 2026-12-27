@@ -1,3 +1,4 @@
+import { logger } from "../../middleware/logger.js";
 import type { Db } from "@paperclipai/db";
 import { createPostgresRunDispatchAdapter } from "./adapters/postgres.js";
 import {
@@ -69,6 +70,8 @@ export function createRunDispatch(db: Db, deps: RunDispatchDeps = {}) {
     promoteDueScheduledRetries: createPromoteDueScheduledRetries({
       reader: adapter,
       promoteScheduledRetry,
+      writer: adapter,
+      onError: (run, error) => logger.error({ err: error, ...run }, "scheduled retry promotion failed; retry deferred with backoff"),
     }),
     cancelStaleQueuedRun: createCancelStaleQueuedRun({
       writer: adapter,

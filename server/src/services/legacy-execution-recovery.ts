@@ -59,8 +59,18 @@ export function legacyExecutionNeedsReconciliation(
 /** Review-wait receipts are only exempt after retained execution evidence agrees.
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
-  return await hasUnrestoredRemoteWorkspace(db, run) ||
-    (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run)));
+  if (await hasUnrestoredRemoteWorkspace(db, run)) return true;
+  if (!legacyExecutionNeedsReconciliation(run) || (await isPreDispatchReviewWaitVerified(db, run))) return false;
+  // AGE-11875: reconciliation already settled for this run (its recovery action
+  // is resolved, workspace-restore holds excepted): the deferred wakes may go on.
+  const [resolved] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, run.companyId),
+    eq(issueRecoveryActions.status, "resolved"),
+    sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') = ${run.id}`,
+    sql`coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'`,
+    sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null`,
+  )).limit(1);
+  return !resolved;
 }
 
 /** Persist the failed legacy run, owned lock release and operator decision together. */

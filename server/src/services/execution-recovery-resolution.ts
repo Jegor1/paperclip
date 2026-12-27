@@ -23,6 +23,7 @@ import {
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { queueStopVerifiedContinuation, verifyLocalProviderStop } from "./execution-control-reconciliation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
@@ -509,14 +510,29 @@ export async function settleUnrecoverableExecutions(
           !["done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
-        const note = current
+        // AGE-11875: a local run whose recorded pid/process group are gone is
+        // verified stopped: keep the status, allow replay, queue a continuation.
+        const stopVerified =
+          current &&
+          ["todo", "in_progress"].includes(task.status) &&
+          !hasWorkspaceRestoreFailure(run.resultJson) &&
+          verifyLocalProviderStop(run) === "stopped";
+        const note = stopVerified
+          ? "Provider stop verified from the recorded process; replay allowed. The continuation checks current state before repeating external actions."
+          : current
           ? hasWorkspaceRestoreFailure(run.resultJson)
             ? "Workspace repair required. Verify safe staging or repair before continuing. Saved work and approval decisions remain in force."
             : "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated."
           : "Recovery closed because the task's owner, execution, or status changed. No work was replayed.";
         let nativeFailureBlock = action.evidence.nativeFailureBlock;
         let nativeBootstrapFailureBlock = action.evidence.nativeBootstrapFailureBlock;
-        if (current) {
+        if (stopVerified) {
+          await tx
+            .update(issues)
+            .set({ executionRunId: null, checkoutRunId: null, updatedAt: now })
+            .where(eq(issues.id, task.id));
+          await queueStopVerifiedContinuation(tx as unknown as Db, { task, run, now });
+        } else if (current) {
           const [projected] = await tx
             .update(issues)
             .set({
@@ -540,7 +556,7 @@ export async function settleUnrecoverableExecutions(
           .update(issueRecoveryActions)
           .set({
             status: "resolved",
-            outcome: current ? "blocked" : "cancelled",
+            outcome: stopVerified ? "false_positive" : current ? "blocked" : "cancelled",
             resolvedAt: now,
             updatedAt: now,
             nextAction: note,
@@ -554,8 +570,8 @@ export async function settleUnrecoverableExecutions(
               automaticRecovery: {
                 policy: "preserve_without_replay_v1",
                 runId: run.id,
-                replay: "blocked",
-                actionOutcome: "unknown",
+                replay: stopVerified ? "allowed" : "blocked",
+                actionOutcome: stopVerified ? "verified_stopped" : "unknown",
                 recordedAt: now.toISOString(),
               },
             },
@@ -571,8 +587,8 @@ export async function settleUnrecoverableExecutions(
           runId: run.id,
           details: {
             recoveryActionId: action.id,
-            outcome: current ? "blocked" : "cancelled",
-            replay: "not_authorized",
+            outcome: stopVerified ? "false_positive" : current ? "blocked" : "cancelled",
+            replay: stopVerified ? "allowed" : "not_authorized",
           },
         });
         await tx

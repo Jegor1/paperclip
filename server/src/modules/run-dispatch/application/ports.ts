@@ -49,10 +49,18 @@ export type DispatchResolvedInteractionOutcome<T> =
   | { dispatched: true; resultPromise: Promise<T> }
   | { dispatched: false; cancellation: CancelStaleQueuedRunOutcome };
 
+export type DeferFailedRetryInput = {
+  runId: string;
+  companyId: string;
+  now: Date;
+};
+
 /** Semantic database operations; persistence rows and transaction handles stay inside the adapter. */
 export interface RunDispatchWriter {
   promoteOrCancelDueRetry(input: PromoteOrCancelDueRetryInput): Promise<PromoteScheduledRetryOutcome>;
   cancelStaleQueuedRun(input: CancelStaleQueuedRunInput): Promise<CancelStaleQueuedRunOutcome>;
+  /** Pushes a retry whose promotion threw forward with exponential backoff so it cannot starve the others. */
+  deferFailedRetry?(input: DeferFailedRetryInput): Promise<void>;
   dispatchResolvedInteractionIfCurrent<T>(
     input: DispatchResolvedInteractionInput<T>,
   ): Promise<DispatchResolvedInteractionOutcome<T>>;

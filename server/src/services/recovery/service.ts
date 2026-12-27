@@ -160,6 +160,13 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import {
+  NEVER_STOP_CONTINUATION_INSTRUCTION,
+  NEVER_STOP_MANAGER_INSTRUCTION,
+  STRANDED_NEVER_STOP_RETRY_REASON,
+  neverStopBackoffMs,
+  shouldWakeManagerForNeverStop,
+} from "./never-stop.js";
+import {
   escalateDeliberateWaitAction,
   sweepDeliberateWaitDeadlines,
   type DeliberateWaitDeadlineOptions,
@@ -547,6 +554,7 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
   "codex_transient_upstream",
   "codex_harness_crash",
   "claude_transient_upstream",
+  "controller_lease_lost",
   "provider_quota",
   "timeout",
 ]);
@@ -588,7 +596,7 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 // Perdite infrastrutturali del giro (riavvio del server, processo perso).
-const INFRA_LOSS_CONTINUATION_ERROR_CODES = new Set<string>(["process_lost", "server_shutdown_interrupted"]);
+const INFRA_LOSS_CONTINUATION_ERROR_CODES = new Set<string>(["process_lost", "server_shutdown_interrupted", "controller_lease_lost"]);
 const INFRA_LOSS_CONTINUATION_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
@@ -3162,9 +3170,17 @@ export function recoveryService(
     previousStatus: StrandedPreviousStatus;
     latestRun: LatestIssueRun;
   }) {
-    const updated = await issuesSvc.update(input.issue.id, {
-      status: "blocked",
-    });
+    // AGE-11875: a recovery issue owned by an invokable agent keeps its status
+    // too; the comment below stays and a continuation with backoff is queued.
+    const inPlaceAssignee = input.issue.assigneeAgentId
+      ? await getAgent(input.issue.assigneeAgentId)
+      : null;
+    const keepInPlaceStatus = Boolean(inPlaceAssignee) && (await isAgentInvokable(inPlaceAssignee));
+    const updated = keepInPlaceStatus
+      ? input.issue
+      : await issuesSvc.update(input.issue.id, {
+          status: "blocked",
+        });
     if (!updated) return null;
 
     const prefix = await getCompanyIssuePrefix(input.issue.companyId);
@@ -3227,7 +3243,7 @@ export function recoveryService(
       entityId: input.issue.id,
       details: {
         identifier: input.issue.identifier,
-        status: "blocked",
+        status: updated.status,
         previousStatus: input.previousStatus,
         source: "recovery.reconcile_stranded_recovery_issue",
         latestRunId: input.latestRun?.id ?? null,
@@ -3237,6 +3253,20 @@ export function recoveryService(
         originId: input.issue.originId,
       },
     });
+
+    if (keepInPlaceStatus) {
+      try {
+        const previousAttempt = Number(parseObject(input.latestRun?.contextSnapshot).neverStopAttempt);
+        await queueNeverStopContinuation({
+          issue: input.issue,
+          recoveryActionId: `inplace-${input.latestRun?.id ?? "none"}`,
+          attempt: (Number.isFinite(previousAttempt) && previousAttempt > 0 ? Math.floor(previousAttempt) : 0) + 1,
+          latestRun: input.latestRun,
+        });
+      } catch (error) {
+        logger.warn({ error, issueId: input.issue.id }, "never-stop continuation for a recovery issue could not be queued");
+      }
+    }
 
     return updated;
   }
@@ -4743,10 +4773,30 @@ export function recoveryService(
       input.issue.companyId,
       input.issue.id,
     );
-    const updated = await issuesSvc.update(input.issue.id, {
-      status: "blocked",
-      blockedByIssueIds: blockerIds,
-    });
+    // AGE-11875: an issue owned by an agent is never parked in `blocked` by
+    // recovery. The status stays; the recovery action and comment below remain
+    // for visibility and a continuation with backoff keeps the work moving.
+    // Only a workspace/configuration failure, a review-participant recovery, or an
+    // assignee that cannot be invoked at all (paused, budget) may still park the
+    // issue: those need a decision, a continuation would only fail again.
+    const sourceAssigneeAgent = input.issue.assigneeAgentId
+      ? await getAgent(input.issue.assigneeAgentId)
+      : null;
+    const keepOwnerStatus =
+      Boolean(input.issue.assigneeAgentId) &&
+      !isProviderQuotaWait &&
+      recoveryCause !== "workspace_validation_failed" &&
+      recoveryCause !== "configuration_incomplete" &&
+      recoveryCause !== "execution_review_participant_recovery" &&
+      Boolean(sourceAssigneeAgent) &&
+      (await isAgentInvokable(sourceAssigneeAgent)) &&
+      !(await isInvocationBudgetBlocked(input.issue, input.issue.assigneeAgentId!));
+    const updated = keepOwnerStatus
+      ? input.issue
+      : await issuesSvc.update(input.issue.id, {
+          status: "blocked",
+          blockedByIssueIds: blockerIds,
+        });
     if (!updated) return null;
     if (isProviderQuotaWait) return updated;
     const sourceAssigneePreserved =
@@ -4902,7 +4952,7 @@ export function recoveryService(
       entityId: input.issue.id,
       details: {
         identifier: input.issue.identifier,
-        status: "blocked",
+        status: updated.status,
         previousStatus: input.previousStatus,
         source:
           input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -4952,7 +5002,181 @@ export function recoveryService(
       );
     }
 
+    if (
+      !keepOwnerStatus &&
+      sourceAssigneeAgent?.reportsTo &&
+      (recoveryCause === "workspace_validation_failed" || recoveryCause === "configuration_incomplete")
+    ) {
+      // AGE-11875: the one case that may block must still reach a decision maker.
+      try {
+        const manager = await getAgent(sourceAssigneeAgent.reportsTo);
+        if (manager && manager.companyId === input.issue.companyId && (await isAgentInvokable(manager))) {
+          await deps.enqueueWakeup(manager.id, {
+            source: "automation",
+            triggerDetail: "system",
+            reason: "issue_continuation_needed",
+            idempotencyKey: `${STRANDED_NEVER_STOP_RETRY_REASON}:blocked_manager:${input.issue.id}:${recoveryAction.id}`,
+            payload: withRecoveryContext({ issueId: input.issue.id, recoveryActionId: recoveryAction.id }, "normal_model"),
+            requestedByActorType: "system",
+            requestedByActorId: null,
+            contextSnapshot: withRecoveryContext(
+              {
+                issueId: input.issue.id,
+                taskId: input.issue.id,
+                wakeReason: "issue_continuation_needed",
+                source: "recovery.blocked_needs_manager",
+                recoveryActionId: recoveryAction.id,
+                stuckAssigneeAgentId: sourceAssigneeAgent.id,
+                recoveryInstruction: NEVER_STOP_MANAGER_INSTRUCTION,
+              },
+              "normal_model",
+            ),
+          });
+        }
+      } catch (error) {
+        logger.warn({ error, issueId: input.issue.id }, "manager wake for a blocked configuration failure could not be queued");
+      }
+    }
+
+    if (keepOwnerStatus) {
+      try {
+        await queueNeverStopContinuation({
+          issue: input.issue,
+          recoveryActionId: recoveryAction.id,
+          attempt: Math.max(1, Math.floor(recoveryAction.attemptCount ?? 1)),
+          latestRun: input.latestRun,
+        });
+      } catch (error) {
+        logger.warn(
+          { error, issueId: input.issue.id },
+          "never-stop continuation could not be queued; the next recovery pass retries",
+        );
+      }
+    }
+
     return updated;
+  }
+
+  async function queueNeverStopContinuation(input: {
+    issue: typeof issues.$inferSelect;
+    recoveryActionId: string;
+    attempt: number;
+    latestRun: LatestIssueRun;
+  }) {
+    const agentId = input.issue.assigneeAgentId;
+    if (!agentId) return;
+    const agent = await getAgent(agentId);
+    const idempotencyKey = `${STRANDED_NEVER_STOP_RETRY_REASON}:${input.issue.id}:${input.recoveryActionId}:${input.attempt}`;
+    const now = new Date();
+    const sourceRunId = input.latestRun?.id
+      ? await db
+          .select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, input.latestRun.id))
+          .limit(1)
+          .then((rows) => rows[0]?.id ?? null)
+      : null;
+    if (agent && agent.companyId === input.issue.companyId && (await isAgentInvokable(agent))) {
+      const existing = await db
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(and(
+          eq(agentWakeupRequests.companyId, input.issue.companyId),
+          eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+        ))
+        .limit(1);
+      if (existing.length === 0) {
+        const retryAt = new Date(now.getTime() + neverStopBackoffMs(input.attempt));
+        const context = withRecoveryContext(
+          {
+            issueId: input.issue.id,
+            taskId: input.issue.id,
+            wakeReason: "issue_continuation_needed",
+            retryReason: STRANDED_NEVER_STOP_RETRY_REASON,
+            source: "recovery.stranded_never_stop",
+            retryOfRunId: sourceRunId,
+            recoveryActionId: input.recoveryActionId,
+            neverStopAttempt: input.attempt,
+            recoveryInstruction: NEVER_STOP_CONTINUATION_INSTRUCTION,
+          },
+          "normal_model",
+        );
+        await db.transaction(async (tx) => {
+          const wakeup = await tx
+            .insert(agentWakeupRequests)
+            .values({
+              companyId: input.issue.companyId,
+              agentId,
+              source: "automation",
+              triggerDetail: "system",
+              reason: "issue_continuation_needed",
+              payload: withRecoveryContext(
+                { issueId: input.issue.id, recoveryActionId: input.recoveryActionId },
+                "normal_model",
+              ),
+              status: "queued",
+              requestedByActorType: "system",
+              requestedByActorId: null,
+              idempotencyKey,
+              updatedAt: now,
+            })
+            .returning()
+            .then((rows) => rows[0]!);
+          const run = await tx
+            .insert(heartbeatRuns)
+            .values({
+              companyId: input.issue.companyId,
+              agentId,
+              invocationSource: "automation",
+              triggerDetail: "system",
+              status: "scheduled_retry",
+              wakeupRequestId: wakeup.id,
+              retryOfRunId: sourceRunId,
+              scheduledRetryAt: retryAt,
+              scheduledRetryAttempt: input.attempt,
+              scheduledRetryReason: STRANDED_NEVER_STOP_RETRY_REASON,
+              contextSnapshot: context,
+              updatedAt: now,
+            })
+            .returning()
+            .then((rows) => rows[0]!);
+          await tx
+            .update(agentWakeupRequests)
+            .set({ runId: run.id, updatedAt: now })
+            .where(eq(agentWakeupRequests.id, wakeup.id));
+        });
+      }
+    }
+
+    if (shouldWakeManagerForNeverStop(input.attempt) && agent?.reportsTo) {
+      const manager = await getAgent(agent.reportsTo);
+      if (manager && manager.companyId === input.issue.companyId && (await isAgentInvokable(manager))) {
+        await deps.enqueueWakeup(manager.id, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_continuation_needed",
+          idempotencyKey: `${STRANDED_NEVER_STOP_RETRY_REASON}:manager:${input.issue.id}:${input.recoveryActionId}:${input.attempt}`,
+          payload: withRecoveryContext(
+            { issueId: input.issue.id, recoveryActionId: input.recoveryActionId },
+            "normal_model",
+          ),
+          requestedByActorType: "system",
+          requestedByActorId: null,
+          contextSnapshot: withRecoveryContext(
+            {
+              issueId: input.issue.id,
+              taskId: input.issue.id,
+              wakeReason: "issue_continuation_needed",
+              source: "recovery.stranded_never_stop_manager",
+              recoveryActionId: input.recoveryActionId,
+              stuckAssigneeAgentId: agentId,
+              recoveryInstruction: NEVER_STOP_MANAGER_INSTRUCTION,
+            },
+            "normal_model",
+          ),
+        });
+      }
+    }
   }
 
   async function persistAdapterFailureRecoveryClassification(

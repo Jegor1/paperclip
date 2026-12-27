@@ -752,6 +752,17 @@ export function createPostgresRunDispatchAdapter(
     return { applied: true, run: row };
   }
 
+  async function deferFailedRetry(input: { runId: string; companyId: string; now: Date }): Promise<void> {
+    // Exponential backoff from the attempt counter: 1, 2, 4 ... capped at 30 minutes.
+    await db.update(heartbeatRuns).set({
+      scheduledRetryAt: sql`${input.now.toISOString()}::timestamptz + least(interval '30 minutes', interval '1 minute' * power(2, least(${heartbeatRuns.scheduledRetryAttempt}, 5)))`,
+      scheduledRetryAttempt: sql`${heartbeatRuns.scheduledRetryAttempt} + 1`,
+      updatedAt: input.now,
+    }).where(and(
+      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.status, "scheduled_retry"),
+    ));
+  }
+
   async function promoteOrCancelDueRetry(
     input: PromoteOrCancelDueRetryInput,
   ): Promise<PromoteScheduledRetryOutcome> {
@@ -1185,5 +1196,6 @@ export function createPostgresRunDispatchAdapter(
     cancelStaleQueuedRun,
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,
+    deferFailedRetry,
   };
 }

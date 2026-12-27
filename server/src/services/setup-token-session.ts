@@ -31,6 +31,7 @@
 //     responses. The guard is a pure function in this module so it stays unit
 //     testable.
 
+import type { SetupTokenReapBackoff } from "./setup-token-reap-backoff.js";
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -326,6 +327,8 @@ export async function reapSetupTokenLeases(
     store: Pick<SetupTokenCleanupStore, "listReapable" | "remove">;
     leases: Pick<SetupTokenLeaseManager, "releaseById">;
     log?: (line: string) => void;
+    /** Optional per-lease retry schedule; without it every sweep retries every failed lease. */
+    backoff?: SetupTokenReapBackoff;
   },
   now: number,
 ): Promise<SetupTokenReapResult> {
@@ -334,6 +337,7 @@ export async function reapSetupTokenLeases(
   let released = 0;
   let failed = 0;
   for (const record of records) {
+    if (deps.backoff && !deps.backoff.shouldAttempt(record.leaseId, now)) continue;
     try {
       await deps.leases.releaseById(record.leaseId);
       await deps.store.remove({
@@ -342,9 +346,11 @@ export async function reapSetupTokenLeases(
         ownerUserId: record.ownerUserId,
         adapterType: record.adapterType,
       });
+      deps.backoff?.recordSuccess(record.leaseId);
       released += 1;
     } catch {
       failed += 1;
+      deps.backoff?.recordFailure(record.leaseId, now);
       log("[paperclip] Setup-token reaper: a lease release failed; it stays retryable.");
     }
   }

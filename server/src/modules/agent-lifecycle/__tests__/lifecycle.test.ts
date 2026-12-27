@@ -429,6 +429,24 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await current(agent.id)).lifecycleState).toBe("verifying");
   });
 
+  it("backs a failing verification off exponentially (60 s doubling, capped at 1 h)", async () => {
+    const work = worker(async agent => { if (agent.lifecycleState === "verifying") throw new Error("probe failed"); return "complete"; });
+    const agent = await hire();
+    const delayAfter = async (priorAttempts: number) => {
+      await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'
+        || jsonb_build_object('attempts', ${priorAttempts}::int)` }).where(eq(agents.id, agent.id));
+      const before = Date.now(); await work.process(agent.id);
+      const operation = (await current(agent.id)).lifecycleOperation!;
+      return new Date(operation.retryAt!).getTime() - before;
+    };
+    const first = await delayAfter(0);
+    expect(first).toBeGreaterThan(55_000); expect(first).toBeLessThan(65_000);
+    const fourth = await delayAfter(3);
+    expect(fourth).toBeGreaterThan(55_000 * 8); expect(fourth).toBeLessThan(65_000 * 8);
+    const capped = await delayAfter(12);
+    expect(capped).toBeGreaterThan(3_500_000); expect(capped).toBeLessThan(3_605_000);
+  });
+
   it("retains the failed phase and the same operation for retry", async () => {
     let fail = true;
     const work = worker(async agent => { if (agent.lifecycleState === "verifying" && fail) throw new Error("private detail"); return "complete"; });

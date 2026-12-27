@@ -108,7 +108,8 @@ describe("setup-token reaper", () => {
         if (attempt === 1) throw new Error("provider down");
       },
     });
-    const reaper = createSetupTokenReaper({ store, leases, now: () => NOW });
+    let clock = NOW;
+    const reaper = createSetupTokenReaper({ store, leases, now: () => clock });
 
     // First sweep: the release rejects, so the record stays for a retry.
     const first = await reaper.sweep();
@@ -116,7 +117,8 @@ describe("setup-token reaper", () => {
     expect(first.failed).toBe(1);
     expect(store.rows.has("orphan-2")).toBe(true);
 
-    // Second sweep: the release confirms, so the record clears.
+    // Second sweep, after the backoff window: the release confirms, so the record clears.
+    clock += 31_000;
     const second = await reaper.sweep();
     expect(second.released).toBe(1);
     expect(second.failed).toBe(0);
@@ -141,5 +143,52 @@ describe("setup-token reaper", () => {
     const second = await reaper.sweep();
     expect(second.released).toBe(0);
     expect(second.failed).toBe(0);
+  });
+
+  it("backs a failing lease off per lease instead of retrying it on every sweep", async () => {
+    const store = createMemoryStore();
+    store.seed({ sessionId: "bad", leaseId: "lease-bad", state: "failed" });
+    store.seed({ sessionId: "good", leaseId: "lease-good", state: "failed" });
+    const leases = createFakeLeases({ releaseImpl: async (id) => { if (id === "lease-bad") throw new Error("provider down"); } });
+    let clock = NOW;
+    const reaper = createSetupTokenReaper({ store, leases, now: () => clock });
+
+    await reaper.sweep();
+    expect(leases.releaseByIdCalls.filter((id) => id === "lease-bad")).toHaveLength(1);
+
+    // Sweeps every 30 s: the failing lease is skipped while its backoff runs.
+    clock += 10_000;
+    expect((await reaper.sweep()).failed).toBe(0);
+    expect(leases.releaseByIdCalls.filter((id) => id === "lease-bad")).toHaveLength(1);
+
+    // The window doubles after each failure: 30 s, then 60 s, then 120 s.
+    clock += 21_000;
+    await reaper.sweep();
+    expect(leases.releaseByIdCalls.filter((id) => id === "lease-bad")).toHaveLength(2);
+    clock += 31_000;
+    await reaper.sweep();
+    expect(leases.releaseByIdCalls.filter((id) => id === "lease-bad")).toHaveLength(2);
+    clock += 30_000;
+    await reaper.sweep();
+    expect(leases.releaseByIdCalls.filter((id) => id === "lease-bad")).toHaveLength(3);
+    // The healthy lease was released once and never touched again.
+    expect(leases.releaseByIdCalls.filter((id) => id === "lease-good")).toHaveLength(1);
+  });
+
+  it("never runs two sweeps at once (single flight)", async () => {
+    const store = createMemoryStore();
+    store.seed({ sessionId: "slow", leaseId: "lease-slow", state: "failed" });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const leases = createFakeLeases({ releaseImpl: async () => { await gate; } });
+    const reaper = createSetupTokenReaper({ store, leases, now: () => NOW });
+
+    const first = reaper.sweep();
+    const second = reaper.sweep();
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(leases.releaseByIdCalls).toEqual(["lease-slow"]);
+    expect(a.released).toBe(1);
+    expect(b).toEqual(a);
   });
 });
