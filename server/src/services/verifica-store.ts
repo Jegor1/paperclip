@@ -15,6 +15,7 @@ import { createDb, type Db } from "@paperclipai/db";
 import { conflict, HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeVerificaText, parseVerifica, replaceVerificaSection } from "./issue-verification.js";
+import { createHttpVerificaWriter } from "./crea-task-service.js";
 
 export type StoredVerifica = {
   testo: string;
@@ -206,6 +207,14 @@ export function assertCredentialIsolated(file: string, env: NodeJS.ProcessEnv = 
  * L'URL non passa mai da variabili d'ambiente in chiaro né da argomenti: si legge dal file e non si registra.
  */
 export function configureVerificaWriterFromEnv(env: NodeJS.ProcessEnv = process.env) {
+  const serviceUrl = env.PAPERCLIP_CREA_TASK_SERVICE_URL?.trim();
+  if (serviceUrl) {
+    // AGE-12202: la credenziale sta solo nel servizio crea-task (utente suo); il server non la vede mai.
+    required = true;
+    writer = createHttpVerificaWriter(serviceUrl);
+    logger.info("Verifica separata: scrittura esclusiva delegata al servizio crea-task");
+    return writer;
+  }
   const file = env.PAPERCLIP_CREA_TASK_DATABASE_URL_FILE?.trim();
   required = Boolean(file) || env.PAPERCLIP_VERIFICA_SEPARATA?.trim() === "obbligatoria";
   if (!file && required) {

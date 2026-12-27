@@ -169,3 +169,35 @@ scrive il KO nel formato `DEMERITO AGE-n «<agente>» gravità 2: KO Verifica mo
 di sistema (`author_agent_id` nullo). `impiegato.py` lo legge come demerito del board e lo dà all'agente nominato.
 Lo conta una volta sola per commento (`commento_id`), e il server scrive un commento per ogni tentativo respinto.
 Il commento non contiene una riga `VALUTAZIONE`, così il KO non finisce anche su chi ha chiuso il task.
+
+### Servizio crea-task separato (AGE-12202, opzione 2)
+
+Server e agenti girano come lo stesso utente, quindi la credenziale non può stare nel server. Sta in un piccolo
+servizio sulla stessa macchina (`server/src/services/crea-task-service.ts`, avvio `server/dist/crea-task-main.js`)
+con un utente di sistema suo. Il server lo chiama via HTTP su 127.0.0.1 (`PAPERCLIP_CREA_TASK_SERVICE_URL`): cambia
+solo `configureVerificaWriterFromEnv`. Con l'URL il server non apre più nessuna connessione `paperclip_crea_task`
+e il controllo `assertCredentialIsolated` non serve (nessun file di credenziale lato server); la scrittura è
+sempre obbligatoria (nessun task con Verifica nasce se il servizio non risponde: 503).
+
+Il servizio non si fida del chiamante, perché gli agenti arrivano a 127.0.0.1 come il server. Ogni scrittura è
+ricontrollata nel DB, con la sua connessione:
+
+- `POST /verifica/update-approved`: serve una richiesta `verification_change` approvata, collegata a quel task e a
+  quell'azienda, con quel testo come proposta, che parte dalla Verifica attuale (una richiesta già applicata non
+  si ripete), decisa dalla board o da un agente di vendor diverso dal richiedente (non il richiedente stesso);
+- `POST /verifica/insert`: la riga non deve esserci già. Il task o non esiste ancora (creazione, commit dopo la
+  scrittura), o è nato da meno di 5 minuti, oppure serve `approvalId` di una richiesta approvata valida. Un agente
+  che chiama a mano non mette una Verifica a un task già in vita. Cambia rispetto a prima: `POST /verifica` su un
+  task vecchio senza riga ora richiede la richiesta approvata (il server deve passare `approvalId`).
+
+Per Sicurezza e IT:
+
+| cosa | valore |
+|---|---|
+| utente di sistema | `paperclip-crea-task` (`useradd --system --no-create-home --shell /usr/sbin/nologin`), né `agenzia` né l'utente del server |
+| credenziale | `/etc/paperclip/crea-task-db-url`, root:root `0600`, contiene l'URL `postgres://paperclip_crea_task:<password>@<host>:<porta>/<db>`; entra nel servizio con `LoadCredential=crea-task-db-url:` (`$CREDENTIALS_DIRECTORY/crea-task-db-url`, solo di quell'utente) |
+| unit systemd | `packages/db/verifica/crea-task.service.example` |
+| variabili del servizio | `PAPERCLIP_CREA_TASK_PORT` (default 3199); in alternativa alla credenziale systemd `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` |
+| variabili del server | `PAPERCLIP_CREA_TASK_SERVICE_URL=http://127.0.0.1:3199` e `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria`; il server non deve avere `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` |
+| ascolto | solo 127.0.0.1 (il codice rifiuta altri indirizzi) |
+| password del ruolo | `password-crea-task.sh` da root, come prima; poi `controlla-confine.sh` |
