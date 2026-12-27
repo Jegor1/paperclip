@@ -99,6 +99,14 @@ describe("T057 FR-041/FR-042 scheduled living charges", () => {
     expect(salaries.filter((row) => row.amountCoins > 0)).toEqual([expect.objectContaining({ amountCoins: 100 })]);
   });
 
+  it("T060 FR-038 runs the monthly regulator once for a company", async () => {
+    const jobs = clipcityEconomyJobs(db);
+    expect(await jobs.runMonthlyRegulator(companyId, "2027-01"))
+      .toMatchObject({ applied: true, monthlyPayrollCoins: 3_000 });
+    expect(await jobs.runMonthlyRegulator(companyId, "2027-01"))
+      .toMatchObject({ applied: false });
+  });
+
   it("T057 excludes terminated agents from scheduled living charges", async () => {
     await db.insert(agents).values({ companyId, name: "Former worker", role: "developer",
       status: "terminated", lifecycleState: "terminated" });
