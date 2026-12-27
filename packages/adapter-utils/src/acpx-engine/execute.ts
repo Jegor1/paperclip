@@ -87,6 +87,7 @@ import {
   type PaperclipSkillEntry,
 } from "@paperclipai/adapter-utils/server-utils";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
+import { AGENT_SUDO_COMMAND, dedicatedAgentLaunchEnabled, prepareAgentProcessLaunch } from "../agent-process-launch.js";
 import { createEphemeralSessionEnvironmentStore } from "./ephemeral-session-environment.js";
 import {
   createAcpRuntime,
@@ -2594,7 +2595,12 @@ async function buildRuntime(input: {
     ? [process.execPath, processSessionBridge.agentCommand]
       .map((part) => JSON.stringify(part.replaceAll("\\", "/"))).join(" ")
     : agentCommand;
-  const overrides = overrideCommand ? { [acpxAgent]: overrideCommand } : undefined;
+  const localUidHandoff = overrideCommand && !executionTargetIsRemote && dedicatedAgentLaunchEnabled()
+    ? prepareAgentProcessLaunch("/bin/sh", ["-lc", overrideCommand], runtimeEnv)
+    : null;
+  const overrides = overrideCommand
+    ? { [acpxAgent]: localUidHandoff ? AGENT_SUDO_COMMAND : overrideCommand }
+    : undefined;
   const agentRegistry = createAgentRegistry({ overrides });
   const loggedEnv = buildInvocationEnvForLogs(env, {
     runtimeEnv,
@@ -2618,7 +2624,7 @@ async function buildRuntime(input: {
     workspaceId,
     workspaceRepoUrl,
     workspaceRepoRef,
-    env: runtimeEnv,
+    env: localUidHandoff?.env as Record<string, string> | undefined ?? runtimeEnv,
     loggedEnv,
     stateDir,
     permissionMode,

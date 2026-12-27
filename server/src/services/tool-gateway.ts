@@ -21,6 +21,7 @@ import { resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { extractRemoteMcpPending } from "./remote-mcp-pending.js";
 import { logger } from "../middleware/logger.js";
 import { spawn } from "node:child_process";
+import { prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   and,
@@ -5087,8 +5088,9 @@ export function createToolGatewayService(
         },
       );
     }
-    const child = spawn(input.template.command, input.template.args, {
-      env: input.env,
+    const launch = prepareAgentProcessLaunch(input.template.command, input.template.args, input.env);
+    const child = spawn(launch.command, launch.args, {
+      env: launch.env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
