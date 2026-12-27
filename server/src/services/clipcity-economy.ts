@@ -1,6 +1,6 @@
 import { and, desc, eq, gte, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import {
-  agents, clipcityAccounts, clipcityItems, clipcityLedger, clipcityMoneySupply, clipcityOwnedItems,
+  agents, clipcityAccounts, clipcityBonusRuns, clipcityItems, clipcityLedger, clipcityMoneySupply, clipcityOwnedItems,
   clipcityPayGrades, clipcityShops, type Db,
 } from "@paperclipai/db";
 
@@ -163,6 +163,74 @@ export function clipcityEconomyService(db: Db) {
     });
   }
 
+  /** Persists the pure economy package's performance scores as one closed monthly payout. */
+  async function payMonthlyBonus(companyId: string, earnedMonth: string, payoutDay: string,
+    performance: { agentId: string; p: number }[]) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(earnedMonth)) throw new Error("Expected earned month YYYY-MM");
+    const [year, monthNumber] = earnedMonth.split("-").map(Number);
+    const dueDay = new Date(Date.UTC(year!, monthNumber! + 1, 1)).toISOString().slice(0, 10);
+    if (payoutDay !== dueDay) throw new Error(`Monthly bonus must be paid at M+2 on ${dueDay}`);
+    const ids = new Set(performance.map((score) => score.agentId));
+    if (ids.size !== performance.length || performance.some((score) =>
+      !Number.isFinite(score.p) || score.p < 0 || score.p > 2)) {
+      throw new Error("Invalid monthly performance scores");
+    }
+    return db.transaction(async (tx) => {
+      await lockCompany(tx, companyId);
+      const [existing] = await tx.select({ fundCoins: clipcityBonusRuns.fundCoins })
+        .from(clipcityBonusRuns).where(and(eq(clipcityBonusRuns.companyId, companyId),
+          eq(clipcityBonusRuns.month, earnedMonth))).limit(1);
+      if (existing) return { applied: false, fundCoins: existing.fundCoins,
+        grossPaidCoins: 0, taxCoins: 0, recipients: 0 };
+      const [snapshot] = await tx.select({ payrollCoins: clipcityMoneySupply.payrollCoins,
+        fundFactor: clipcityMoneySupply.fundFactor }).from(clipcityMoneySupply)
+        .where(and(eq(clipcityMoneySupply.companyId, companyId),
+          eq(clipcityMoneySupply.month, earnedMonth))).limit(1);
+      if (!snapshot) throw new Error("Missing earned-month regulator snapshot");
+      const fundCoins = Math.round(snapshot.payrollCoins * 0.15 * snapshot.fundFactor);
+      if (!Number.isSafeInteger(fundCoins) || fundCoins < 0) throw new Error("Invalid monthly bonus fund");
+      const graded = [] as { agentId: string; p: number; base: number }[];
+      for (const score of performance) {
+        const grade = await agentAndGrade(tx, companyId, score.agentId);
+        graded.push({ agentId: score.agentId, p: score.p, base: grade.monthlyCoins });
+      }
+      const weightedSum = graded.reduce((sum, score) => sum + score.base * score.p, 0);
+      const performanceSum = graded.reduce((sum, score) => sum + score.p, 0);
+      const awards = graded.map((score) => {
+        const share = weightedSum > 0 && performanceSum > 0
+          ? 0.5 * score.base * score.p / weightedSum + 0.5 * score.p / performanceSum : 0;
+        const cap = Math.round(score.base * 0.3);
+        return { agentId: score.agentId, gross: Math.min(Math.round(fundCoins * share), cap) };
+      });
+      let grossPaidCoins = 0;
+      let taxCoins = 0;
+      let recipients = 0;
+      const bank = await bankAccount(tx, companyId);
+      const payoutMonth = payoutDay.slice(0, 7);
+      for (const award of awards) {
+        const gross = Math.min(award.gross, fundCoins - grossPaidCoins);
+        if (gross <= 0) continue;
+        const wallet = await agentAccount(tx, companyId, award.agentId);
+        const tax = Math.round(gross * 0.12);
+        const base = `${companyId}:${award.agentId}:bonus:${earnedMonth}`;
+        await movement(tx, { companyId, accountId: wallet.id, kind: "bonus_pool", amountCoins: gross,
+          period: payoutMonth, sourceRef: `${base}:agent`, description: `Monthly bonus for ${earnedMonth}` });
+        await movement(tx, { companyId, accountId: bank.id, kind: "bonus_pool", amountCoins: -gross,
+          period: payoutMonth, sourceRef: `${base}:bank`, description: `Monthly bonus issued for ${earnedMonth}` });
+        await movement(tx, { companyId, accountId: wallet.id, kind: "tax", amountCoins: -tax,
+          period: payoutMonth, sourceRef: `${base}:tax-agent`, description: "Monthly bonus tax" });
+        await movement(tx, { companyId, accountId: bank.id, kind: "tax", amountCoins: tax,
+          period: payoutMonth, sourceRef: `${base}:tax-bank`, description: "Monthly bonus tax received" });
+        grossPaidCoins += gross;
+        taxCoins += tax;
+        recipients++;
+      }
+      await tx.insert(clipcityBonusRuns).values({ companyId, month: earnedMonth,
+        fundCoins, pJson: performance, paidAt: new Date(`${payoutDay}T00:00:00Z`) });
+      return { applied: true, fundCoins, grossPaidCoins, taxCoins, recipients };
+    });
+  }
+
   async function payDaily(companyId: string, agentId: string, day: string) {
     validDay(day);
     return db.transaction(async (tx) => {
@@ -311,5 +379,5 @@ export function clipcityEconomyService(db: Db) {
     });
   }
 
-  return { balance, monthlyInputs, regulateMonthly, payDaily, entryBonus, charge, shopList, shopItems, ownedItems, buy, statement };
+  return { balance, monthlyInputs, regulateMonthly, payMonthlyBonus, payDaily, entryBonus, charge, shopList, shopItems, ownedItems, buy, statement };
 }

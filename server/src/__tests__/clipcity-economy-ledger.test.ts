@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
-  agents, clipcityAccounts, clipcityLedger, clipcityMoneySupply, clipcityPayGrades, companies,
+  agents, clipcityAccounts, clipcityBonusRuns, clipcityLedger, clipcityMoneySupply, clipcityPayGrades, companies,
   clipcityItems, clipcityOwnedItems, clipcityShops,
   createDb, startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
@@ -179,6 +179,45 @@ describe("T060 FR-038 monthly regulator", () => {
     expect(dividends.filter((row) => row.amountCoins > 0).map((row) => row.amountCoins))
       .toEqual([1_875, 1_875]);
     expect(dividends.reduce((sum, row) => sum + row.amountCoins, 0)).toBe(0);
+  });
+
+  it("T060 FR-036 pays a closed 15% bonus pool at M+2 with 12% tax and idempotent ledger entries", async () => {
+    const companyId = await seedWallets(0);
+    const economy = clipcityEconomyService(db);
+    await economy.regulateMonthly(companyId, "2027-01");
+    const workers = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+    const performance = workers.map((worker) => ({ agentId: worker.id, p: 1 }));
+    await expect(economy.payMonthlyBonus(companyId, "2027-01", "2027-02-01", performance))
+      .rejects.toThrow(/M\+2/);
+    expect(await economy.payMonthlyBonus(companyId, "2027-01", "2027-03-01", performance))
+      .toMatchObject({ applied: true, fundCoins: 900, grossPaidCoins: 900,
+        taxCoins: 108, recipients: 2 });
+    expect(await economy.payMonthlyBonus(companyId, "2027-01", "2027-03-01", performance))
+      .toMatchObject({ applied: false });
+    const runs = await db.select().from(clipcityBonusRuns)
+      .where(eq(clipcityBonusRuns.companyId, companyId));
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ month: "2027-01", fundCoins: 900 });
+    const entries = await db.select().from(clipcityLedger)
+      .where(and(eq(clipcityLedger.companyId, companyId), eq(clipcityLedger.period, "2027-03")));
+    expect(entries.filter((row) => row.kind === "bonus_pool" && row.amountCoins > 0)
+      .map((row) => row.amountCoins)).toEqual([450, 450]);
+    expect(entries.filter((row) => row.kind === "tax" && row.amountCoins < 0)
+      .map((row) => row.amountCoins)).toEqual([-54, -54]);
+    expect(entries.reduce((sum, row) => sum + row.amountCoins, 0)).toBe(0);
+  });
+
+  it("T060 FR-036 caps one agent's bonus at 30% of monthly base even with all P", async () => {
+    const companyId = await seedWallets(0);
+    const [third] = await db.insert(agents).values({ companyId, name: "Worker C", role: "developer" })
+      .returning({ id: agents.id });
+    await db.insert(clipcityAccounts).values({ companyId, ownerAgentId: third!.id, kind: "agent" });
+    const economy = clipcityEconomyService(db);
+    await economy.regulateMonthly(companyId, "2027-01");
+    const workers = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+    const performance = workers.map((worker, index) => ({ agentId: worker.id, p: index === 0 ? 2 : 0 }));
+    expect(await economy.payMonthlyBonus(companyId, "2027-01", "2027-03-01", performance))
+      .toMatchObject({ fundCoins: 1_350, grossPaidCoins: 900, recipients: 1 });
   });
 });
 
