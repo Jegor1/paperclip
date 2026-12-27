@@ -2983,6 +2983,27 @@
       "when": 1797970303143,
       "tag": "0427_clipcity_ledger_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 428,
+      "version": "7",
+      "when": 1798333308133,
+      "tag": "0428_clipcity_pgvector_extension",
+      "breakpoints": true
+    },
+    {
+      "idx": 429,
+      "version": "7",
+      "when": 1798333376024,
+      "tag": "0429_new_ezekiel_stane",
+      "breakpoints": true
+    },
+    {
+      "idx": 430,
+      "version": "7",
+      "when": 1798334247553,
+      "tag": "0430_absurd_kingpin",
+      "breakpoints": true
     }
   ]
 }

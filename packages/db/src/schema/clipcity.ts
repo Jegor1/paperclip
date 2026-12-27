@@ -14,6 +14,7 @@ import {
   timestamp,
   uniqueIndex,
   uuid,
+  vector,
 } from "drizzle-orm/pg-core";
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
@@ -593,8 +594,7 @@ export const clipcityTherapySessions = pgTable("clipcity_therapy_sessions", {
   ...audit(),
 });
 
-// Embedding columns for laws and precedents land with the legal RAG task (T073):
-// the vector extension is not installed on the fork's databases yet.
+// Legal search vectors use the configured 1536-dimensional embedding model (T073).
 export const clipcityLaws = pgTable(
   "clipcity_laws",
   {
@@ -603,6 +603,7 @@ export const clipcityLaws = pgTable(
     version: integer("version").notNull(),
     title: text("title").notNull(),
     bodyEn: text("body_en").notNull(),
+    embedding: vector("embedding", { dimensions: 1536 }),
     effectiveFrom: ts("effective_from").notNull(),
     ...audit(),
   },
@@ -614,12 +615,13 @@ export const clipcityCityRules = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: companyRef(),
+    code: text("code").notNull().default("legacy"),
     version: integer("version").notNull(),
     bodyEn: text("body_en").notNull(),
     effectiveFrom: ts("effective_from").notNull(),
     ...audit(),
   },
-  (table) => [uniqueIndex("clipcity_city_rules_version_uq").on(table.companyId, table.version)],
+  (table) => [uniqueIndex("clipcity_city_rules_code_version_uq").on(table.companyId, table.code, table.version)],
 );
 
 export const clipcityPrecedents = pgTable("clipcity_precedents", {
@@ -629,6 +631,7 @@ export const clipcityPrecedents = pgTable("clipcity_precedents", {
     .notNull()
     .references(() => clipcityFines.id),
   summaryEn: text("summary_en").notNull(),
+  embedding: vector("embedding", { dimensions: 1536 }),
   finalAt: ts("final_at").notNull(),
   ...audit(),
 });
