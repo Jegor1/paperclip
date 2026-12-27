@@ -5211,6 +5211,7 @@ export async function runChildProcess(
         });
 
         const stdin = child.stdin;
+        stdin?.on("error", () => {});
         if (opts.stdin != null && stdin) {
           void spawnPersistPromise.finally(() => {
             if (child.killed || stdin.destroyed) return;
