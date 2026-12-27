@@ -10,7 +10,8 @@ import { createHeartbeatRunPreparation } from "../../services/heartbeat/run-prep
 import type { HeartbeatQueueDependencies } from "../../services/heartbeat/queue.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
-export function queueCallbacks(db: Db) {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- test helper: explicit type keeps tsc declaration-portable
+export function queueCallbacks(db: Db): any {
   const state = createHeartbeatRunState(db);
   const preparation = createHeartbeatRunPreparation(db);
   return {
