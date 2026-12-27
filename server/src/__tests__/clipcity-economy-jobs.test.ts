@@ -129,6 +129,7 @@ describe("T057 FR-041/FR-042 scheduled living charges", () => {
     } } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
     registerClipcityEconomyWork(db, coordinator, async () => { throw new Error("No historical bonus"); }, () => now);
     expect(queue).toBe(DELIVERY_QUEUES.clipcityEconomy);
+    expect(new Date(task!.nextRunAt()!).toISOString()).toBe("2027-01-04T11:30:00.000Z");
     await task!.run(new AbortController().signal);
     expect(new Date(task!.nextRunAt()!).toISOString()).toBe("2027-01-04T11:30:00.000Z");
     const movements = await db.select().from(clipcityLedger).where(eq(clipcityLedger.companyId, companyId));
