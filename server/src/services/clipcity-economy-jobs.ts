@@ -55,6 +55,10 @@ export function clipcityEconomyJobs(db: Db) {
     return { paidAgents };
   }
 
+  async function runMonthlyRegulator(companyId: string, month: string) {
+    return economy.regulateMonthly(companyId, month);
+  }
+
   async function runFood(companyId: string, slot: FoodSlot, at: Date, prices: { dailyFoodCoins: number }) {
     const day = assertScheduledAt(at, slot);
     if (!Number.isSafeInteger(prices.dailyFoodCoins) || prices.dailyFoodCoins < 0) throw new Error("Invalid food price");
@@ -139,5 +143,5 @@ export function clipcityEconomyJobs(db: Db) {
     return { createdTasks };
   }
 
-  return { runDailyPay, runFood, runRent, runDiskBills, assignWealthTasks };
+  return { runDailyPay, runMonthlyRegulator, runFood, runRent, runDiskBills, assignWealthTasks };
 }
