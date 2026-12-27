@@ -694,6 +694,17 @@ async function runReleaseRecoveryTail(
     source: recoverySource,
     retryOfRunId: run.id,
   };
+  // AGE-11875: a recovery that already failed keeps going, but with growing
+  // delay (2 min doubling, cap 30 min) instead of parking the issue.
+  let backoffDelayMs: number | undefined;
+  if (decision.kind === "queue_recovery" && decision.withBackoff) {
+    const previousAttempt = Number(run.contextSnapshot.releaseRecoveryBackoffAttempt);
+    const backoffAttempt = (Number.isFinite(previousAttempt) && previousAttempt > 0 ? Math.floor(previousAttempt) : 0) + 1;
+    backoffDelayMs = Math.min(30 * 60_000, 2 * 60_000 * 2 ** Math.min(backoffAttempt - 1, 16));
+    recoveryContextSnapshot.releaseRecoveryBackoffAttempt = backoffAttempt;
+    recoveryContextSnapshot.recoveryInstruction =
+      "Automatic recovery has already failed for this issue. Check its current state before repeating external actions, then continue the work.";
+  }
 
   const recoveryResponsibleUserId = await resolveResponsibleUserForQueuedRun(
     host,
@@ -732,8 +743,9 @@ async function runReleaseRecoveryTail(
     responsibleUserId: recoveryResponsibleUserId,
     sessionBefore,
     now: input.now,
+    ...(backoffDelayMs !== undefined ? { delayMs: backoffDelayMs } : {}),
   });
-  postCommitEffects.push({ kind: "run_queued", run: queuedRun });
+  if (backoffDelayMs === undefined) postCommitEffects.push({ kind: "run_queued", run: queuedRun });
   return {
     outcome: { kind: "queued_recovery", run: queuedRun },
     postCommitEffects,

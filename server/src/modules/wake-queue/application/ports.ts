@@ -219,6 +219,8 @@ export interface WakeQueueTransaction {
     responsibleUserId: string;
     sessionBefore: string | null;
     now: Date;
+    /** When set, the run is created as a scheduled retry due after this delay instead of queued now. */
+    delayMs?: number;
   }): Promise<RunSummary>;
 }
 

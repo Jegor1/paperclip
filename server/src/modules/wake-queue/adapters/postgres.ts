@@ -663,6 +663,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       responsibleUserId,
       sessionBefore,
       now,
+      delayMs,
     }) {
       const wakeupRequest = await tx
         .insert(agentWakeupRequests)
@@ -688,7 +689,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           agentId: recoveryAgent.id,
           invocationSource: "automation",
           triggerDetail: "system",
-          status: "queued",
+          status: delayMs ? "scheduled_retry" : "queued",
+          ...(delayMs
+            ? {
+                scheduledRetryAt: new Date(now.getTime() + delayMs),
+                scheduledRetryAttempt: Number(contextSnapshot.releaseRecoveryBackoffAttempt) || 1,
+                scheduledRetryReason: "stranded_never_stop",
+              }
+            : {}),
           wakeupRequestId: wakeupRequest.id,
           contextSnapshot,
           responsibleUserId,
@@ -703,6 +711,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .update(agentWakeupRequests)
         .set({ runId: queuedRun.id, updatedAt: now })
         .where(and(eq(agentWakeupRequests.id, wakeupRequest.id), eq(agentWakeupRequests.companyId, companyId)));
+
+      if (delayMs) return toRunSummary(queuedRun);
 
       await tx
         .update(issues)

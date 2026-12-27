@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { logger } from "../middleware/logger.js";
 import { and, eq, isNotNull, lte, sql } from "drizzle-orm";
 import {
+  activityLog,
+  agentWakeupRequests,
   agents,
   heartbeatRuns,
   issues,
@@ -11,7 +13,44 @@ import {
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { reportRunFailure } from "./run-failure-report.js";
+import { withRecoveryContext } from "./recovery/status-only-context.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
+
+
+/** AGE-11875: verify a local provider stop from the recorded pid / process group. */
+function isPidOrGroupAlive(pid: number | null | undefined, group: boolean) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(group ? -pid : pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+export function verifyLocalProviderStop(run: {
+  runtimeMode?: string | null;
+  processPid?: number | null;
+  processGroupId?: number | null;
+}): "stopped" | "alive" | "unknown" {
+  if (run.runtimeMode === "native") return "unknown";
+  const hasRecord = Boolean(run.processPid) || Boolean(run.processGroupId);
+  if (!hasRecord) return "unknown";
+  return isPidOrGroupAlive(run.processPid, false) || isPidOrGroupAlive(run.processGroupId, true)
+    ? "alive"
+    : "stopped";
+}
+
+const STOP_RECHECK_BASE_MS = 60_000;
+const STOP_RECHECK_MAX_MS = 30 * 60_000;
+const STOP_RECHECK_LIMIT = 6;
+export const STOP_VERIFIED_CONTINUATION_NOTE =
+  "The previous run ended before it could report. Check current state before repeating external actions, then continue the work.";
+
+function normalizeNameKey(value: string | null | undefined) {
+  const trimmed = value?.trim().toLowerCase();
+  return trimmed ? trimmed : null;
+}
 
 /** Only newly recorded control deadlines are eligible. Upgrades never replay ambiguous historical runs. */
 export async function reconcileAbandonedExecutionControl(
@@ -152,6 +191,26 @@ export async function reconcileAbandonedExecutionControl(
             return true;
           }
           const cause = "execution_finalization_deadline_exceeded";
+          const stopCheck = verifyLocalProviderStop(run);
+          if (stopCheck === "alive") {
+            const rechecks = Number(
+              (run.resultJson as Record<string, unknown> | null)?.executionControlRecheckCount ?? 0,
+            );
+            if (rechecks < STOP_RECHECK_LIMIT) {
+              // Not verifiable yet: look again later instead of blocking the issue.
+              const delayMs = Math.min(STOP_RECHECK_MAX_MS, STOP_RECHECK_BASE_MS * 2 ** rechecks);
+              await tx
+                .update(heartbeatRuns)
+                .set({
+                  executionControlDeadlineAt: new Date(now.getTime() + delayMs),
+                  resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ executionControlRecheckCount: rechecks + 1 })}::jsonb`,
+                  updatedAt: now,
+                })
+                .where(eq(heartbeatRuns.id, run.id));
+              return true;
+            }
+          }
+          const stopVerified = stopCheck === "stopped";
           const nextAction =
             "Inspect the failed run and verify its provider has stopped. Reconcile any uncertain external action before explicitly continuing this task.";
           if (coordinator)
@@ -229,6 +288,84 @@ export async function reconcileAbandonedExecutionControl(
             .update(issues)
             .set({ executionRunId: null, checkoutRunId: null, updatedAt: now })
             .where(eq(issues.id, task.id));
+          if (stopVerified && task.assigneeAgentId === run.agentId && ["todo", "in_progress"].includes(task.status)) {
+            // The provider is provably gone: record the evidence, keep the issue
+            // status, allow replay (no hold) and queue a continuation.
+            await tx.insert(activityLog).values({
+              companyId: run.companyId,
+              actorType: "system",
+              actorId: "execution-control",
+              action: "issue.execution_stop_verified",
+              entityType: "issue",
+              entityId: task.id,
+              runId: run.id,
+              details: {
+                runId: run.id,
+                processPid: run.processPid ?? null,
+                processGroupId: run.processGroupId ?? null,
+                providerOwnership: "verified_stopped",
+                replay: "allowed",
+              },
+            });
+            const [agent] = await tx.select().from(agents).where(eq(agents.id, run.agentId));
+            if (agent && !["paused", "terminated"].includes(String(agent.status))) {
+              const [wakeup] = await tx
+                .insert(agentWakeupRequests)
+                .values({
+                  companyId: run.companyId,
+                  agentId: agent.id,
+                  source: "automation",
+                  triggerDetail: "system",
+                  reason: "issue_continuation_needed",
+                  payload: withRecoveryContext({ issueId: task.id, retryOfRunId: run.id }, "normal_model"),
+                  status: "queued",
+                  requestedByActorType: "system",
+                  requestedByActorId: null,
+                  updatedAt: now,
+                })
+                .returning();
+              const [queued] = await tx
+                .insert(heartbeatRuns)
+                .values({
+                  companyId: run.companyId,
+                  agentId: agent.id,
+                  invocationSource: "automation",
+                  triggerDetail: "system",
+                  status: "queued",
+                  wakeupRequestId: wakeup!.id,
+                  retryOfRunId: run.id,
+                  responsibleUserId: run.responsibleUserId ?? null,
+                  contextSnapshot: withRecoveryContext(
+                    {
+                      issueId: task.id,
+                      taskId: task.id,
+                      wakeReason: "issue_continuation_needed",
+                      retryReason: "execution_stop_verified",
+                      source: "recovery.execution_stop_verified",
+                      retryOfRunId: run.id,
+                      recoveryInstruction: STOP_VERIFIED_CONTINUATION_NOTE,
+                    },
+                    "normal_model",
+                  ),
+                  updatedAt: now,
+                })
+                .returning();
+              await tx
+                .update(agentWakeupRequests)
+                .set({ runId: queued!.id, updatedAt: now })
+                .where(eq(agentWakeupRequests.id, wakeup!.id));
+              await tx
+                .update(issues)
+                .set({
+                  executionRunId: queued!.id,
+                  executionAgentNameKey: normalizeNameKey(agent.name),
+                  executionLockedAt: now,
+                  updatedAt: now,
+                })
+                .where(eq(issues.id, task.id));
+            }
+            return true;
+          }
           await issueRecoveryActionService(
             tx as unknown as Db,
           ).upsertSourceScoped({

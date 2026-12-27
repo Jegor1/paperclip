@@ -245,7 +245,7 @@ export type ReleaseRecoveryDecision =
   | { kind: "blocked_recovery_in_place" }
   | { kind: "blocked"; notice: ReleaseRecoveryBlockedNoticeKind }
   | { kind: "queue_review_participant_recovery" }
-  | { kind: "queue_recovery" };
+  | { kind: "queue_recovery"; withBackoff?: true };
 
 export type ImmediateRecoveryContextLabels = {
   retryReason: "assignment_recovery" | "issue_continuation_needed";
@@ -407,13 +407,14 @@ export function decideReleaseRecovery(facts: ReleaseRecoveryFacts): ReleaseRecov
   if (shared.suppressedByPauseHold) return { kind: "released" };
   if (shared.isStrandedRecoveryOrigin) return { kind: "blocked_recovery_in_place" };
 
+  // AGE-11875: only a workspace/configuration failure, or an agent that cannot
+  // be invoked at all, may park the issue. A recovery that already failed once
+  // (or whose source asks for explicit recovery) keeps going with backoff.
   const shouldBlockImmediately =
-    immediate.sourceRequiresExplicitRecovery === true ||
     !shared.recoveryAgentInvokable ||
     !shared.recoveryAgentPresent ||
     immediate.isWorkspaceValidationFailedRun ||
-    immediate.isConfigurationIncompleteFailedRun ||
-    immediate.automaticRecoveryAlreadyFailed;
+    immediate.isConfigurationIncompleteFailedRun;
   if (shouldBlockImmediately) {
     const notice: ReleaseRecoveryBlockedNoticeKind = immediate.isWorkspaceValidationFailedRun
       ? "workspace_validation"
@@ -421,6 +422,10 @@ export function decideReleaseRecovery(facts: ReleaseRecoveryFacts): ReleaseRecov
         ? "configuration_incomplete"
         : "immediate_execution_path";
     return { kind: "blocked", notice };
+  }
+
+  if (immediate.sourceRequiresExplicitRecovery === true || immediate.automaticRecoveryAlreadyFailed) {
+    return { kind: "queue_recovery", withBackoff: true };
   }
 
   return { kind: "queue_recovery" };
