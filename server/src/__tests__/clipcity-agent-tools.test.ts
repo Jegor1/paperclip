@@ -49,7 +49,9 @@ describe("FR-041/FR-043 agent shopping tools", () => {
 
   it("FR-043 scopes every shop lookup to the authenticated company and agent", async () => {
     const binding = { db, companyId, agentId };
-    expect(await callClipcityAgentTool(binding, "shop_list", {})).toEqual([expect.objectContaining({ id: shopId })]);
+    expect(await callClipcityAgentTool(binding, "shop_list", {})).toEqual([
+      expect.objectContaining({ id: shopId, sells: ["Chair"] }),
+    ]);
     expect(await callClipcityAgentTool(binding, "shop_items", { shopId })).toEqual([expect.objectContaining({ id: itemId })]);
     await expect(callClipcityAgentTool(binding, "shop_items", { shopId: foreignShopId })).rejects.toThrow();
     await expect(callClipcityAgentTool({ ...binding, companyId: foreignCompanyId }, "shop_list", {})).rejects.toThrow();
