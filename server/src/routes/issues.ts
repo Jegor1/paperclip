@@ -379,6 +379,9 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../services/issue-queued-comment-queue.js";
 
+// Agent id of the "Sbloccatore" agent; override with PAPERCLIP_UNBLOCKER_AGENT_ID.
+const DEFAULT_UNBLOCKER_AGENT_ID = "bbb4ae45-26b6-48d2-ad9c-51cc096e0f45";
+
 const MAX_ISSUE_COMMENT_LIMIT = 500;
 const updateIssueRouteSchema = updateIssueSchema.extend({
   interrupt: z.boolean().optional(),
@@ -7125,8 +7128,12 @@ export function issueRoutes(
       ) {
         return true;
       }
-      const actorAgent = await agentsSvc.getById(actorAgentId);
-      if (actorAgent?.companyId === issue.companyId && actorAgent.name === "Sbloccatore") return true;
+      // Identify the unblocker by its stable agent id, never by its (non-unique) display name.
+      const unblockerAgentId = process.env.PAPERCLIP_UNBLOCKER_AGENT_ID?.trim() || DEFAULT_UNBLOCKER_AGENT_ID;
+      if (actorAgentId === unblockerAgentId) {
+        const actorAgent = await agentsSvc.getById(actorAgentId);
+        if (actorAgent?.companyId === issue.companyId) return true;
+      }
     }
     if (input.source === "issue_update" && issue.assigneeUserId == null &&
         input.reassignmentTargetAgentId && input.reassignmentTargetAgentId !== issue.assigneeAgentId) {
