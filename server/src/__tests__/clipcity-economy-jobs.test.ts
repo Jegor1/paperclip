@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, clipcityLedger, clipcityPayGrades, companies, createDb,
+import { agents, clipcityBuildingStates, clipcityCities, clipcityLedger, clipcityObjects, clipcityPayGrades, companies, createDb, issues,
   startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { clipcityEconomyService } from "../services/clipcity-economy.js";
 import { CHARGE_SCHEDULES, clipcityEconomyJobs } from "../services/clipcity-economy-jobs.js";
@@ -61,5 +61,32 @@ describe("T057 FR-041/FR-042 scheduled living charges", () => {
     expect(lines.filter((line) => ["food", "rent"].includes(line.kind)).every((line) =>
       line.merchant && line.displayDescription.includes("Card purchase")
       && line.agentMessage.toLowerCase().includes("you bought") && line.agentMessage.includes("card"))).toBe(true);
+  });
+
+  it("T058 FR-043 charges disk bills only when per-agent disk bytes are present", async () => {
+    const [city] = await db.insert(clipcityCities).values({ companyId, seed: "bill", gridCols: 20, gridRows: 20 }).returning();
+    const [office] = await db.insert(clipcityObjects).values({ companyId, cityId: city!.id, kind: "office",
+      entityType: "agent", entityId: agentId, zone: "offices", anchorCol: 2, anchorRow: 2,
+      width: 1, depth: 1, spriteKey: "office" }).returning();
+    await db.insert(clipcityBuildingStates).values({ companyId, objectId: office!.id, stateVersion: 1,
+      activity: "idle", diskBytes: null, computedAt: new Date("2027-01-01T00:00:00Z") });
+    const jobs = clipcityEconomyJobs(db);
+    expect(await jobs.runDiskBills(companyId, "2027-01", { coinsPerGiB: 28 })).toMatchObject({ chargedAgents: 0 });
+    await db.update(clipcityBuildingStates).set({ diskBytes: 2 * 1024 ** 3 }).where(eq(clipcityBuildingStates.objectId, office!.id));
+    expect(await jobs.runDiskBills(companyId, "2027-01", { coinsPerGiB: 28 })).toMatchObject({ chargedAgents: 1 });
+    expect(await jobs.runDiskBills(companyId, "2027-01", { coinsPerGiB: 28 })).toMatchObject({ chargedAgents: 0 });
+    const bills = await db.select().from(clipcityLedger).where(and(eq(clipcityLedger.companyId, companyId), eq(clipcityLedger.kind, "bill")));
+    expect(bills.filter((bill) => bill.amountCoins < 0)).toEqual([expect.objectContaining({ amountCoins: -56 })]);
+  });
+
+  it("T058 FR-043 assigns one wealth-management task only to an idle agent without open work", async () => {
+    const jobs = clipcityEconomyJobs(db);
+    expect(await jobs.assignWealthTasks(companyId, "2027-01-02")).toMatchObject({ createdTasks: 1 });
+    expect(await jobs.assignWealthTasks(companyId, "2027-01-02")).toMatchObject({ createdTasks: 0 });
+    const tasks = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId)));
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ title: "gestione del patrimonio", status: "todo", originKind: "clipcity_wealth" });
+    expect(tasks[0]?.description).toContain("shop_list");
+    expect(tasks[0]?.description).toContain("## Verifica");
   });
 });
