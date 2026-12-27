@@ -1,6 +1,7 @@
 import { Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { badRequest } from "../errors.js";
+import { clipcityDetailService, isUuid } from "../services/clipcity-detail.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { clipcityStateService, subscribeStateDiffs } from "../services/clipcity-state.js";
 import { MAX_TILE_SIZE, TILE_SIZE, clipcityService, type ClipcityServiceOptions } from "../services/clipcity.js";
@@ -33,6 +34,20 @@ export function clipcityRoutes(db: Db, options: ClipcityServiceOptions = {}) {
     const size = tileIndex(req.query.size, "size", TILE_SIZE);
     if (size < 1 || size > MAX_TILE_SIZE) throw badRequest(`size must be between 1 and ${MAX_TILE_SIZE}`);
     res.json(await service.getTile(req.params.companyId as string, col, row, size));
+  });
+  const detail = clipcityDetailService(db);
+  const uuidParam = (value: unknown, name: string) => {
+    if (typeof value !== "string" || !isUuid(value)) throw badRequest(`Invalid ${name}`);
+    return value;
+  };
+  router.get(`${BASE}/interiors/:objectId`, async (req, res) => {
+    res.json(await detail.interior(req.params.companyId as string, uuidParam(req.params.objectId, "objectId")));
+  });
+  router.get(`${BASE}/projects/:projectId/tree`, async (req, res) => {
+    res.json(await detail.projectTree(req.params.companyId as string, uuidParam(req.params.projectId, "projectId")));
+  });
+  router.get(`${BASE}/tasks/:issueId/detail`, async (req, res) => {
+    res.json(await detail.taskDetail(req.params.companyId as string, uuidParam(req.params.issueId, "issueId")));
   });
   router.get(`${BASE}/state`, async (req, res) => {
     const raw = req.query.since;
