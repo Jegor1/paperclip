@@ -5436,6 +5436,8 @@ export function createToolGatewayService(
         resolve();
       });
     });
+    // The MCP child may exit early; an unhandled stdin EPIPE would crash the server.
+    child.stdin.on("error", () => {});
     const request = (method: string, params: Record<string, unknown>) => {
       const id = nextId;
       nextId += 1;
