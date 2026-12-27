@@ -123,10 +123,19 @@ describe.skipIf(!support.supported)("queue: work never stops", () => {
       for (const { run } of queued) expect(rows.find((r) => r.id === run.id)).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked" });
     });
 
-    it("(c) lets a backlogged agent run up to 3 concurrent runs while the instance is idle", async () => {
+    it("(c) never raises the cap of a non-cloud adapter (pinned bindings, local engine seats)", async () => {
       const { agent } = await saturatedAgent(12, "todo");
       const deps = queueCallbacks(db);
       deps.getAgent.mockResolvedValue(agent);
+      await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id);
+      const running = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.status, "running")));
+      expect(running.length).toBeLessThanOrEqual(1);
+    });
+
+    it("(c) lets a backlogged agent run up to 3 concurrent runs while the instance is idle", async () => {
+      const { agent } = await saturatedAgent(12, "todo");
+      const deps = queueCallbacks(db);
+      deps.getAgent.mockResolvedValue({ ...agent, adapterType: "claude_local" });
       await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id);
       const running = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.status, "running")));
       expect(running.length).toBeGreaterThan(1);

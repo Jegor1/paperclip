@@ -29,6 +29,8 @@ export async function resolveInvokableRoutineAssignee(
 
   const assignee = byId.get(input.assigneeAgentId);
   if (invokable(assignee)) return { agentId: input.assigneeAgentId, fallbackFrom: null, fallbackKind: null };
+  // A paused assignee is a deliberate decision: its routines stay paused with it.
+  if (assignee?.status === "paused") return { agentId: input.assigneeAgentId, fallbackFrom: null, fallbackKind: null };
 
   const seen = new Set<string>([input.assigneeAgentId]);
   let cursor = assignee?.reportsTo ? byId.get(assignee.reportsTo) : undefined;

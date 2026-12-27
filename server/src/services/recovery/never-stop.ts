@@ -15,7 +15,12 @@ export function neverStopBackoffMs(attempt: number): number {
 }
 
 export function shouldWakeManagerForNeverStop(attempt: number): boolean {
-  return attempt >= NEVER_STOP_MANAGER_WAKE_AFTER_ATTEMPTS;
+  // At the threshold, then only at doubling attempts (3, 6, 12, 24…): a stuck
+  // issue keeps its manager informed without a run on every retry.
+  if (attempt < NEVER_STOP_MANAGER_WAKE_AFTER_ATTEMPTS) return false;
+  let mark = NEVER_STOP_MANAGER_WAKE_AFTER_ATTEMPTS;
+  while (mark < attempt) mark *= 2;
+  return mark === attempt;
 }
 
 export const NEVER_STOP_CONTINUATION_INSTRUCTION =

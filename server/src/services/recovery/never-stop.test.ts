@@ -10,7 +10,8 @@ describe("never-stop recovery backoff (AGE-11875)", () => {
     expect(neverStopBackoffMs(0)).toBe(120_000);
     expect(neverStopBackoffMs(Number.NaN)).toBe(120_000);
   });
-  it("wakes the manager from the 3rd attempt on", () => {
-    expect([1, 2, 3, 4].map(shouldWakeManagerForNeverStop)).toEqual([false, false, true, true]);
+  it("wakes the manager at the 3rd attempt, then only at doubling attempts", () => {
+    expect([1, 2, 3, 4, 5, 6, 7, 12, 13, 24].map(shouldWakeManagerForNeverStop))
+      .toEqual([false, false, true, false, false, true, false, true, false, true]);
   });
 });

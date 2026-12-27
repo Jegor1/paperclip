@@ -58,9 +58,20 @@ describe.skipIf(!support.supported)("routines never lose a firing", () => {
     expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, bad.routine.id))).toHaveLength(1);
   });
 
-  it("a paused assignee hands the firing to its manager", async () => {
+  it("a paused assignee keeps its routine paused: no hand-over", async () => {
     const f = await fixture([{ key: "boss" }, { key: "worker", status: "paused", reportsTo: "boss" }]);
     const { routine } = await routineWithSchedule(f, "worker");
+    await f.svc.tickScheduledTriggers(new Date());
+    const handed = (await db.select().from(issues).where(eq(issues.originId, routine.id)))
+      .filter((issue) => issue.assigneeAgentId === f.ids.get("boss"));
+    expect(handed).toHaveLength(0);
+    expect(f.wakeups).not.toContain(f.ids.get("boss"));
+  });
+
+  it("a terminated assignee hands the firing to its manager", async () => {
+    const f = await fixture([{ key: "boss" }, { key: "worker", reportsTo: "boss" }]);
+    const { routine } = await routineWithSchedule(f, "worker");
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.ids.get("worker")!));
     expect((await f.svc.tickScheduledTriggers(new Date())).triggered).toBe(1);
     const [issue] = await db.select().from(issues).where(eq(issues.originId, routine.id));
     expect(issue.assigneeAgentId).toBe(f.ids.get("boss"));
@@ -68,8 +79,9 @@ describe.skipIf(!support.supported)("routines never lose a firing", () => {
   });
 
   it("without an invokable manager the firing goes to the company CEO", async () => {
-    const f = await fixture([{ key: "ceo", role: "ceo", name: "Direzione" }, { key: "worker", status: "paused" }]);
+    const f = await fixture([{ key: "ceo", role: "ceo", name: "Direzione" }, { key: "worker" }]);
     const { routine } = await routineWithSchedule(f, "worker");
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.ids.get("worker")!));
     expect((await f.svc.tickScheduledTriggers(new Date())).triggered).toBe(1);
     const [issue] = await db.select().from(issues).where(eq(issues.originId, routine.id));
     expect(issue.assigneeAgentId).toBe(f.ids.get("ceo"));

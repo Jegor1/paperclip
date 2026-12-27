@@ -1,4 +1,4 @@
-import { reconcileParentsOfCompletedChildren } from "./services/children-completed-reconciler.js";
+import { CHILDREN_COMPLETED_RECONCILER_INTERVAL_MS, reconcileParentsOfCompletedChildren } from "./services/children-completed-reconciler.js";
 import { createIndependentTicker, runStepsIsolated } from "./services/independent-ticker.js";
 import { sharedHumanRequestService } from "./services/shared-human-requests.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
@@ -1217,6 +1217,7 @@ async function startServerWithDatabaseTeardown(
       await Promise.allSettled([...heartbeatSchedulerInFlight]);
     }
   };
+  let lastChildrenCompletedSweepAt = 0;
   const executionControlSweepsInFlight = new Set<string>();
   const executionControlSweeps = [
     ["finalization", () => reconcileAbandonedExecutionControl(db)],
@@ -1226,7 +1227,11 @@ async function startServerWithDatabaseTeardown(
     ["automatic_disposition", () => settleUnrecoverableExecutions(db)],
     ["local_ai_login_cleanup", () => localAiLoginService(db).reapExpired()],
     // AGE-11875: a parent whose children are all closed is always woken, even if the route-side wake was lost.
-    ["children_completed", () => heartbeat ? reconcileParentsOfCompletedChildren(db, { issues: issueService(db), enqueueWakeup: heartbeat.wakeup as never }) : undefined],
+    ["children_completed", () => {
+      if (!heartbeat || Date.now() - lastChildrenCompletedSweepAt < CHILDREN_COMPLETED_RECONCILER_INTERVAL_MS) return undefined;
+      lastChildrenCompletedSweepAt = Date.now();
+      return reconcileParentsOfCompletedChildren(db, { issues: issueService(db), enqueueWakeup: heartbeat.wakeup as never });
+    }],
   ] as const;
   const sweepExecutionControl = () => {
     if (isIdleTaskDrainActive() || heartbeatSchedulerStopped || isWarmStandby()) return;

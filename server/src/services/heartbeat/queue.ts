@@ -2097,12 +2097,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   // Backlogged agents may use extra slots while the instance has spare capacity.
+  const ADAPTIVE_CAP_ADAPTERS = new Set(["claude_local", "codex_local"]);
   async function readEffectiveMaxConcurrentRuns(
     agentId: string,
     policyMax: number,
     cutoff: Date | null,
+    adapterType?: string | null,
   ) {
     if (policyMax >= ADAPTIVE_MAX_CONCURRENT_RUNS) return policyMax;
+    // Only cloud CLI adapters may borrow extra slots: pinned bindings (Dot,
+    // runner) and the local engine's fixed seats must never be raised.
+    if (!adapterType || !ADAPTIVE_CAP_ADAPTERS.has(adapterType)) return policyMax;
     const [{ count }] = await db
       .select({ count: sql<number>`count(*)::int` })
       .from(heartbeatRuns)
@@ -2197,7 +2202,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const runningCount = await countRunningRunsForAgent(agentId);
       const availableSlots = Math.max(
         0,
-        Math.min(maxClaims, (await readEffectiveMaxConcurrentRuns(agentId, policy.maxConcurrentRuns, cutoff)) - runningCount),
+        Math.min(maxClaims, (await readEffectiveMaxConcurrentRuns(agentId, policy.maxConcurrentRuns, cutoff, agent.adapterType)) - runningCount),
       );
       if (availableSlots <= 0) return [];
 
