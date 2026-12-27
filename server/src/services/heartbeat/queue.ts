@@ -1,4 +1,5 @@
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { deferWakeBehindExecutionOwner, EXECUTION_OWNER_BLOCKER_CAUSE, promoteAllWakesDeferredBehindExecutionOwner } from "./execution-owner-wakes.js";
 import { repairWakesOfTerminalRuns } from "./terminal-run-wake-settlement.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
@@ -1808,6 +1809,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   async function resumeQueuedRuns() {
     if ((await getSchedulingSuppression()).suppressed) return;
     await repairTerminalRunWakesThrottled();
+    // Wakes deferred behind an environment-lease owner resume once it is gone,
+    // whichever path released the lease (run end, orphan or cleanup sweep).
+    await promoteAllWakesDeferredBehindExecutionOwner(db, {
+      getExecutionBlocker,
+      releaseRun: (run) => releaseIssueExecutionAndPromote(run as Pick<HeartbeatRun, "id" | "companyId">, { suppressImmediateRecovery: true }),
+    }).catch((err) => {
+      logger.warn({ err }, "failed to promote wakes deferred behind an execution owner");
+    });
     await resumeExecutionWaitComments();
     const cutoff = await getWorktreeExecutionCutoff();
     const pendingInterrupts = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
@@ -3367,6 +3376,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 requestedByActorType: opts.requestedByActorType ?? null,
                 requestedByActorId: opts.requestedByActorId ?? null,
                 idempotencyKey: opts.idempotencyKey ?? null,
+              });
+            } else if (executionBlocker.cause === EXECUTION_OWNER_BLOCKER_CAUSE) {
+              // The owner (process or environment lease) is still shutting down:
+              // the wake is still due, so keep it deferred and let the release
+              // promote it instead of storing it as terminal `skipped`.
+              await deferWakeBehindExecutionOwner(tx as unknown as Db, {
+                issueId: issue.id, condition, coalesce: coalesceExecutionWait,
+                blockerCause: EXECUTION_OWNER_BLOCKER_CAUSE,
+                request: {
+                  ...durableReceiptFields,
+                  companyId: agent.companyId, agentId, source, triggerDetail, reason,
+                  payload: { ...(payload ?? {}), [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot },
+                  requestedByActorType: opts.requestedByActorType ?? null,
+                  requestedByActorId: opts.requestedByActorId ?? null,
+                  idempotencyKey: opts.idempotencyKey ?? null,
+                },
               });
             } else {
               await recordExecutionWait(tx as unknown as Db, {

@@ -5,12 +5,12 @@ import { eq } from "drizzle-orm";
 import { vi } from "vitest";
 import { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import type { createWakeQueue } from "../../modules/wake-queue/index.js";
-import { createHeartbeatRunState } from "./run-state.js";
-import { createHeartbeatRunPreparation } from "./run-preparation.js";
-import type { HeartbeatQueueDependencies } from "./queue.js";
+import { createHeartbeatRunState } from "../../services/heartbeat/run-state.js";
+import { createHeartbeatRunPreparation } from "../../services/heartbeat/run-preparation.js";
+import type { HeartbeatQueueDependencies } from "../../services/heartbeat/queue.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
-export function queueCallbacks(db: Db) {
+export function queueCallbacks(db: Db): any {
   const state = createHeartbeatRunState(db);
   const preparation = createHeartbeatRunPreparation(db);
   return {

@@ -1,10 +1,11 @@
 import type { Db } from "@paperclipai/db";
+import { randomUUID } from "node:crypto";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueue } from "./queue.js";
-import { queueCallbacks } from "./queue-test-support.js";
+import { queueCallbacks } from "../../__tests__/helpers/queue-callbacks.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 if (!support.supported) console.warn(`Skipping queue flow tests: ${support.reason}`);
@@ -37,6 +38,19 @@ describe.skipIf(!support.supported)("queue: work never stops", () => {
       await createHeartbeatQueue(db, queueCallbacks(db)).resumeQueuedRuns();
       const [after] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
       expect(after.status).toBe("failed");
+    });
+  });
+
+  describe("Q2 wakes deferred behind an environment lease", () => {
+    it("the periodic sweep promotes them once no execution owner is left", async () => {
+      const { co, agent } = await company();
+      const [issue] = await db.insert(issues).values({ companyId: co.id, title: "T", status: "todo", assigneeAgentId: agent.id }).returning();
+      const [oldRun] = await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: co.id, agentId: agent.id, invocationSource: "timer", status: "succeeded", contextSnapshot: { issueId: issue.id } }).returning();
+      await db.insert(agentWakeupRequests).values({ companyId: co.id, agentId: agent.id, source: "timer", reason: "heartbeat_timer", status: "deferred_issue_execution",
+        payload: { issueId: issue.id, executionWait: { blockerCause: "execution_owner_active" } } });
+      const deps = queueCallbacks(db);
+      await createHeartbeatQueue(db, deps).resumeQueuedRuns();
+      expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: oldRun.id }), expect.anything());
     });
   });
 });
