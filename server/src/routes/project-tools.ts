@@ -10,12 +10,14 @@ import { mcpStructuredContent } from "./mcp-structured-content.js";
 import { clipcityLawRole, clipcityLawSearch, seedClipcityLegalCorpus } from "../services/clipcity-law-repository.js";
 import { createClipcityLegalEmbedder } from "../services/clipcity-law-embedding.js";
 import { lawSearchToolDefinitions, runLawSearchTool } from "../services/clipcity-law-mcp.js";
+import { settleClipcityLawSearch } from "../services/clipcity-law-payment.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
 export function projectToolRoutes(db: Db, options: { embedLegal?: (text: string) => Promise<number[]> } = {}) {
   const router = Router();
   const embedLegal = options.embedLegal ?? createClipcityLegalEmbedder();
   const searchLaw = clipcityLawSearch(db, embedLegal);
+  const settleLawSearch = settleClipcityLawSearch(db);
   router.post("/mcp/project-tools", async (req, res) => {
     const toolName = req.body?.params?.name;
     const cityTools = clipcityAgentToolDefinitions();
@@ -43,9 +45,11 @@ export function projectToolRoutes(db: Db, options: { embedLegal?: (text: string)
       if (params.name === "law_search") {
         const result = await runLawSearchTool({
           role, companyId: context.run.companyId, agentId: context.run.agentId,
+          requesterAgentId: context.issue.createdByAgentId,
           args: params.arguments ?? {},
           seed: (companyId) => seedClipcityLegalCorpus(db, companyId, embedLegal),
           search: searchLaw,
+          settle: settleLawSearch,
         });
         return send({ content: [{ type: "text", text: JSON.stringify(result) }], ...mcpStructuredContent(result) });
       }
