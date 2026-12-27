@@ -32,6 +32,7 @@ type EmbeddedPostgresCtor = new (opts: {
   password: string;
   port: number;
   persistent: boolean;
+  createPostgresUser?: boolean;
   initdbFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
@@ -142,6 +143,9 @@ async function createEmbeddedPostgresTestInstanceAt(dataDir: string) {
     password: EMBEDDED_POSTGRES_PASSWORD,
     port,
     persistent: true,
+    // The test runner container starts as root; initdb runs as postgres, so its
+    // temporary data directory must be handed to that user before initdb.
+    createPostgresUser: process.getuid?.() === 0,
     initdbFlags: EMBEDDED_POSTGRES_INITDB_FLAGS,
     onLog: (message) => logBuffer.append(message),
     onError: (message) => logBuffer.append(message),
