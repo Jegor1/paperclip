@@ -76,16 +76,14 @@ export function registerClipcityEconomyWork(db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, read: VerifiedPerformanceReader,
   now: () => Date = () => new Date()) {
   const jobs = clipcityEconomyJobs(db);
-  let configured = false;
   return coordinator.register(DELIVERY_QUEUES.clipcityEconomy, {
     retryMs: 60_000,
     hasPending: async () => false,
-    nextRunAt: () => configured ? Math.min(...(Object.keys(SCHEDULE) as Job[])
-      .map((job) => nextRomeJob(job, now())?.getTime() ?? Number.POSITIVE_INFINITY)) : null,
+    nextRunAt: () => Math.min(...(Object.keys(SCHEDULE) as Job[])
+      .map((job) => nextRomeJob(job, now())?.getTime() ?? Number.POSITIVE_INFINITY)),
     run: async (signal) => {
       const companies = await db.selectDistinct({ companyId: clipcityPayGrades.companyId }).from(clipcityPayGrades);
-      configured = companies.length > 0;
-      if (!configured) return;
+      if (!companies.length) return;
       const at = now();
       const clock = local(at);
       const day = `${clock.year}-${String(clock.month).padStart(2, "0")}-${String(clock.day).padStart(2, "0")}`;

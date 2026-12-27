@@ -10,7 +10,7 @@ const registry = <T extends z.ZodType>(entries: T, key: string, value: unknown):
   if (!rows.success) throw new Error(`Incomplete or truncated verified performance ${key}`);
   return rows.data as z.infer<T>[];
 };
-const runEvidence = row.extend({ runId: z.string().uuid(), issueId: z.string().uuid(), agentId: z.string().uuid() });
+const runEvidence = row.extend({ runId: z.string().uuid(), issueId: z.string().uuid().nullable().optional(), agentId: z.string().uuid() });
 const verdictEvidence = row.extend({ id: z.string(), giroId: z.string().uuid(), agentId: z.string().uuid(),
   valutazione: z.enum(["OK", "KO"]), ts: z.string() });
 const pointEvidence = row.extend({ id: z.string(), eventoId: z.string(), agentId: z.string().uuid(),
@@ -36,7 +36,7 @@ export async function verifiedPerformanceScores(db: Db, companyId: string, earne
   const payout = new Date(`${payoutDay}T00:00:00Z`);
   if (Number.isNaN(payout.getTime()) || payout.getTime() < end.getTime()) throw new Error("Invalid bonus payout day");
   const heldBy = new Date(payout.getTime() - 30 * 24 * 60 * 60 * 1000);
-  const limit = 1000;
+  const limit = 20_000;
   const period = { da: start.toISOString(), a: end.toISOString(), limite };
   const giri = registry(runEvidence, "giri", await read(companyId, "registro", period));
   const valutazioni = registry(verdictEvidence, "valutazioni", await read(companyId, "valutazioni",
@@ -58,7 +58,8 @@ export async function verifiedPerformanceScores(db: Db, companyId: string, earne
     runId: issueComments.createdByRunId, body: issueComments.body }).from(issueComments)
     .where(and(eq(issueComments.companyId, companyId), inArray(issueComments.issueId, ids),
       isNull(issueComments.deletedAt))) : [];
-  const backedRuns = new Set(giri.map((giro) => `${giro.runId}:${giro.issueId}:${giro.agentId}`));
+  const backedRuns = new Set(giri.filter((giro) => giro.issueId)
+    .map((giro) => `${giro.runId}:${giro.issueId}:${giro.agentId}`));
   const provenRuns = new Set(realRuns.filter((run) => backedRuns.has(`${run.id}:${run.issueId}:${run.agentId}`))
     .filter((run) => proofComments.some((comment) => comment.issueId === run.issueId
       && comment.runId === run.id && /^PROVA \d+:/m.test(comment.body)))
@@ -68,7 +69,7 @@ export async function verifiedPerformanceScores(db: Db, companyId: string, earne
   const eligibleRuns = new Map<string, string[]>();
   for (const task of eligible) eligibleRuns.set(task.id,
     realRuns.filter((run) => run.issueId === task.id && run.agentId === task.agentId
-      && backedRuns.has(`${run.id}:${run.issueId}:${run.agentId}`)).map((run) => run.id));
+      && provenRuns.has(`${run.issueId}:${run.agentId}:${run.id}`)).map((run) => run.id));
 
   const counts = new Map<string, number>();
   const quality = new Map<string, number>();
