@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
-  agents, clipcityAccounts, clipcityLedger, clipcityPayGrades, companies,
+  agents, clipcityAccounts, clipcityLedger, clipcityMoneySupply, clipcityPayGrades, companies,
   clipcityItems, clipcityOwnedItems, clipcityShops,
   createDb, startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
@@ -110,6 +110,75 @@ describe("T056/T060 FR-034, FR-035, FR-038 economy ledger and salary", () => {
     expect(await economy.monthlyInputs(otherCompanyId)).toEqual({
       moneySupplyCoins: 2_500, monthlyPayrollCoins: 3_000,
     });
+  });
+});
+
+describe("T060 FR-038 monthly regulator", () => {
+  let database: EmbeddedPostgresTestDatabase;
+  let db: ReturnType<typeof createDb>;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-city-regulator-");
+    db = createDb(database.connectionString);
+  }, 90_000);
+
+  afterAll(async () => { await database?.cleanup(); }, 30_000);
+
+  async function seedWallets(coins: number) {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Regulator city", issuePrefix: `R${companyId.slice(0, 5)}` });
+    await db.insert(clipcityPayGrades).values({ companyId, role: "developer", class: "specialist",
+      ralEur: 36_000, monthlyCoins: 3_000 });
+    const workers = await db.insert(agents).values([
+      { companyId, name: "Worker A", role: "developer" },
+      { companyId, name: "Worker B", role: "developer" },
+    ]).returning({ id: agents.id });
+    const wallets = await db.insert(clipcityAccounts).values(workers.map((worker) => ({
+      companyId, ownerAgentId: worker.id, kind: "agent",
+    }))).returning({ id: clipcityAccounts.id });
+    const [bank] = await db.insert(clipcityAccounts).values({ companyId, kind: "bank" })
+      .returning({ id: clipcityAccounts.id });
+    await db.insert(clipcityLedger).values([
+      ...wallets.map((wallet, index) => ({ companyId, accountId: wallet.id, kind: "entry_bonus",
+        amountCoins: coins, period: "2027-01", sourceRef: `${companyId}:seed:${index}`,
+        description: "Opening balance" })),
+      { companyId, accountId: bank!.id, kind: "entry_bonus", amountCoins: -2 * coins,
+        period: "2027-01", sourceRef: `${companyId}:seed:bank`, description: "Opening balance issued" },
+    ]);
+    return companyId;
+  }
+
+  it("T060 FR-038 stores one monthly snapshot and caps the wealth tax at 10% above two salaries", async () => {
+    const companyId = await seedWallets(14_000);
+    const economy = clipcityEconomyService(db);
+    const first = await economy.regulateMonthly(companyId, "2027-01");
+    expect(first).toMatchObject({ applied: true, moneySupplyCoins: 28_000,
+      monthlyPayrollCoins: 6_000, fundFactor: 0.3, dividendCoins: 0, taxedCoins: 888 });
+    expect(first.wealthTaxRate).toBeCloseTo(1 / 18);
+    expect(await economy.regulateMonthly(companyId, "2027-01")).toMatchObject({ applied: false });
+    expect(await economy.regulateMonthly(companyId, "2027-02")).toMatchObject({
+      applied: true, wealthTaxRate: 0.1, taxedCoins: 1_512,
+    });
+    const snapshots = await db.select().from(clipcityMoneySupply)
+      .where(eq(clipcityMoneySupply.companyId, companyId));
+    expect(snapshots).toHaveLength(2);
+    const taxes = await db.select().from(clipcityLedger)
+      .where(and(eq(clipcityLedger.companyId, companyId), eq(clipcityLedger.kind, "wealth_tax")));
+    expect(taxes.reduce((sum, row) => sum + row.amountCoins, 0)).toBe(0);
+    expect(taxes.filter((row) => row.amountCoins < 0)).toHaveLength(4);
+  });
+
+  it("T060 FR-038 issues an equal dividend below 0.6 of the three-payroll target", async () => {
+    const companyId = await seedWallets(1_500);
+    const result = await clipcityEconomyService(db).regulateMonthly(companyId, "2027-01");
+    expect(result).toMatchObject({ applied: true, moneySupplyCoins: 3_000,
+      monthlyPayrollCoins: 6_000, wealthTaxRate: 0, fundFactor: 1,
+      dividendCoins: 1_875, paidDividends: 2 });
+    const dividends = await db.select().from(clipcityLedger)
+      .where(and(eq(clipcityLedger.companyId, companyId), eq(clipcityLedger.kind, "dividend")));
+    expect(dividends.filter((row) => row.amountCoins > 0).map((row) => row.amountCoins))
+      .toEqual([1_875, 1_875]);
+    expect(dividends.reduce((sum, row) => sum + row.amountCoins, 0)).toBe(0);
   });
 });
 
