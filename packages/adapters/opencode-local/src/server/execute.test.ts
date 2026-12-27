@@ -509,3 +509,81 @@ describe("ensureRemoteOpenCodeModelConfiguredAndAvailable — probe is non-fatal
     ).rejects.toThrow("Configured OpenCode model is unavailable on the remote execution target");
   });
 });
+
+describe("OpenCode local network sandbox (AGE-11311)", () => {
+  let configHome: string;
+  let commandPath: string;
+
+  beforeEach(async () => {
+    configHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-netns-test-config-"));
+    vi.stubEnv("XDG_CONFIG_HOME", configHome);
+    commandPath = path.join(configHome, "fake-opencode-netns");
+    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await fs.rm(configHome, { recursive: true, force: true });
+  });
+
+  async function runWithNetworkConfig(networkConfig: Record<string, unknown>) {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://paperclip.test:3100");
+    runProcessMock.mockReset();
+    runProcessMock.mockResolvedValue(probeResult({ stdout: JSON.stringify({
+      type: "text", sessionID: "netns-session", part: { text: "done" },
+    }) }));
+    const logs: string[] = [];
+    const result = await execute({
+      runId: "netns-run",
+      agent: { id: "agent-1", companyId: "company-1", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        command: commandPath, cwd: configHome, model: "openai/gpt-5",
+        env: { OPENCODE_ALLOW_ALL_MODELS: "1" },
+        ...networkConfig,
+      },
+      context: createPromptContextFixture(),
+      onLog: async (_stream: string, line: string) => { logs.push(line); },
+      onMeta: async () => {},
+    });
+    const lastCall = runProcessMock.mock.calls.at(-1);
+    return { result, logs, options: (lastCall?.[4] ?? {}) as { localProcessSandbox?: Record<string, unknown> | null } };
+  }
+
+  it("confines the run process with the allowlist network sandbox when networkScope=allowlist", async () => {
+    const { result, logs, options } = await runWithNetworkConfig({
+      networkScope: "allowlist",
+      networkAllowlist: ["192.168.1.219:8080"],
+    });
+    expect(result.exitCode).toBe(0);
+    expect(options.localProcessSandbox).toMatchObject({
+      networkScope: "allowlist",
+      networkAllowlist: ["192.168.1.219:8080"],
+      workspaceDir: configHome,
+      command: "bwrap",
+    });
+    expect(options.localProcessSandbox?.networkTrustedUrls).toContain("http://paperclip.test:3100");
+    expect(logs.join("")).toContain("Confining OpenCode with allowlist network scope.");
+  });
+
+  it("confines the run process with the deny network sandbox when networkScope=deny", async () => {
+    const { options } = await runWithNetworkConfig({ networkScope: "deny" });
+    expect(options.localProcessSandbox).toMatchObject({
+      networkScope: "deny",
+      networkAllowlist: [],
+      command: "bwrap",
+    });
+  });
+
+  it("leaves the run process unsandboxed when networkScope is not set", async () => {
+    const { options } = await runWithNetworkConfig({});
+    expect(options.localProcessSandbox).toBeNull();
+  });
+
+  it("rejects an invalid networkScope before spawning", async () => {
+    await expect(runWithNetworkConfig({ networkScope: "sometimes" })).rejects.toThrow(
+      'networkScope must be "deny" or "allowlist".',
+    );
+    expect(runProcessMock).not.toHaveBeenCalled();
+  });
+});
