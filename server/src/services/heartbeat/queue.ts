@@ -227,6 +227,7 @@ export const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
 ] as const;
 
 const TIMER_ACTIONABLE_ISSUE_STATUSES = ["todo", "in_progress"] as const;
+const TIMER_REDIRECT_CANDIDATES = 25;
 
 export class ChatControlRecoveryUnresolvedError extends Error {
   constructor() {
@@ -602,7 +603,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   // Same scope as hasActionableTimerWork; in_progress before todo, then priority.
   async function firstActionableAssignedIssue(agent: typeof agents.$inferSelect) {
-    return db
+    const candidates = await db
       .select({ id: issues.id, identifier: issues.identifier })
       .from(issues)
       .where(
@@ -621,8 +622,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         sql`case ${issues.priority} when 'critical' then 0 when 'high' then 1 when 'medium' then 2 when 'low' then 3 else 4 end`,
         asc(issues.createdAt),
       )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+      .limit(TIMER_REDIRECT_CANDIDATES);
+    // The top issue can be held (execution blocker) or already waiting behind
+    // an owner (deferred wake). Redirecting to it again would loop on it
+    // forever while the agent's other work starves: take the next one.
+    const heldRows = candidates.length > 1
+      ? await db.select({ issueId: sql<string>`${agentWakeupRequests.payload}->>'issueId'` })
+        .from(agentWakeupRequests)
+        .where(and(
+          eq(agentWakeupRequests.companyId, agent.companyId),
+          eq(agentWakeupRequests.agentId, agent.id),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload}->>'issueId' in (${sql.join(candidates.map((c) => sql`${c.id}`), sql`, `)})`,
+        ))
+      : [];
+    const deferredIssueIds = new Set(heldRows.map((row) => row.issueId));
+    for (const candidate of candidates) {
+      if (deferredIssueIds.has(candidate.id)) continue;
+      if (candidates.length > 1 && await getExecutionBlocker(db, agent.companyId, candidate.id).catch(() => null)) continue;
+      return candidate;
+    }
+    // Everything is held: keep the previous behaviour (top candidate).
+    return candidates[0] ?? null;
   }
 
   async function markTimerHeartbeatChecked(
@@ -4929,5 +4950,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     resumeQueuedRuns,
     parseHeartbeatPolicy,
     claimDueTimerHeartbeat,
+    firstActionableAssignedIssue,
   };
 }

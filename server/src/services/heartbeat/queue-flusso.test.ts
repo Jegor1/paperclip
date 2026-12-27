@@ -1,5 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { randomUUID } from "node:crypto";
+import { issueRecoveryActions } from "@paperclipai/db";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -51,6 +52,36 @@ describe.skipIf(!support.supported)("queue: work never stops", () => {
       const deps = queueCallbacks(db);
       await createHeartbeatQueue(db, deps).resumeQueuedRuns();
       expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: oldRun.id }), expect.anything());
+    });
+  });
+
+  describe("Q3 timer redirect", () => {
+    it("skips a held issue (deferred wake) and picks the next candidate", async () => {
+      const { co, agent } = await company();
+      const [first] = await db.insert(issues).values({ companyId: co.id, title: "first", status: "todo", assigneeAgentId: agent.id, createdAt: new Date(Date.now() - 60_000) }).returning();
+      const [second] = await db.insert(issues).values({ companyId: co.id, title: "second", status: "todo", assigneeAgentId: agent.id }).returning();
+      await db.insert(agentWakeupRequests).values({ companyId: co.id, agentId: agent.id, source: "on_demand", status: "deferred_issue_execution", payload: { issueId: first.id } });
+      const queue = createHeartbeatQueue(db, queueCallbacks(db));
+      const [agentRow] = await db.select().from(agents).where(eq(agents.id, agent.id));
+      expect((await queue.firstActionableAssignedIssue(agentRow))?.id).toBe(second.id);
+    });
+
+    it("skips an issue held by an execution blocker", async () => {
+      const { co, agent } = await company();
+      const [first] = await db.insert(issues).values({ companyId: co.id, title: "first", status: "todo", assigneeAgentId: agent.id, createdAt: new Date(Date.now() - 60_000) }).returning();
+      const [second] = await db.insert(issues).values({ companyId: co.id, title: "second", status: "todo", assigneeAgentId: agent.id }).returning();
+      await db.insert(issueRecoveryActions).values({ companyId: co.id, sourceIssueId: first.id, kind: "execution_reconciliation", status: "active", cause: "uncertain_provider_action", fingerprint: `fp-${first.id}`, nextAction: "inspect", evidence: {} });
+      const queue = createHeartbeatQueue(db, queueCallbacks(db));
+      const [agentRow] = await db.select().from(agents).where(eq(agents.id, agent.id));
+      expect((await queue.firstActionableAssignedIssue(agentRow))?.id).toBe(second.id);
+    });
+
+    it("still returns the only candidate when nothing is held", async () => {
+      const { co, agent } = await company();
+      const [only] = await db.insert(issues).values({ companyId: co.id, title: "only", status: "todo", assigneeAgentId: agent.id }).returning();
+      const queue = createHeartbeatQueue(db, queueCallbacks(db));
+      const [agentRow] = await db.select().from(agents).where(eq(agents.id, agent.id));
+      expect((await queue.firstActionableAssignedIssue(agentRow))?.id).toBe(only.id);
     });
   });
 });
