@@ -47,6 +47,8 @@ const DEFAULT_THROTTLE_HOURS = 24;
 const DEFAULT_LIMIT = 10;
 const DEFAULT_INTERVAL_MINUTES = 10;
 const STALE_BLOCKER_MS = 3 * 24 * HOUR_MS;
+/** Un'attesa dichiarata dall'assegnatario stesso (owner = lui) vale solo questo tempo: poi va risvegliato. */
+const SELF_OWNED_WAIT_MS = 24 * HOUR_MS;
 const CANDIDATE_SCAN_LIMIT = 5000;
 const CHUNK = 500;
 
@@ -79,6 +81,8 @@ export interface BlockedClassifierInput {
   hasPendingWait: boolean;
   hasExecutionHold?: boolean;
   dependencyReady: boolean;
+  /** Da quando il task e' in `blocked` (blockedTransitionAt); null = sconosciuto, trattato come vecchio. */
+  blockedSince?: Date | null;
   blockers: BlockedClassifierBlocker[];
 }
 
@@ -90,6 +94,15 @@ export type BlockedClassification =
 
 function isClosed(status: string) {
   return status === "done" || status === "cancelled";
+}
+
+/** Vero se l'owner del descrittore e' proprio l'agente assegnatario: nessun altro puo' aiutarlo. */
+function isSelfOwnedDescriptor(descriptor: unknown, assigneeAgentId: string | null) {
+  if (!assigneeAgentId || !descriptor || typeof descriptor !== "object") return false;
+  const owner = (descriptor as Record<string, unknown>).owner;
+  if (!owner || typeof owner !== "object") return false;
+  const { agentId, userId } = owner as Record<string, unknown>;
+  return agentId === assigneeAgentId && !(typeof userId === "string" && userId.length > 0);
 }
 
 function hasOwnerDescriptor(descriptor: unknown) {
@@ -105,11 +118,19 @@ export function classifyBlockedIssue(
   input: BlockedClassifierInput,
   now: Date,
   staleBlockerMs: number,
+  selfOwnedWaitMs: number = SELF_OWNED_WAIT_MS,
 ): BlockedClassification {
   if (!input.assigneeAgentId || input.assigneeUserId) return { kind: "skip" };
   if (input.hasPendingWait || input.hasExecutionHold) return { kind: "skip" };
   // Un descrittore con owner (board, agente o utente) e' un'attesa dichiarata: non si tocca.
-  if (hasOwnerDescriptor(input.unblockDescriptor)) return { kind: "skip" };
+  // Eccezione: se l'owner e' lo stesso assegnatario nessun altro lo sveglia, quindi l'attesa
+  // vale 24h dall'ingresso in `blocked` e poi il recupero lo risveglia (pochi giri, poi escalation).
+  if (hasOwnerDescriptor(input.unblockDescriptor)) {
+    const selfOwnedExpired =
+      isSelfOwnedDescriptor(input.unblockDescriptor, input.assigneeAgentId) &&
+      (!input.blockedSince || now.getTime() - input.blockedSince.getTime() >= selfOwnedWaitMs);
+    if (!selfOwnedExpired) return { kind: "skip" };
+  }
 
   if (input.blockers.length > 0 && input.blockers.every((b) => isClosed(b.status))) {
     return input.dependencyReady ? { kind: "blockers_resolved" } : { kind: "skip" };
@@ -438,6 +459,7 @@ export async function reconcileBlockedStaleIssues(
         hasPendingWait: pendingWait.has(candidate.id),
         hasExecutionHold: executionHold.has(candidate.id),
         dependencyReady: readiness.get(candidate.id) ?? blockers.length === 0,
+        blockedSince: candidate.blockedTransitionAt,
         blockers,
       },
       now,

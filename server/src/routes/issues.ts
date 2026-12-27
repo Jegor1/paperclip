@@ -1,6 +1,6 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
-import { agentBlockedTransitionError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
+import { agentBlockersGuardError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
 import { assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
@@ -6949,7 +6949,7 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: { resumeIntent?: boolean; parkToBacklog?: boolean } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -6996,7 +6996,8 @@ export function issueRoutes(
       return false;
     }
 
-    if (issue.status === "blocked") {
+    // Parking blocked -> backlog keeps the blockers: it is not a resume.
+    if (issue.status === "blocked" && options.parkToBacklog !== true) {
       const readiness = await svc.getDependencyReadiness(issue.id);
       if (readiness.unresolvedBlockerCount > 0) {
         res.status(409).json({
@@ -13828,20 +13829,11 @@ export function issueRoutes(
   ) {
     if (req.actor.type !== "agent") return;
     if ((await resolveTaskWatchdogMutationScope(db, req.actor)).kind !== "none") return;
-    const blockers = input.blockedByIssueIds
-      ? (
-          await Promise.all(
-            [...new Set(input.blockedByIssueIds)].map((blockerId) => svc.getById(blockerId)),
-          )
-        ).filter((row): row is NonNullable<typeof row> => !!row && row.companyId === input.companyId)
-      : input.existingIssueId
-        ? (await svc.getRelationSummaries(input.existingIssueId)).blockedBy
-        : [];
-    const owner = input.unblockDescriptor?.owner as { agentId?: string } | "board" | undefined;
-    const error = agentBlockedTransitionError({
-      blockers,
-      ownerAgentId:
-        owner && typeof owner === "object" && typeof owner.agentId === "string" ? owner.agentId : null,
+    const error = await agentBlockersGuardError(svc, {
+      companyId: input.companyId,
+      existingIssueId: input.existingIssueId,
+      blockedByIssueIds: input.blockedByIssueIds,
+      unblockDescriptor: input.unblockDescriptor,
     });
     if (error) throw unprocessable(error);
   }
@@ -14170,7 +14162,9 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          parkToBacklog: isBlocked && updateFields.status === "backlog",
+        }))
       ) {
         return;
       }
@@ -14479,7 +14473,14 @@ export function issueRoutes(
       });
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
+      // Un agente che resta in blocked ma sostituisce i blocker (es. lista vuota o
+      // blocker chiusi) lascia il task senza nessuno che lo risvegli: stessa guardia.
+      const replacingBlockersWhileBlocked =
+        existing.status === "blocked" &&
+        nextStatus === "blocked" &&
+        req.actor.type === "agent" &&
+        (Array.isArray(req.body.blockedByIssueIds) || req.body.unblockDescriptor === null);
+      if (enteringBlocked || replacingBlockersWhileBlocked) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -14532,10 +14533,16 @@ export function issueRoutes(
             companyId: existing.companyId,
             existingIssueId: existing.id,
             blockedByIssueIds: requestedBlockerIds,
-            unblockDescriptor: descriptor,
+            // Il descrittore esistente vale solo se la richiesta non lo nomina: un null esplicito lo toglie.
+            unblockDescriptor:
+              descriptor ??
+              (replacingBlockersWhileBlocked && req.body.unblockDescriptor === undefined
+                ? existing.unblockDescriptor
+                : null),
           });
         }
         if (
+          enteringBlocked &&
           !hasUnresolvedBlocker &&
           !pendingInteraction &&
           !pendingApproval &&
@@ -16007,7 +16014,16 @@ export function issueRoutes(
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
           for (const dependent of dependents) {
             if (dependent.status === "blocked") {
-              await svc.update(dependent.id, { status: "todo" });
+              // A dependent that cannot be updated (e.g. stale execution
+              // workspace) must not crash the server: log and still wake.
+              try {
+                await svc.update(dependent.id, { status: "todo" });
+              } catch (err) {
+                logger.warn(
+                  { err, dependentIssueId: dependent.id },
+                  "failed to move resolved dependent back to todo",
+                );
+              }
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -16251,7 +16267,9 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().catch((err) =>
+        logger.error({ err, issueId: issue.id }, "issue update follow-up failed"),
+      );
 
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
@@ -19600,7 +19618,16 @@ export function issueRoutes(
           );
           for (const dependent of dependents) {
             if (dependent.status === "blocked") {
-              await svc.update(dependent.id, { status: "todo" });
+              // A dependent that cannot be updated (e.g. stale execution
+              // workspace) must not crash the server: log and still wake.
+              try {
+                await svc.update(dependent.id, { status: "todo" });
+              } catch (err) {
+                logger.warn(
+                  { err, dependentIssueId: dependent.id },
+                  "failed to move resolved dependent back to todo",
+                );
+              }
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -19710,7 +19737,12 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().catch((err) =>
+        logger.error(
+          { err, issueId: currentIssue.id },
+          "issue comment follow-up failed",
+        ),
+      );
 
 
       await queueTaskWatchdogEvaluation(currentIssue, actor.runId);

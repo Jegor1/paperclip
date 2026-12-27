@@ -18,7 +18,7 @@ describe("agentBlockedTransitionError (AGE-11038 A)", () => {
   });
 
   it("rifiuta senza blocker e senza descrittore", () => {
-    expect(agentBlockedTransitionError({ blockers: [], ownerAgentId: null })).toMatch(/blocker|unblockDescriptor/);
+    expect(agentBlockedTransitionError({ blockers: [], ownerAgentId: null })).toMatch(/Set blockedByIssueIds to the open issue this task waits on/);
   });
 
   it("rifiuta blocker chiusi, in backlog o senza agente", () => {

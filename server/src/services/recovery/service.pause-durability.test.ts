@@ -44,4 +44,16 @@ describe("pause durability: continuation retry classification", () => {
     expect(classifyContinuationFailure(run(null)).kind).toBe("default");
     expect(classifyContinuationFailure(run("some_adapter_error")).kind).toBe("default");
   });
+
+  // Un giro perso per un riavvio del server (o un processo morto) non e colpa dell'agente:
+  // non deve consumare l'unico tentativo di continuazione e portare il task in blocked.
+  it.each(["process_lost", "server_shutdown_interrupted"])(
+    "%s (perdita infrastrutturale) e transient_infra con tetto rigido di 3 perdite consecutive",
+    (code) => {
+      const c = classifyContinuationFailure(run(code));
+      expect(c.kind).toBe("transient_infra");
+      expect(c.maxAttempts).toBe(3);
+      expect(c.baseBackoffMs).toBeGreaterThan(0);
+    },
+  );
 });

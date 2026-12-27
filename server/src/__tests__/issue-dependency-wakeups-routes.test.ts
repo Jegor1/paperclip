@@ -283,6 +283,36 @@ describe("issue dependency wakeups in issue routes", () => {
     expect(mockIssueService.update).toHaveBeenCalledWith("issue-2", { status: "todo" });
   });
 
+  it("a dependent whose update is rejected does not crash the server and is still woken", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      mockIssueService.getById.mockResolvedValue(issueRecord({ id: "issue-1", status: "in_progress" }));
+      mockIssueService.update.mockImplementation(async (id: string) => {
+        if (id === "issue-2") {
+          throw Object.assign(new Error("Execution workspace must belong to the selected project"), { status: 422 });
+        }
+        return issueRecord({ id: "issue-1", status: "done" });
+      });
+      mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
+        { id: "issue-2", assigneeAgentId: "agent-2", status: "blocked", blockerIssueIds: ["issue-1"] },
+      ]);
+
+      const res = await request(await createApp()).patch("/api/issues/issue-1").send({ status: "done" });
+      expect(res.status).toBe(200);
+      await vi.waitFor(() => {
+        expect(mockWakeup).toHaveBeenCalledWith(
+          "agent-2",
+          expect.objectContaining({ reason: "issue_blockers_resolved" }),
+        );
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
   it("wakes an assigned blocked issue when blockers are applied after the blocker is already done", async () => {
     const parentIssueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const childIssueId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";

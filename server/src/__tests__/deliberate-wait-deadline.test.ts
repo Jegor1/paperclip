@@ -230,7 +230,30 @@ describeEmbeddedPostgres("deliberate wait deadline monitor", () => {
     const row = await reload(action.id);
     expect(row.ownerAgentId).not.toBe(b.directionId);
     expect(row.ownerType).toBe("board");
-    expect(woken).toEqual([]);
+    // Parked on the board, the source assignee (same company) is woken; never the other company's agent.
+    expect(woken).toEqual([a.workerId]);
     expect(new Date((row.evidence as { internalDeadlineAt: string }).internalDeadlineAt).getTime()).toBeGreaterThan(NOW.getTime());
+  });
+
+  it("wakes the source assignee when parking on the board and again on every re-arm (AGE-11246)", async () => {
+    const s = await seed({ managerReportsToNull: true });
+    const action = await seedAction(s, { ownerAgentId: s.managerId });
+    const woken: string[] = [];
+    const wakeOwner = async (id: string) => { woken.push(id); };
+    await sweep(s, { fallbackAgentId: null, wakeOwner });
+    expect(woken).toEqual([s.workerId]);
+    const parked = await reload(action.id);
+    expect(parked.ownerType).toBe("board");
+    const later = new Date(NOW.getTime() + 3 * 60 * 60 * 1000);
+    await sweep(s, { fallbackAgentId: null, wakeOwner, now: later });
+    expect(woken).toEqual([s.workerId, s.workerId]);
+  });
+
+  it("does not wake a non-invokable source assignee when parking on the board", async () => {
+    const s = await seed({ managerReportsToNull: true });
+    await seedAction(s, { ownerAgentId: s.managerId });
+    const woken: string[] = [];
+    await sweep(s, { fallbackAgentId: null, isAgentInvokable: async () => false, wakeOwner: async (id: string) => { woken.push(id); } });
+    expect(woken).toEqual([]);
   });
 });
