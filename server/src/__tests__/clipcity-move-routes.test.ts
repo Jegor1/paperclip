@@ -97,21 +97,37 @@ describe("clipcity PATCH /objects/:id (T050)", () => {
     expect((await city()).body.layoutVersion).toBe(body.layoutVersion);
   });
 
+  /** First cell where validateMove refuses with `reason`, found on the real layout. */
+  function refusedSpot(body: Awaited<ReturnType<typeof seed>>, id: string, reason: string) {
+    const layout = layoutFromPayload(body);
+    const o = body.objects.find((x: { id: string }) => x.id === id);
+    const stable = `${o.entityType}:${o.entityId}`;
+    for (let r = 0; r < layout.cityRows; r++)
+      for (let c = 0; c < layout.cityCols; c++) {
+        const res = validateMove(layout, stable, c, r);
+        if (!res.ok && res.reason === reason) return { anchorCol: c, anchorRow: r };
+      }
+    return null;
+  }
+
   it("422 with the reason: occupied, overlap, disconnects; nothing is written", async () => {
     const body = await seed();
     const o = office(body);
     const layout = layoutFromPayload(body);
     const road = layout.roads[0]!;
     const other = body.objects.find((x: { id: string }) => x.id !== o.id)!;
+    const disconnects = refusedSpot(body, o.id, "disconnects");
+    expect(disconnects, "the layout has a free cell away from every road").not.toBeNull();
     const cases: [string, { anchorCol: number; anchorRow: number }][] = [
       ["occupied", { anchorCol: road.fromCol, anchorRow: road.fromRow }],
       ["occupied", { anchorCol: -1, anchorRow: 0 }],
       ["overlap", { anchorCol: other.anchorCol, anchorRow: other.anchorRow }],
+      ["disconnects", disconnects!],
     ];
     for (const [reason, at] of cases) {
       const res = await patch(o.id, { ...at, layoutVersion: body.layoutVersion });
       expect(res.status, reason).toBe(422);
-      expect(res.body.details?.reason ?? res.body.reason).toBe(reason);
+      expect(res.body.details?.reason ?? res.body.reason, reason).toBe(reason);
     }
     const [row] = await db.select().from(clipcityObjects).where(eq(clipcityObjects.id, o.id));
     expect(row).toMatchObject({ anchorCol: o.anchorCol, anchorRow: o.anchorRow, locked: false });
@@ -121,9 +137,9 @@ describe("clipcity PATCH /objects/:id (T050)", () => {
   it("422 water", async () => {
     const body = await seed();
     const o = office(body);
-    const water = layoutFromPayload(body).water[0];
-    if (!water) return; // no river in a small city
-    const res = await patch(o.id, { anchorCol: water.col, anchorRow: water.row, layoutVersion: body.layoutVersion });
+    const spot = refusedSpot(body, o.id, "water");
+    expect(spot, "the seeded city has water to move onto").not.toBeNull();
+    const res = await patch(o.id, { ...spot!, layoutVersion: body.layoutVersion });
     expect(res.status).toBe(422);
     expect(res.body.details?.reason ?? res.body.reason).toBe("water");
   });
