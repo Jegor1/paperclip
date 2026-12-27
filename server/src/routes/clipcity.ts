@@ -12,7 +12,7 @@ function tileIndex(value: unknown, name: string, fallback?: number) {
   return Number(value);
 }
 
-/** City view (spec 001, contract v2): read-only board routes; one city per company. */
+/** City view (spec 001, contract v2): board routes (PATCH /objects/:id moves a building); one city per company. */
 export function clipcityRoutes(db: Db, options: ClipcityServiceOptions = {}) {
   const router = Router();
   const service = clipcityService(db, options);
@@ -31,6 +31,15 @@ export function clipcityRoutes(db: Db, options: ClipcityServiceOptions = {}) {
     const size = tileIndex(req.query.size, "size", TILE_SIZE);
     if (size < 1 || size > MAX_TILE_SIZE) throw badRequest(`size must be between 1 and ${MAX_TILE_SIZE}`);
     res.json(await service.getTile(req.params.companyId as string, col, row, size));
+  });
+  router.patch(`${BASE}/objects/:id`, async (req, res) => {
+    const id = req.params.id as string;
+    const { anchorCol, anchorRow, layoutVersion } = (req.body ?? {}) as Record<string, unknown>;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) throw badRequest("Invalid object id");
+    for (const [name, v] of Object.entries({ anchorCol, anchorRow, layoutVersion })) {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < (name === "layoutVersion" ? 1 : -1000) || v > 1_000_000) throw badRequest(`Invalid ${name}`);
+    }
+    res.json(await service.moveObject(req.params.companyId as string, id, anchorCol as number, anchorRow as number, layoutVersion as number));
   });
   return router;
 }
