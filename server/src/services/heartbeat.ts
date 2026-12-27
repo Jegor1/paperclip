@@ -225,6 +225,7 @@ import { buildPaperclipTaskMarkdown } from "./heartbeat/task-markdown.js";
 export { buildPaperclipTaskMarkdown } from "./heartbeat/task-markdown.js";
 
 import { decisionModelService } from "./decision-models.js";
+import { reconcileErroredAgentStatuses, settleAgentStatus } from "./heartbeat/agent-status.js";
 import { TASK_QUESTION_GUIDANCE } from "./issue-question-context.js";
 import { createAgentIdentityRedactor } from "./agent-identity-redaction.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "./agent-identity.js";
@@ -1070,6 +1071,8 @@ export function heartbeatService(
     cancelWorkForScope: cancelBudgetScopeWork,
   };
   const budgets = budgetService(db, budgetHooks);
+  // One reconciler per service: its single-flight guard only works if it is shared across ticks.
+  let costAccountingReconciler: ReturnType<typeof createCostAccountingReconciler> | undefined;
   const recovery = recoveryService(db, {
     enqueueWakeup,
     liveRunExecutions,
@@ -1706,15 +1709,17 @@ export function heartbeatService(
       options?.wasFirstHeartbeat ?? !existing.lastHeartbeatAt;
 
     const runningCount = await countRunningRunsForAgent(agentId);
-    const nextStatus =
-      runningCount > 0
-        ? "running"
-        : outcome === "succeeded" ||
-            outcome === "interrupted" ||
-            outcome === "cancelled" ||
-            (outcome === "failed" && options?.keepIdleOnFailure)
-          ? "idle"
-          : "error";
+    const [liveSuccessor] = runningCount > 0 ? [] : await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, agentId), inArray(heartbeatRuns.status, ["queued", "scheduled_retry"])))
+      .limit(1);
+    const nextStatus = settleAgentStatus({
+      runningCount,
+      outcome,
+      keepIdleOnFailure: options?.keepIdleOnFailure,
+      hasLiveSuccessor: Boolean(liveSuccessor),
+    });
 
     const updated = await db
       .update(agents)
@@ -5356,9 +5361,10 @@ export function heartbeatService(
     scanSilentActiveRuns,
 
     reconcileTaskWatchdogs,
+    reconcileErroredAgentStatuses: () => reconcileErroredAgentStatuses(db),
     reconcileCostAccounting: async () => {
       await decisionModelService(db, { budgetHooks }).recoverInterrupted();
-      return createCostAccountingReconciler(db, budgetHooks)();
+      return (costAccountingReconciler ??= createCostAccountingReconciler(db, budgetHooks))();
     },
 
     buildRunOutputSilence,

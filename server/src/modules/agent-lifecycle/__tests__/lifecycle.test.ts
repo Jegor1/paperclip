@@ -393,15 +393,6 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await current(two.id)).lifecycleHolds).toEqual([]);
   });
 
-  it("limits invocation policy checks to the requested agent", async () => {
-    const one = await hire();
-    const two = await createAgentLifecycle(db).requestHire(companyId, { name: "Another agent" });
-    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
-    await budgetService(db).getInvocationBlock(companyId, one.id);
-    expect((await current(one.id)).lifecycleHolds).toContain("company_paused");
-    expect((await current(two.id)).lifecycleHolds).toEqual([]);
-  });
-
   it("keeps a manual hold when company policy changes", async () => {
     const work = worker(); const lifecycle = createAgentLifecycle(db); const agent = await hire(); await work.process(agent.id);
     await lifecycle.pauseAgent(agent.id); await work.process(agent.id);
@@ -436,6 +427,24 @@ const support = await getEmbeddedPostgresTestSupport();
       || jsonb_build_object('attempts', ${LIFECYCLE_FAST_RETRY_ATTEMPTS}::int)` }).where(eq(agents.id, agent.id));
     expect(await retryDelay()).toBeGreaterThan(50_000);
     expect((await current(agent.id)).lifecycleState).toBe("verifying");
+  });
+
+  it("backs a failing verification off exponentially (60 s doubling, capped at 1 h)", async () => {
+    const work = worker(async agent => { if (agent.lifecycleState === "verifying") throw new Error("probe failed"); return "complete"; });
+    const agent = await hire();
+    const delayAfter = async (priorAttempts: number) => {
+      await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'
+        || jsonb_build_object('attempts', ${priorAttempts}::int)` }).where(eq(agents.id, agent.id));
+      const before = Date.now(); await work.process(agent.id);
+      const operation = (await current(agent.id)).lifecycleOperation!;
+      return new Date(operation.retryAt!).getTime() - before;
+    };
+    const first = await delayAfter(0);
+    expect(first).toBeGreaterThan(55_000); expect(first).toBeLessThan(65_000);
+    const fourth = await delayAfter(3);
+    expect(fourth).toBeGreaterThan(55_000 * 8); expect(fourth).toBeLessThan(65_000 * 8);
+    const capped = await delayAfter(12);
+    expect(capped).toBeGreaterThan(3_500_000); expect(capped).toBeLessThan(3_605_000);
   });
 
   it("retains the failed phase and the same operation for retry", async () => {

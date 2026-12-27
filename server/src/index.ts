@@ -1,3 +1,5 @@
+import { reconcileParentsOfCompletedChildren } from "./services/children-completed-reconciler.js";
+import { createIndependentTicker, runStepsIsolated } from "./services/independent-ticker.js";
 import { sharedHumanRequestService } from "./services/shared-human-requests.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { configureVerificaWriterFromEnv } from "./services/verifica-store.js";
@@ -1198,7 +1200,7 @@ async function startServerWithDatabaseTeardown(
   let heartbeatSchedulerStopped = false;
   let heartbeatSchedulerInterval: ReturnType<typeof setInterval> | null = null;
   const heartbeatSchedulerInFlight = new Set<Promise<void>>();
-  let periodicHeartbeatRecoveryInFlight = false;
+  const onHeartbeatSchedulerShutdown: Array<() => void> = [];
   const trackHeartbeatSchedulerWork = (work: Promise<unknown>) => {
     const finishIdleWork = beginIdleTrackedWork();
     let tracked: Promise<void>;
@@ -1223,6 +1225,8 @@ async function startServerWithDatabaseTeardown(
     ["status_delivery", () => deliverExecutionStatuses(db)],
     ["automatic_disposition", () => settleUnrecoverableExecutions(db)],
     ["local_ai_login_cleanup", () => localAiLoginService(db).reapExpired()],
+    // AGE-11875: a parent whose children are all closed is always woken, even if the route-side wake was lost.
+    ["children_completed", () => heartbeat ? reconcileParentsOfCompletedChildren(db, { issues: issueService(db), enqueueWakeup: heartbeat.wakeup as never }) : undefined],
   ] as const;
   const sweepExecutionControl = () => {
     if (isIdleTaskDrainActive() || heartbeatSchedulerStopped || isWarmStandby()) return;
@@ -1737,6 +1741,146 @@ async function startServerWithDatabaseTeardown(
     };
     await runRetentionSweep();
 
+    const recoveryStepDeadlineMs = Math.max(5 * 60_000, config.heartbeatSchedulerIntervalMs * 10);
+    const periodicRecoveryTick = createIndependentTicker({
+      name: "periodic heartbeat recovery",
+      // Each step has its own deadline; the gate is a last resort so passes never stack.
+      maxInFlightMs: 30 * 60_000,
+      onSkip: () => logger.debug("periodic heartbeat recovery still running; skipping this tick"),
+      onGateReleased: () => logger.warn("periodic heartbeat recovery exceeded 30 minutes; releasing the gate for a new pass"),
+      onError: (_name, err) => logger.error({ err }, "periodic heartbeat recovery failed"),
+      run: () => runStepsIsolated([
+            { name: "reap-orphaned-runs", run: () => heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60 * 1000 }) },
+            { name: "agent-error-status", run: async () => {
+              const settled = await heartbeat.reconcileErroredAgentStatuses();
+              if (settled.cleared > 0) logger.info({ ...settled }, "periodic reconcile cleared stale agent error status");
+            } },
+            { name: "recovery-and-stranded-issues", run: async () => {
+              const aiConnectionRestored = await heartbeat.reconcileAiConnectionBlockedIssues().catch((err: unknown) => {
+                logger.error({ err }, "periodic AI-connection recovery failed");
+                return null;
+              });
+              if (aiConnectionRestored && aiConnectionRestored.restored > 0) {
+                logger.warn({ ...aiConnectionRestored }, "periodic recovery restarted tasks blocked by an unavailable AI connection");
+              }
+              const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
+                logger.error({ err }, "periodic escalation recovery failed");
+                return null;
+              });
+              if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
+                logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
+              }
+              const gapsHandled = await heartbeat.reconcileRecoveryGaps().catch((err: unknown) => {
+                logger.error({ err }, "periodic recovery-gaps pass failed");
+                return null;
+              });
+              if (gapsHandled && (gapsHandled.released > 0 || gapsHandled.escalated > 0 || gapsHandled.owned > 0 || gapsHandled.reowned > 0 || gapsHandled.closed > 0)) {
+                logger.warn({ ...gapsHandled }, "periodic recovery closed gaps in internal recovery");
+              }
+              const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
+              if (
+                reconciled.assignmentDispatched > 0 ||
+                reconciled.dispatchRequeued > 0 ||
+                reconciled.continuationRequeued > 0 ||
+                reconciled.successfulRunHandoffEscalated > 0 ||
+                reconciled.successfulRunHandoffRetried > 0 ||
+                reconciled.reviewWaitVerificationsCreated > 0 ||
+                reconciled.reviewWaitsUnroutable > 0 ||
+                reconciled.escalated > 0
+              ) {
+                logger.warn(
+                  { ...reconciled },
+                  "periodic heartbeat recovery changed assigned issue state",
+                );
+              }
+            } },
+            { name: "dependency-wakes", run: async () => {
+              const reconciled = await heartbeat.reconcileResolvedDependencyWakes();
+              if (reconciled.healed > 0) {
+                logger.warn({ ...reconciled }, "periodic dependency-wake reconciliation restored task execution paths");
+              }
+            } },
+            { name: "backlog-blocker-alarms", run: async () => {
+              const alarms = await heartbeat.reconcileBacklogBlockerAlarms();
+              if (alarms.alarmed > 0 || alarms.failed > 0) {
+                logger.warn({ ...alarms }, "periodic backlog-blocker alarm warned blocked dependents");
+              }
+            } },
+            { name: "blocked-stale", run: async () => {
+              const stale = await heartbeat.reconcileBlockedStaleIssues().catch((err) => {
+                logger.error({ err }, "periodic blocked-stale recovery failed");
+                return null;
+              });
+              if (stale && (stale.unblocked > 0 || stale.woken > 0 || stale.blockerStale > 0 || stale.escalated > 0 || stale.failed > 0)) {
+                logger.warn({ ...stale, issueIds: undefined }, "periodic blocked-stale recovery woke stuck blocked tasks");
+              }
+            } },
+            { name: "terminal-blocker-wakes", run: async () => {
+              const woken = await heartbeat.reconcileTerminalBlockerWakes();
+              if (woken.woken > 0 || woken.failed > 0) {
+                logger.warn({ ...woken }, "periodic terminal-blocker wake called back agents with no run");
+              }
+            } },
+            { name: "task-watchdogs", run: async () => {
+              const reconciled = await heartbeat.reconcileTaskWatchdogs();
+              if (reconciled.triggered > 0) {
+                logger.warn({ ...reconciled }, "periodic task-watchdog reconciliation triggered watchdog work");
+              }
+            } },
+            { name: "silent-active-runs", run: async () => {
+              const scanned = await heartbeat.scanSilentActiveRuns();
+              if (scanned.created > 0 || scanned.escalated > 0) {
+                logger.warn({ ...scanned }, "periodic active-run output watchdog created review work");
+              }
+            } },
+            { name: "stale-issue-locks", run: async () => {
+              const swept = await heartbeat.sweepStaleIssueLocks();
+              if (swept.cleared > 0) {
+                logger.warn({ ...swept }, "periodic stale-lock sweeper cleared issue locks");
+              }
+            } },
+            { name: "shared-human-requests", run: async () => {
+              // AGE-8349: deadlines and single outcome of shared human requests.
+              const shared = await sharedHumanRequestService(db as any).sweep(new Date(), {
+                wake: (agentId, options) => heartbeat.wakeup(agentId, options),
+              });
+              if (shared.expired > 0 || shared.reconciled > 0 || shared.woken > 0) {
+                logger.info({ ...shared }, "shared human requests: deadlines and outcomes dispatched");
+              }
+            } },
+      ], {
+        timeoutMs: recoveryStepDeadlineMs,
+        onError: (step, err) => logger.error({ err, step }, "periodic heartbeat recovery step failed"),
+        onTimeout: (step) => logger.error({ step, timeoutMs: recoveryStepDeadlineMs }, "periodic heartbeat recovery step timed out; continuing with the next step"),
+      }),
+    });
+    // Retry promotion and queued-run resume must not depend on the slow recovery chain.
+    const retryPromotionTick = createIndependentTicker({
+      name: "scheduled retry promotion",
+      maxInFlightMs: 5 * 60_000,
+      onSkip: () => logger.debug("scheduled retry promotion still running; skipping this tick"),
+      onGateReleased: () => logger.warn("scheduled retry promotion exceeded 5 minutes; releasing the gate"),
+      onError: (_name, err) => logger.error({ err }, "scheduled retry promotion failed"),
+      run: () => runStepsIsolated([
+        { name: "promote-scheduled-retries", run: async () => {
+          const promotion = await heartbeat.promoteDueScheduledRetries();
+          if (promotion.promoted > 0) logger.warn({ promotedScheduledRetries: promotion.promoted, promotedScheduledRetryRunIds: promotion.runIds }, "scheduled retries promoted");
+        } },
+        { name: "resume-queued-runs", run: () => heartbeat.resumeQueuedRuns() },
+      ], {
+        timeoutMs: recoveryStepDeadlineMs,
+        onError: (step, err) => logger.error({ err, step }, "scheduled retry promotion step failed"),
+        onTimeout: (step) => logger.error({ step }, "scheduled retry promotion step timed out"),
+      }),
+    });
+    const retryPromotionInterval = setInterval(() => {
+      if (isIdleTaskDrainActive() || heartbeatSchedulerStopped || isWarmStandby()) return;
+      const pass = retryPromotionTick();
+      if (pass) trackHeartbeatSchedulerWork(pass);
+    }, config.heartbeatSchedulerIntervalMs);
+    retryPromotionInterval.unref?.();
+    onHeartbeatSchedulerShutdown.push(() => clearInterval(retryPromotionInterval));
+
     startHeartbeatSchedulerInterval(() => {
       // Track the outer async callback as well as the work it starts. Shutdown
       // can then wait through an already-running suppression check before it
@@ -1874,118 +2018,14 @@ async function startServerWithDatabaseTeardown(
         trackHeartbeatSchedulerWork(app.locals.toolGateway.cleanupExpiredSessions().catch((err: unknown) => logger.error({ err }, "gateway token cleanup failed")));
 
         if (isIdleTaskDrainActive() || heartbeatSchedulerStopped) return;
-        if (periodicHeartbeatRecoveryInFlight) {
-          logger.debug("periodic heartbeat recovery still running; skipping this tick");
-        } else if (!(await heartbeat.resolveSchedulingSuppression()).suppressed) {
-          // Periodically reap orphaned runs (5-min staleness threshold) and make sure
-          // persisted queued work is still being driven forward. One pass at a time:
-          // a pass slower than the tick must not stack concurrent passes that repeat
-          // the same reads and make every pass slower still.
-          periodicHeartbeatRecoveryInFlight = true;
-          trackHeartbeatSchedulerWork(heartbeat
-            .reapOrphanedRuns({ staleThresholdMs: 5 * 60 * 1000 })
-            .then(() => heartbeat.promoteDueScheduledRetries())
-            .then(async (promotion) => {
-              await heartbeat.resumeQueuedRuns();
-              const aiConnectionRestored = await heartbeat.reconcileAiConnectionBlockedIssues().catch((err: unknown) => {
-                logger.error({ err }, "periodic AI-connection recovery failed");
-                return null;
-              });
-              if (aiConnectionRestored && aiConnectionRestored.restored > 0) {
-                logger.warn({ ...aiConnectionRestored }, "periodic recovery restarted tasks blocked by an unavailable AI connection");
-              }
-              const escalationRestored = await heartbeat.reconcileEscalationBlockedIssues().catch((err: unknown) => {
-                logger.error({ err }, "periodic escalation recovery failed");
-                return null;
-              });
-              if (escalationRestored && (escalationRestored.restored > 0 || escalationRestored.exhausted > 0)) {
-                logger.warn({ ...escalationRestored }, "periodic recovery restarted tasks blocked by a board escalation");
-              }
-              const gapsHandled = await heartbeat.reconcileRecoveryGaps().catch((err: unknown) => {
-                logger.error({ err }, "periodic recovery-gaps pass failed");
-                return null;
-              });
-              if (gapsHandled && (gapsHandled.released > 0 || gapsHandled.escalated > 0 || gapsHandled.owned > 0 || gapsHandled.reowned > 0 || gapsHandled.closed > 0)) {
-                logger.warn({ ...gapsHandled }, "periodic recovery closed gaps in internal recovery");
-              }
-              const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
-              if (
-                promotion.promoted > 0 ||
-                reconciled.assignmentDispatched > 0 ||
-                reconciled.dispatchRequeued > 0 ||
-                reconciled.continuationRequeued > 0 ||
-                reconciled.successfulRunHandoffEscalated > 0 ||
-                reconciled.successfulRunHandoffRetried > 0 ||
-                reconciled.reviewWaitVerificationsCreated > 0 ||
-                reconciled.reviewWaitsUnroutable > 0 ||
-                reconciled.escalated > 0
-              ) {
-                logger.warn(
-                  { promotedScheduledRetries: promotion.promoted, promotedScheduledRetryRunIds: promotion.runIds, ...reconciled },
-                  "periodic heartbeat recovery changed assigned issue state",
-                );
-              }
-            })
-            .then(async () => {
-              const reconciled = await heartbeat.reconcileResolvedDependencyWakes();
-              if (reconciled.healed > 0) {
-                logger.warn({ ...reconciled }, "periodic dependency-wake reconciliation restored task execution paths");
-              }
-            })
-            .then(async () => {
-              const alarms = await heartbeat.reconcileBacklogBlockerAlarms();
-              if (alarms.alarmed > 0 || alarms.failed > 0) {
-                logger.warn({ ...alarms }, "periodic backlog-blocker alarm warned blocked dependents");
-              }
-            })
-            .then(async () => {
-              const stale = await heartbeat.reconcileBlockedStaleIssues().catch((err) => {
-                logger.error({ err }, "periodic blocked-stale recovery failed");
-                return null;
-              });
-              if (stale && (stale.unblocked > 0 || stale.woken > 0 || stale.blockerStale > 0 || stale.escalated > 0 || stale.failed > 0)) {
-                logger.warn({ ...stale, issueIds: undefined }, "periodic blocked-stale recovery woke stuck blocked tasks");
-              }
-            })
-            .then(async () => {
-              const woken = await heartbeat.reconcileTerminalBlockerWakes();
-              if (woken.woken > 0 || woken.failed > 0) {
-                logger.warn({ ...woken }, "periodic terminal-blocker wake called back agents with no run");
-              }
-            })
-            .then(async () => {
-              const reconciled = await heartbeat.reconcileTaskWatchdogs();
-              if (reconciled.triggered > 0) {
-                logger.warn({ ...reconciled }, "periodic task-watchdog reconciliation triggered watchdog work");
-              }
-            })
-            .then(async () => {
-              const scanned = await heartbeat.scanSilentActiveRuns();
-              if (scanned.created > 0 || scanned.escalated > 0) {
-                logger.warn({ ...scanned }, "periodic active-run output watchdog created review work");
-              }
-            })
-            .then(async () => {
-              const swept = await heartbeat.sweepStaleIssueLocks();
-              if (swept.cleared > 0) {
-                logger.warn({ ...swept }, "periodic stale-lock sweeper cleared issue locks");
-              }
-            })
-            .then(async () => {
-              // AGE-8349: deadlines and single outcome of shared human requests.
-              const shared = await sharedHumanRequestService(db as any).sweep(new Date(), {
-                wake: (agentId, options) => heartbeat.wakeup(agentId, options),
-              });
-              if (shared.expired > 0 || shared.reconciled > 0 || shared.woken > 0) {
-                logger.info({ ...shared }, "shared human requests: deadlines and outcomes dispatched");
-              }
-            })
-            .catch((err) => {
-              logger.error({ err }, "periodic heartbeat recovery failed");
-            })
-            .finally(() => {
-              periodicHeartbeatRecoveryInFlight = false;
-            }));
+        if (!(await heartbeat.resolveSchedulingSuppression()).suppressed) {
+          // Periodically reap orphaned runs (5-min staleness threshold) and run
+          // the recovery passes. One pass at a time, but the gate releases after
+          // 3 intervals, and every step is isolated (own try/catch and deadline)
+          // so one throwing or hanging step cannot skip the rest. Scheduled-retry
+          // promotion and queued-run resume live in their own ticker.
+          const pass = periodicRecoveryTick();
+          if (pass) trackHeartbeatSchedulerWork(pass);
         }
       })().catch((err) => {
         logger.error({ err }, "heartbeat scheduler tick failed");
@@ -2111,6 +2151,7 @@ async function startServerWithDatabaseTeardown(
     unsubscribeChatCompletions();
     await deliveryWork.stop();
     clearInterval(executionControlInterval);
+    for (const stop of onHeartbeatSchedulerShutdown) stop();
     if (heartbeatSchedulerInterval) {
       clearInterval(heartbeatSchedulerInterval);
       heartbeatSchedulerInterval = null;

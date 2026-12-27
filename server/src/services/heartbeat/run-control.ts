@@ -1,4 +1,5 @@
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { promoteWakesDeferredBehindExecutionOwner } from "./execution-owner-wakes.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "./queue.js";
 import { CANCELLABLE_HEARTBEAT_RUN_STATUSES } from "./recovery.js";
 import {
@@ -380,6 +381,22 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       );
     }
     await acknowledgeRemoteStop(input.runId, input.companyId);
+    // Wakes deferred behind this run's environment lease can go now.
+    const releasedRun = await getRun(input.runId).catch(() => null);
+    const releasedIssueId = readNonEmptyString(releasedRun?.contextSnapshot?.issueId);
+    if (releasedIssueId) {
+      await promoteWakesDeferredBehindExecutionOwner(db, { companyId: input.companyId, issueId: releasedIssueId }, {
+        getExecutionBlocker,
+        releaseRun: async (run) => {
+          const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
+            companyId: run.companyId, runId: run.id, now: new Date(), suppressImmediateRecovery: true,
+          });
+          await applyWakeQueuePostCommitEffects(postCommitEffects);
+        },
+      }).catch((err) => {
+        logger.warn({ err, runId: input.runId }, "failed to promote wakes deferred behind a released environment lease");
+      });
+    }
   }
 
   async function acknowledgeRemoteStop(runId: string, companyId: string) {

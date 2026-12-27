@@ -1,6 +1,6 @@
 import { hireApprovalService as approvalRecords, type HireDecisionTarget } from "./adapters/approvals.js";
 import { agents } from "@paperclipai/db";
-import { and, asc, eq, gt, inArray } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { LifecycleEffects } from "./adapters/effects.js";
 export type { LifecycleEffects } from "./adapters/effects.js";
@@ -114,8 +114,11 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
     return running ??= (async () => {
       if (Date.now() >= nextPolicySweep) {
         try {
+          // Budget policies no longer hold agents (AGE-11875): this only drains
+          // legacy budget holds, then finds nothing and costs one indexed read.
           const rows = await db.select({ id: agents.id }).from(agents).where(and(
-            inArray(agents.lifecycleState, policyStates), policyCursor ? gt(agents.id, policyCursor) : undefined,
+            inArray(agents.lifecycleState, policyStates), sql`${agents.lifecycleHolds} @> '["budget"]'::jsonb`,
+            policyCursor ? gt(agents.id, policyCursor) : undefined,
           )).orderBy(asc(agents.id)).limit(policyPageSize);
           for (const row of rows) {
             await store.change(row.id, "reconcile");
