@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
 import { agents, clipcityBuildingStates, clipcityObjects, issues, type Db } from "@paperclipai/db";
 import { clipcityEconomyService } from "./clipcity-economy.js";
 import { issueService } from "./issues.js";
@@ -39,8 +39,20 @@ export function clipcityEconomyJobs(db: Db) {
 
   async function activeAgentIds(companyId: string) {
     const rows = await db.select({ id: agents.id }).from(agents)
-      .where(eq(agents.companyId, companyId));
+      .where(and(eq(agents.companyId, companyId), eq(agents.lifecycleState, "ready"),
+        ne(agents.status, "terminated")));
     return rows.map((row) => row.id);
+  }
+
+  async function runDailyPay(companyId: string, day: string) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])-([0-2]\d|3[01])$/.test(day)
+      || Number.isNaN(Date.parse(`${day}T00:00:00Z`))) throw new Error("Expected a calendar day YYYY-MM-DD");
+    let paidAgents = 0;
+    for (const agentId of await activeAgentIds(companyId)) {
+      const receipt = await economy.payDaily(companyId, agentId, day);
+      if (receipt.applied) paidAgents++;
+    }
+    return { paidAgents };
   }
 
   async function runFood(companyId: string, slot: FoodSlot, at: Date, prices: { dailyFoodCoins: number }) {
@@ -127,5 +139,5 @@ export function clipcityEconomyJobs(db: Db) {
     return { createdTasks };
   }
 
-  return { runFood, runRent, runDiskBills, assignWealthTasks };
+  return { runDailyPay, runFood, runRent, runDiskBills, assignWealthTasks };
 }

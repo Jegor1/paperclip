@@ -89,4 +89,21 @@ describe("T057 FR-041/FR-042 scheduled living charges", () => {
     expect(tasks[0]?.description).toContain("shop_list");
     expect(tasks[0]?.description).toContain("## Verifica");
   });
+
+  it("T060 pays active agents daily without an agent run and is idempotent", async () => {
+    const jobs = clipcityEconomyJobs(db);
+    expect(await jobs.runDailyPay(companyId, "2027-01-03")).toMatchObject({ paidAgents: 1 });
+    expect(await jobs.runDailyPay(companyId, "2027-01-03")).toMatchObject({ paidAgents: 0 });
+    const salaries = await db.select().from(clipcityLedger).where(and(eq(clipcityLedger.companyId, companyId),
+      eq(clipcityLedger.kind, "salary"), eq(clipcityLedger.period, "2027-01")));
+    expect(salaries.filter((row) => row.amountCoins > 0)).toEqual([expect.objectContaining({ amountCoins: 100 })]);
+  });
+
+  it("T057 excludes terminated agents from scheduled living charges", async () => {
+    await db.insert(agents).values({ companyId, name: "Former worker", role: "developer",
+      status: "terminated", lifecycleState: "terminated" });
+    const jobs = clipcityEconomyJobs(db);
+    expect(await jobs.runFood(companyId, "breakfast", new Date("2027-01-03T06:30:00Z"),
+      { dailyFoodCoins: 19 })).toMatchObject({ chargedAgents: 1 });
+  });
 });
