@@ -93,6 +93,24 @@ describe("T056/T060 FR-034, FR-035, FR-038 economy ledger and salary", () => {
     await expect(economy.buy(companyId, poor!.id, item!.id, "purchase-poor")).rejects.toThrow(/funds/i);
     expect(await economy.ownedItems(companyId, poor!.id)).toEqual([]);
   });
+
+  it("T060 regulator input counts wallet money and active monthly payroll, excluding the bank", async () => {
+    await db.insert(clipcityPayGrades).values({ companyId: otherCompanyId, role: "developer",
+      class: "specialist", ralEur: 36_000, monthlyCoins: 3_000 });
+    const [active, former] = await db.insert(agents).values([
+      { companyId: otherCompanyId, name: "Active worker", role: "developer" },
+      { companyId: otherCompanyId, name: "Former worker", role: "developer" },
+    ]).returning({ id: agents.id });
+    await economy.entryBonus(otherCompanyId, active!.id, "active-hire");
+    await economy.entryBonus(otherCompanyId, former!.id, "former-hire");
+    await economy.charge(otherCompanyId, active!.id, {
+      kind: "rent", amount: 500, sourceRef: "rent:2026-12", description: "Rent",
+    });
+    await db.update(agents).set({ status: "terminated", lifecycleState: "terminated" }).where(eq(agents.id, former!.id));
+    expect(await economy.monthlyInputs(otherCompanyId)).toEqual({
+      moneySupplyCoins: 2_500, monthlyPayrollCoins: 3_000,
+    });
+  });
 });
 
 describe("T056 SC-009 wallet independence invariant", () => {
