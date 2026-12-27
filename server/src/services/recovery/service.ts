@@ -5,7 +5,15 @@ import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.j
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
-import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
+import {
+  decideIssueReviewPathRecovery,
+  isIssueReviewPathRecoveryRun,
+  isReviewPathRecoveryIdempotencyConflict,
+  ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+} from "./review-path-recovery.js";
+
+const STALLED_REVIEW_GRACE_MS = 3 * 60 * 60 * 1000;
+const STALLED_REVIEW_MAX_WAKES = 3;
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting } from "../execution-recovery-attempt.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
@@ -98,9 +106,12 @@ import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { executionBlockerPredicate } from "../execution-blocker.js";
 import {
+  LEGACY_RECOVERY_CAUSE,
   legacyExecutionNeedsReconciliationWithEvidence,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
+import { reconcileLegacyHoldWithAgent } from "../legacy-hold-agent-reconciliation.js";
+import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
@@ -155,6 +166,11 @@ import {
 } from "./deliberate-wait-deadline.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { reconcileBacklogBlockerAlarms } from "./backlog-blocker-alarm.js";
+import { reconcileTerminalBlockerWakes } from "./terminal-blocker-wake.js";
+import {
+  reconcileBlockedStaleIssues,
+  type BlockedStaleRecoveryOptions,
+} from "./blocked-stale-recovery.js";
 import {
   collectDispositionRepairSourceState,
   dispositionRepairDelayMs,
@@ -571,6 +587,9 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
+// Perdite infrastrutturali del giro (riavvio del server, processo perso).
+const INFRA_LOSS_CONTINUATION_ERROR_CODES = new Set<string>(["process_lost", "server_shutdown_interrupted"]);
+const INFRA_LOSS_CONTINUATION_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 
@@ -820,6 +839,20 @@ export function classifyContinuationFailure(
       maxAttempts: ENGINE_ERROR_MAX_ATTEMPTS, // AGE-9822 punto 2: in coda finché il motore risponde
       baseBackoffMs: CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS,
       backoffScheduleMs: ENGINE_ERROR_BACKOFF_SCHEDULE_MS, // AGE-9822 punto 2
+      errorCode,
+    };
+  }
+  // Giro perso per un riavvio del server o un processo morto: causa
+  // infrastrutturale, non dell'agente. Non consuma l'unico tentativo di
+  // continuazione (default = 1); si riprova con backoff breve. Il tetto
+  // effettivo e' il budget limitato dei retry transitori (scheduleBoundedRetryForRun,
+  // 2 tentativi): esaurito quello il task passa a blocked, cosi un task che perde
+  // sempre il processo escala comunque.
+  if (errorCode && INFRA_LOSS_CONTINUATION_ERROR_CODES.has(errorCode)) {
+    return {
+      kind: "transient_infra",
+      maxAttempts: INFRA_LOSS_CONTINUATION_MAX_ATTEMPTS,
+      baseBackoffMs: CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS,
       errorCode,
     };
   }
@@ -5094,6 +5127,56 @@ export function recoveryService(
     );
   }
 
+  async function wakeStalledReviewWithoutOwner(
+    issue: { id: string; companyId: string; assigneeAgentId: string | null; updatedAt: Date | null },
+    latestRun: { id: string } | null,
+  ) {
+    const agentId = issue.assigneeAgentId;
+    if (!agentId || !issue.updatedAt) return false;
+    if (Date.now() - new Date(issue.updatedAt).getTime() < STALLED_REVIEW_GRACE_MS) return false;
+    const attention = (await issuesSvc.listReviewAttention(issue.companyId, [issue as any])).get(issue.id);
+    if (!attention || attention.state !== "stalled") return false;
+
+    const priorWakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId),
+        sql`${agentWakeupRequests.idempotencyKey} like ${`${ISSUE_REVIEW_PATH_LOST_WAKE_REASON}:${issue.id}:%`}`,
+        notInArray(agentWakeupRequests.status, ["skipped"]),
+      ));
+    if (priorWakes.length >= STALLED_REVIEW_MAX_WAKES) return false;
+
+    const decision = decideIssueReviewPathRecovery({
+      issueId: issue.id,
+      sourceRunId: latestRun?.id ?? null,
+      assigneeAgentId: agentId,
+      contextSnapshot: {
+        source: "recovery.stalled_review_sweep",
+        reviewPathConsumedRef: `stalled-review:${issue.id}:${priorWakes.length + 1}`,
+      },
+      reviewAttention: attention,
+      existingWake: false,
+    });
+    if (decision.kind !== "enqueue") return false;
+    const queued = await deps
+      .enqueueWakeup(agentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+        idempotencyKey: decision.idempotencyKey,
+        payload: decision.payload,
+        contextSnapshot: decision.contextSnapshot,
+        requestedByActorType: "system",
+        requestedByActorId: "recovery",
+      })
+      .catch((error: unknown) => {
+        if (isReviewPathRecoveryIdempotencyConflict(error)) return null;
+        throw error;
+      });
+    return Boolean(queued);
+  }
+
   async function reconcileStrandedAssignedIssues(opts?: {
     issueCreatedAtGte?: Date | null;
   }) {
@@ -5164,6 +5247,8 @@ export function recoveryService(
     }
 
     for (const issue of candidates) {
+      // AGE-10245: one candidate that throws must not abort the pass for the rest.
+      try {
       if (issue.originKind === "chat_channel") {
         await settleSlackConversation(db, issue.companyId, issue.id);
         const [current] = await db.select({ externalConversationState: externalConversationStateSql() })
@@ -5263,7 +5348,37 @@ export function recoveryService(
       // previous owner. The legacy continuation skips it (owner_changed), so the
       // current assignee gets the normal initial dispatch below, once per handover.
       let ownerChangedTodoDispatchKey: string | null = null;
-      if (latestRun?.status === "succeeded" && issue.status !== "in_review") {
+      // A non-invokable owner can never run the legacy continuation; the
+      // repair would skip silently forever. Fall through to the board
+      // escalation below (assignment unchanged, no wake).
+      const legacyOwner = latestRun?.status === "succeeded" && issue.status !== "in_review"
+        ? await getAgent(agentId)
+        : null;
+      const legacyOwnerUninvokable = Boolean(
+        legacyOwner &&
+        legacyOwner.companyId === issue.companyId &&
+        !isAgentAwaitingSetup(legacyOwner) &&
+        legacyOwner.status !== "paused" &&
+        !(await isAgentInvokable(legacyOwner)) &&
+        !(await hasPendingWakeInteraction(issue.companyId, issue.id)) &&
+        (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id))?.ownerType !== "board" &&
+        !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)),
+      );
+      // A pending interaction owns the wait: neither the legacy continuation
+      // nor the board escalation may act while it is open.
+      if (
+        legacyOwner &&
+        legacyOwner.companyId === issue.companyId &&
+        !legacyOwnerUninvokable &&
+        !isAgentAwaitingSetup(legacyOwner) &&
+        legacyOwner.status !== "paused" &&
+        !(await isAgentInvokable(legacyOwner)) &&
+        (await hasPendingWakeInteraction(issue.companyId, issue.id))
+      ) {
+        result.skipped += 1;
+        continue;
+      }
+      if (latestRun?.status === "succeeded" && issue.status !== "in_review" && !legacyOwnerUninvokable) {
         const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
         if (source?.runtimeMode !== "native") {
           const outcome = await reconcileLegacyContinuation(latestRun.id);
@@ -5305,6 +5420,22 @@ export function recoveryService(
         continue;
       }
       if (issue.status !== "in_review" && !agentInvokable) {
+        if (
+          latestRun?.agentId === agentId &&
+          (await readChatControlRecoveryStop(db, {
+            companyId: issue.companyId,
+            issueId: issue.id,
+            agentId,
+            sourceRunId: latestRun.id,
+          })).kind !== "clear"
+        ) {
+          result.skipped += 1;
+          continue;
+        }
+        if (isOperatorCancelledRun(latestRun, agentId)) {
+          result.operatorCancelExempted += 1;
+          continue;
+        }
         const classification = classifyContinuationFailure(latestRun);
         if (
           classification.kind === "deliberate_wait_without_target" ||
@@ -5360,6 +5491,54 @@ export function recoveryService(
         issue.companyId,
         issue.id,
       );
+      // The one board action the agent may take over is the legacy hold of the run itself.
+      const isOwnLegacyHold =
+        activeRecoveryAction?.cause === LEGACY_RECOVERY_CAUSE &&
+        latestRun != null &&
+        activeRecoveryAction.fingerprint === `legacy-execution:${latestRun.id}`;
+      if (activeRecoveryAction?.ownerType === "board" && !isOwnLegacyHold) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // AGE-8770: an interrupted legacy run is reconciled by its assigned agent,
+      // not parked until the board does it. The agent verifies recorded work and
+      // continues in a fresh turn; the hold is closed here so later passes do not
+      // wake again. Bounded per run chain; beyond it the board hold/escalation below applies.
+      if (
+        issue.status !== "in_review" &&
+        latestRun?.agentId === agentId &&
+        ["failed", "timed_out", "interrupted", "cancelled"].includes(latestRun.status) &&
+        !isOperatorCancelledRun(latestRun, agentId) &&
+        (
+          await readChatControlRecoveryStop(db, {
+            companyId: issue.companyId,
+            issueId: issue.id,
+            agentId,
+            sourceRunId: latestRun.id,
+          })
+        ).kind === "clear" &&
+        !(await isInvocationBudgetBlocked(issue, agentId)) &&
+        !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc))
+      ) {
+        const reconciliation = await reconcileLegacyHoldWithAgent(db, {
+          companyId: issue.companyId,
+          issueId: issue.id,
+          agentId,
+          sourceRunId: latestRun.id,
+          deliver: (actionId) => deliverReconciledExecutions(
+            db, deps.enqueueWakeup as unknown as Parameters<typeof deliverReconciledExecutions>[1], { actionId }),
+        });
+        if (reconciliation === "reconciled") {
+          result.continuationRequeued += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+        if (reconciliation === "already_reconciled") {
+          result.skipped += 1;
+          continue;
+        }
+      }
       if (activeRecoveryAction?.ownerType === "board") {
         result.skipped += 1;
         continue;
@@ -5801,7 +5980,12 @@ export function recoveryService(
 
       if (issue.status === "in_review") {
         if (!participantAgentId || !pendingExecutionState) {
-          result.skipped += 1;
+          if (agentInvokable && await wakeStalledReviewWithoutOwner(issue, latestRun)) {
+            result.reviewParticipantRequeued += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
           continue;
         }
         const participantLatestRun = participantLatestRunForRecovery;
@@ -6455,6 +6639,13 @@ export function recoveryService(
         }
       } else {
         result.skipped += 1;
+      }
+      } catch (err) {
+        result.skipped += 1;
+        logger.error(
+          { err, issueId: issue.id, companyId: issue.companyId },
+          "stranded assigned issue recovery failed for one issue; continuing with the next",
+        );
       }
     }
 
@@ -7221,6 +7412,19 @@ export function recoveryService(
     reconcileResolvedDependencyWakeBackstop,
     reconcileBacklogBlockerAlarms: (opts?: { now?: Date; companyId?: string | null; runId?: string | null }) =>
       reconcileBacklogBlockerAlarms(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
+    reconcileBlockedStaleIssues: (opts?: BlockedStaleRecoveryOptions) =>
+      reconcileBlockedStaleIssues(
+        db,
+        {
+          enqueueWakeup: deps.enqueueWakeup,
+          isIssueBusy: async (companyId, issueId, agentId) =>
+            (await hasActiveExecutionPath(companyId, issueId, agentId)) ||
+            (await hasQueuedIssueWake(companyId, issueId, agentId)),
+        },
+        opts,
+      ),
+    reconcileTerminalBlockerWakes: (opts?: { now?: Date; companyId?: string | null }) =>
+      reconcileTerminalBlockerWakes(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
     readRecoveryTimerIntervalMs,
   };
 }

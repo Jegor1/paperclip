@@ -42,7 +42,8 @@ import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { assetService } from "../assets.js";
 import { workspaceFileResourceService } from "../workspace-file-resources.js";
-import { badRequest, forbidden, notFound, HttpError } from "../../errors.js";
+import { badRequest, forbidden, notFound, unprocessable, HttpError } from "../../errors.js";
+import { agentBlockersGuardError } from "../issue-agent-guards.js";
 import { runnerApiCatalog, searchRunnerApi } from "./runner-api-catalog.js";
 import { executeRunnerApi, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiFile } from "./runner-api-client.js";
 import { acquireRunnerApiResponseSlot, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
@@ -1604,7 +1605,19 @@ export class PaperclipRunnerToolAuthority {
     }
     const blockedByIssueIds = input.blockedByTaskIds.map(requiredString);
     return this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx) => {
-      const updated = await issueService(tx).update(this.binding.issueId, {
+      const issues = issueService(tx);
+      // Stessa regola della rotta PATCH: un task blocked non resta senza blocker vivo.
+      const current = await issues.getById(this.binding.issueId);
+      if (current?.status === "blocked") {
+        const error = await agentBlockersGuardError(issues, {
+          companyId: current.companyId,
+          existingIssueId: current.id,
+          blockedByIssueIds,
+          unblockDescriptor: current.unblockDescriptor as { owner?: unknown } | null,
+        });
+        if (error) throw unprocessable(error);
+      }
+      const updated = await issues.update(this.binding.issueId, {
         blockedByIssueIds,
         actorAgentId: this.binding.agentId,
       }, tx);

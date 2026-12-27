@@ -70,6 +70,8 @@ interface IssueUpdateOptions extends BaseClientOptions {
   status?: string;
   priority?: string;
   assigneeAgentId?: string;
+  assigneeUserId?: string;
+  clearAssigneeUser?: boolean;
   projectId?: string;
   goalId?: string;
   parentId?: string;
@@ -331,6 +333,8 @@ export function registerIssueCommands(program: Command): void {
       .option("--status <status>", "Issue status")
       .option("--priority <priority>", "Issue priority")
       .option("--assignee-agent-id <id>", "Assignee agent ID")
+      .option("--assignee-user-id <id>", "Assignee user ID (human); clears the agent assignee")
+      .option("--clear-assignee-user", "Remove the human assignee")
       .option("--project-id <id>", "Project ID")
       .option("--goal-id <id>", "Goal ID")
       .option("--parent-id <id>", "Parent issue ID")
@@ -341,12 +345,13 @@ export function registerIssueCommands(program: Command): void {
       .action(async (issueId: string, opts: IssueUpdateOptions) => {
         try {
           const ctx = resolveCommandContext(opts);
+          const assignee = resolveAssigneeUpdate(opts);
           const payload = updateIssueSchema.parse({
             title: opts.title,
             description: opts.description,
             status: opts.status,
             priority: opts.priority,
-            assigneeAgentId: opts.assigneeAgentId,
+            ...assignee,
             projectId: opts.projectId,
             goalId: opts.goalId,
             parentId: opts.parentId,
@@ -1378,6 +1383,30 @@ function parseOptionalInt(value: string | undefined): number | undefined {
     throw new Error(`Invalid integer value: ${value}`);
   }
   return parsed;
+}
+
+/**
+ * An issue can only have one assignee: setting one kind explicitly nulls the other,
+ * so a reassignment between a human and an agent works in a single PATCH.
+ */
+function resolveAssigneeUpdate(opts: IssueUpdateOptions): {
+  assigneeAgentId?: string | null;
+  assigneeUserId?: string | null;
+} {
+  if (opts.assigneeAgentId && opts.assigneeUserId) {
+    throw new Error("--assignee-agent-id cannot be combined with --assignee-user-id");
+  }
+  if (opts.assigneeUserId && opts.clearAssigneeUser) {
+    throw new Error("--assignee-user-id cannot be combined with --clear-assignee-user");
+  }
+  if (opts.assigneeAgentId) {
+    return { assigneeAgentId: opts.assigneeAgentId, assigneeUserId: null };
+  }
+  if (opts.assigneeUserId) {
+    return { assigneeUserId: opts.assigneeUserId, assigneeAgentId: null };
+  }
+  if (opts.clearAssigneeUser) return { assigneeUserId: null };
+  return {};
 }
 
 function parseHiddenAt(value: string | undefined): string | null | undefined {

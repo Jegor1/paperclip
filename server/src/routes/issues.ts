@@ -1,5 +1,6 @@
 import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
+import { agentBlockersGuardError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
 import { assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
@@ -6951,7 +6952,7 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: { resumeIntent?: boolean; parkToBacklog?: boolean } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -6998,7 +6999,8 @@ export function issueRoutes(
       return false;
     }
 
-    if (issue.status === "blocked") {
+    // Parking blocked -> backlog keeps the blockers: it is not a resume.
+    if (issue.status === "blocked" && options.parkToBacklog !== true) {
       const readiness = await svc.getDependencyReadiness(issue.id);
       if (readiness.unresolvedBlockerCount > 0) {
         res.status(409).json({
@@ -12563,6 +12565,19 @@ export function issueRoutes(
         return;
       }
     }
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: rawCreateBody.assigneeUserId,
+        description: rawCreateBody.description,
+        creatorAgentId: req.actor.agentId,
+      });
+      if (createBody.status === "blocked") {
+        await assertAgentBlockedAllowed(req, {
+          companyId,
+          existingIssueId: null,
+          blockedByIssueIds: Array.isArray(createBody.blockedByIssueIds) ? createBody.blockedByIssueIds : [],
+          unblockDescriptor: (createBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
+        });
+      }
       const createAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId }),
         parentIssueId: createBody.parentId ?? null,
@@ -12925,6 +12940,19 @@ export function issueRoutes(
           ? { assigneeAgentId: normalizedAssigneeAgentId }
           : {}),
       };
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: createBody.assigneeUserId,
+        description: createBody.description,
+        creatorAgentId: req.actor.agentId,
+      });
+      if (createBody.status === "blocked") {
+        await assertAgentBlockedAllowed(req, {
+          companyId: parent.companyId,
+          existingIssueId: null,
+          blockedByIssueIds: Array.isArray(createBody.blockedByIssueIds) ? createBody.blockedByIssueIds : [],
+          unblockDescriptor: (createBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
+        });
+      }
       const childAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId: parent.companyId, parentId: parent.id }),
         parentIssueId: parent.id,
@@ -13164,6 +13192,19 @@ export function issueRoutes(
             ? { assigneeAgentId: normalizedAssigneeAgentId }
             : {}),
         };
+        assertAgentHumanAssignmentAllowed(req, {
+          assigneeUserId: childBody.assigneeUserId,
+          description: childBody.description,
+          creatorAgentId: req.actor.agentId,
+        });
+        if (childBody.status === "blocked") {
+          await assertAgentBlockedAllowed(req, {
+            companyId: sourceIssue.companyId,
+            existingIssueId: null,
+            blockedByIssueIds: Array.isArray(childBody.blockedByIssueIds) ? childBody.blockedByIssueIds : [],
+            unblockDescriptor: (childBody as { unblockDescriptor?: { owner?: unknown } | null }).unblockDescriptor,
+          });
+        }
         requestedChildren.push(childBody);
         assertNoAgentHostWorkspaceCommandMutation(
           req,
@@ -13810,6 +13851,47 @@ export function issueRoutes(
     if (active) throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
   }
 
+  // AGE-11038 A: un agente non porta un task in blocked senza un blocker vivo.
+  async function assertAgentBlockedAllowed(
+    req: Request,
+    input: {
+      companyId: string;
+      existingIssueId: string | null;
+      blockedByIssueIds: string[] | null;
+      unblockDescriptor?: { owner?: unknown } | null;
+    },
+  ) {
+    if (req.actor.type !== "agent") return;
+    if ((await resolveTaskWatchdogMutationScope(db, req.actor)).kind !== "none") return;
+    const error = await agentBlockersGuardError(svc, {
+      companyId: input.companyId,
+      existingIssueId: input.existingIssueId,
+      blockedByIssueIds: input.blockedByIssueIds,
+      unblockDescriptor: input.unblockDescriptor,
+    });
+    if (error) throw unprocessable(error);
+  }
+
+  // AGE-11038 B: un agente non assegna task a utenti umani senza il marcatore per-jegor.
+  function assertAgentHumanAssignmentAllowed(
+    req: Request,
+    input: {
+      assigneeUserId: unknown;
+      currentAssigneeUserId?: string | null;
+      description: string | null | undefined;
+      creatorAgentId: string | null | undefined;
+    },
+  ) {
+    if (req.actor.type !== "agent") return;
+    if (typeof input.assigneeUserId !== "string") return;
+    if (input.assigneeUserId === (input.currentAssigneeUserId ?? null)) return;
+    const error = agentHumanAssignmentError({
+      description: input.description,
+      creatorAgentId: input.creatorAgentId,
+    });
+    if (error) throw unprocessable(error);
+  }
+
   router.patch(
     "/issues/:id",
     captureVerificaField,
@@ -14132,7 +14214,9 @@ export function issueRoutes(
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
         !deliberateWaitReleaseAuthorized &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          parkToBacklog: isBlocked && updateFields.status === "backlog",
+        }))
       ) {
         return;
       }
@@ -14433,9 +14517,22 @@ export function issueRoutes(
             );
         }
       }
+      assertAgentHumanAssignmentAllowed(req, {
+        assigneeUserId: req.body.assigneeUserId,
+        currentAssigneeUserId: existing.assigneeUserId,
+        description: typeof req.body.description === "string" ? req.body.description : existing.description,
+        creatorAgentId: existing.createdByAgentId,
+      });
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
+      // Un agente che resta in blocked ma sostituisce i blocker (es. lista vuota o
+      // blocker chiusi) lascia il task senza nessuno che lo risvegli: stessa guardia.
+      const replacingBlockersWhileBlocked =
+        existing.status === "blocked" &&
+        nextStatus === "blocked" &&
+        req.actor.type === "agent" &&
+        (Array.isArray(req.body.blockedByIssueIds) || req.body.unblockDescriptor === null);
+      if (enteringBlocked || replacingBlockersWhileBlocked) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -14483,7 +14580,21 @@ export function issueRoutes(
             .limit(1)
             .then((rows) => rows[0] ?? null),
         ]);
+        if (!pendingInteraction && !pendingApproval) {
+          await assertAgentBlockedAllowed(req, {
+            companyId: existing.companyId,
+            existingIssueId: existing.id,
+            blockedByIssueIds: requestedBlockerIds,
+            // Il descrittore esistente vale solo se la richiesta non lo nomina: un null esplicito lo toglie.
+            unblockDescriptor:
+              descriptor ??
+              (replacingBlockersWhileBlocked && req.body.unblockDescriptor === undefined
+                ? existing.unblockDescriptor
+                : null),
+          });
+        }
         if (
+          enteringBlocked &&
           !hasUnresolvedBlocker &&
           !pendingInteraction &&
           !pendingApproval &&
@@ -15955,7 +16066,16 @@ export function issueRoutes(
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
           for (const dependent of dependents) {
             if (dependent.status === "blocked") {
-              await svc.update(dependent.id, { status: "todo" });
+              // A dependent that cannot be updated (e.g. stale execution
+              // workspace) must not crash the server: log and still wake.
+              try {
+                await svc.update(dependent.id, { status: "todo" });
+              } catch (err) {
+                logger.warn(
+                  { err, dependentIssueId: dependent.id },
+                  "failed to move resolved dependent back to todo",
+                );
+              }
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -16199,7 +16319,9 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().catch((err) =>
+        logger.error({ err, issueId: issue.id }, "issue update follow-up failed"),
+      );
 
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
@@ -19548,7 +19670,16 @@ export function issueRoutes(
           );
           for (const dependent of dependents) {
             if (dependent.status === "blocked") {
-              await svc.update(dependent.id, { status: "todo" });
+              // A dependent that cannot be updated (e.g. stale execution
+              // workspace) must not crash the server: log and still wake.
+              try {
+                await svc.update(dependent.id, { status: "todo" });
+              } catch (err) {
+                logger.warn(
+                  { err, dependentIssueId: dependent.id },
+                  "failed to move resolved dependent back to todo",
+                );
+              }
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -19658,7 +19789,12 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().catch((err) =>
+        logger.error(
+          { err, issueId: currentIssue.id },
+          "issue comment follow-up failed",
+        ),
+      );
 
 
       await queueTaskWatchdogEvaluation(currentIssue, actor.runId);

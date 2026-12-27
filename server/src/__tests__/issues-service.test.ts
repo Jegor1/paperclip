@@ -3286,6 +3286,92 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     });
   });
 
+  describe("update execution workspace revalidation", () => {
+    async function seedMismatchedWorkspace() {
+      const companyId = randomUUID();
+      const projectId = randomUUID();
+      const otherProjectId = randomUUID();
+      const otherProjectWorkspaceId = randomUUID();
+      const executionWorkspaceId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Paperclip",
+        issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      });
+      await db.insert(projects).values([
+        { id: projectId, companyId, name: "Project A", status: "in_progress" },
+        { id: otherProjectId, companyId, name: "Project B", status: "in_progress" },
+      ]);
+      await db.insert(projectWorkspaces).values({
+        id: otherProjectWorkspaceId,
+        companyId,
+        projectId: otherProjectId,
+        name: "B workspace",
+        isPrimary: true,
+        sharedWorkspaceKey: "b-key",
+      });
+      await db.insert(executionWorkspaces).values({
+        id: executionWorkspaceId,
+        companyId,
+        projectId: otherProjectId,
+        projectWorkspaceId: otherProjectWorkspaceId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "B worktree",
+        status: "active",
+        providerType: "git_worktree",
+        providerRef: `/tmp/${executionWorkspaceId}`,
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        title: "Legacy mismatched issue",
+        status: "blocked",
+        priority: "medium",
+        executionWorkspaceId,
+      });
+      return { companyId, projectId, otherProjectId, executionWorkspaceId, issueId };
+    }
+
+    it("does not revalidate an unchanged mismatched execution workspace on a status-only update", async () => {
+      const { issueId, executionWorkspaceId } = await seedMismatchedWorkspace();
+      const updated = await svc.update(issueId, { status: "todo" });
+      expect(updated?.status).toBe("todo");
+      expect(updated?.executionWorkspaceId).toBe(executionWorkspaceId);
+    });
+
+    it("still rejects setting an execution workspace from another project", async () => {
+      const { issueId, companyId, otherProjectId } = await seedMismatchedWorkspace();
+      const projectId = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId, name: "Project C", status: "in_progress" });
+      const wsId = randomUUID();
+      await db.insert(executionWorkspaces).values({
+        id: wsId,
+        companyId,
+        projectId: otherProjectId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "B worktree 2",
+        status: "active",
+        providerType: "git_worktree",
+        providerRef: `/tmp/${wsId}`,
+      });
+      await expect(
+        svc.update(issueId, { projectId, executionWorkspaceId: wsId }),
+      ).rejects.toMatchObject({ status: 422 });
+    });
+
+    it("still rejects changing projectId when the stored workspace belongs to a different project", async () => {
+      const { issueId, companyId } = await seedMismatchedWorkspace();
+      const projectId = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId, name: "Project D", status: "in_progress" });
+      await expect(svc.update(issueId, { projectId })).rejects.toMatchObject({ status: 422 });
+    });
+  });
+
   it("inherits responsible user for agent-created child issues", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

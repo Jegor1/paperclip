@@ -47,6 +47,23 @@ describe("issue subresource commands", () => {
     vi.restoreAllMocks();
   });
 
+  it("sends the right assignee fields on issue update", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse()));
+    vi.stubGlobal("fetch", fetchMock);
+    const AGENT_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const body = (i: number) => JSON.parse(String(fetchMock.mock.calls[i]?.[1]?.body));
+
+    await run(["issue", "update", ISSUE_ID, "--assignee-agent-id", AGENT_ID]);
+    await run(["issue", "update", ISSUE_ID, "--assignee-user-id", "user-1"]);
+    await run(["issue", "update", ISSUE_ID, "--clear-assignee-user"]);
+    await run(["issue", "update", ISSUE_ID, "--title", "x"]);
+
+    expect(body(0)).toEqual({ assigneeAgentId: AGENT_ID, assigneeUserId: null });
+    expect(body(1)).toEqual({ assigneeUserId: "user-1", assigneeAgentId: null });
+    expect(body(2)).toEqual({ assigneeUserId: null });
+    expect(body(3)).toEqual({ title: "x" });
+  });
+
   it("wraps core issue get, update, and delete endpoints", async () => {
     const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse()));
     vi.stubGlobal("fetch", fetchMock);

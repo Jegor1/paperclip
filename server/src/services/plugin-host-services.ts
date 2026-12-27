@@ -1,3 +1,5 @@
+import { unprocessable } from "../errors.js";
+import { agentBlockersGuardError } from "./issue-agent-guards.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1274,6 +1276,17 @@ export function buildHostServices(
   }) => {
     const existing = requireInCompany("Issue", await issues.getById(params.issueId), params.companyId);
     const previous = await issues.getRelationSummaries(params.issueId);
+    // Stessa regola della rotta PATCH: un'azione di plugin per conto di un agente
+    // non lascia un task blocked senza blocker vivo (aggiungere blocker non puo' orfanare).
+    if (params.actorAgentId && existing.status === "blocked" && params.mutation !== "add") {
+      const guardError = await agentBlockersGuardError(issues, {
+        companyId: params.companyId,
+        existingIssueId: params.issueId,
+        blockedByIssueIds: params.blockedByIssueIds,
+        unblockDescriptor: existing.unblockDescriptor as { owner?: unknown } | null,
+      });
+      if (guardError) throw unprocessable(guardError);
+    }
     await issues.update(params.issueId, {
       blockedByIssueIds: params.blockedByIssueIds,
       actorAgentId: params.actorAgentId ?? null,

@@ -2385,8 +2385,22 @@
     {
       "idx": 342,
       "version": "7",
+      "when": 1798063541986,
+      "tag": "0342_hard_lady_bullseye",
+      "breakpoints": true
+    },
+    {
+      "idx": 343,
+      "version": "7",
+      "when": 1798064047159,
+      "tag": "0343_clipcity_ledger_append_only",
+      "breakpoints": true
+    },
+    {
+      "idx": 344,
+      "version": "7",
       "when": 1797868800000,
-      "tag": "0342_deliberate_wait_board_owner_to_assignee",
+      "tag": "0344_deliberate_wait_board_owner_to_assignee",
       "breakpoints": true
     }
   ]
