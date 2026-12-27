@@ -305,8 +305,14 @@ export function clipcityEconomyService(db: Db) {
   }
 
   async function shopList(companyId: string) {
-    return db.select({ id: clipcityShops.id, name: clipcityShops.name, kind: clipcityShops.kind })
+    const shops = await db.select({ id: clipcityShops.id, name: clipcityShops.name, kind: clipcityShops.kind })
       .from(clipcityShops).where(and(eq(clipcityShops.companyId, companyId), eq(clipcityShops.active, true)));
+    return Promise.all(shops.map(async (shop) => {
+      const wares = await db.select({ name: clipcityItems.name }).from(clipcityItems)
+        .where(and(eq(clipcityItems.companyId, companyId), eq(clipcityItems.shopId, shop.id)))
+        .orderBy(clipcityItems.name).limit(3);
+      return { ...shop, sells: wares.map((ware) => ware.name) };
+    }));
   }
 
   async function shopItems(companyId: string, shopId: string) {

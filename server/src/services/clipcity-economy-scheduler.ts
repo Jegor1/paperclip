@@ -77,14 +77,6 @@ export function registerClipcityEconomyWork(db: Db,
   now: () => Date = () => new Date()) {
   const jobs = clipcityEconomyJobs(db);
   let configured = false;
-  const price = async (companyId: string, key: string) => {
-    const rows = await db.select({ key: clipcityParams.key, value: clipcityParams.valueJson })
-      .from(clipcityParams).where(eq(clipcityParams.companyId, companyId));
-    const found = rows.find((row) => row.key === key)?.value;
-    if (found === undefined) return null;
-    if (!Number.isSafeInteger(found) || Number(found) < 0) throw new Error(`Invalid city price ${key}`);
-    return Number(found);
-  };
   return coordinator.register(DELIVERY_QUEUES.clipcityEconomy, {
     retryMs: 60_000,
     hasPending: async () => false,
@@ -100,6 +92,15 @@ export function registerClipcityEconomyWork(db: Db,
       const month = day.slice(0, 7);
       const errors: unknown[] = [];
       for (const { companyId } of companies) {
+        const prices = new Map((await db.select({ key: clipcityParams.key, value: clipcityParams.valueJson })
+          .from(clipcityParams).where(eq(clipcityParams.companyId, companyId)))
+          .map((row) => [row.key, row.value]));
+        const price = (key: string) => {
+          const value = prices.get(key);
+          if (value === undefined) return null;
+          if (!Number.isSafeInteger(value) || Number(value) < 0) throw new Error(`Invalid city price ${key}`);
+          return Number(value);
+        };
         for (const job of dueEconomyJobs(at)) {
           if (signal.aborted) return;
           try {
@@ -107,20 +108,20 @@ export function registerClipcityEconomyWork(db: Db,
               case "regulator": await jobs.runMonthlyRegulator(companyId, month); break;
               case "salary": await jobs.runDailyPay(companyId, day); break;
               case "rent": {
-                const amount = await price(companyId, "monthly_rent_coins");
+                const amount = price("monthly_rent_coins");
                 if (amount !== null) await jobs.runRent(companyId,
                   romanInstant(clock.year, clock.month, 1, 0, 10), { monthlyRentCoins: amount });
                 break;
               }
               case "disk": {
-                const amount = await price(companyId, "coins_per_gib");
+                const amount = price("coins_per_gib");
                 if (amount !== null) await jobs.runDiskBills(companyId, month, { coinsPerGiB: amount });
                 break;
               }
               case "bonus": await jobs.runMonthlyBonus(companyId, priorTwoMonths(month), `${month}-01`, read); break;
               case "wealth": await jobs.assignWealthTasks(companyId, day); break;
               case "breakfast": case "lunch": case "dinner": {
-                const amount = await price(companyId, "daily_food_coins");
+                const amount = price("daily_food_coins");
                 if (amount !== null) await jobs.runFood(companyId, job,
                   romanInstant(clock.year, clock.month, clock.day, SCHEDULE[job].hour, SCHEDULE[job].minute),
                   { dailyFoodCoins: amount });
