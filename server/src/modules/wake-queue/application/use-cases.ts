@@ -65,10 +65,13 @@ function isExecutionReviewParticipantRecoveryEligibleRun(run: Pick<RunSnapshot, 
     || isExecutionReviewParticipantRecoveryRun(run);
 }
 
-function didAutomaticRecoveryFail(
-  run: Pick<RunSnapshot, "status" | "contextSnapshot">,
+export function didAutomaticRecoveryFail(
+  run: Pick<RunSnapshot, "status" | "contextSnapshot"> & Partial<Pick<RunSnapshot, "errorCode">>,
   expectedRetryReason: "assignment_recovery" | "issue_continuation_needed",
 ): boolean {
+  // AGE-11875: a run stopped only because the issue was handed to someone else
+  // did not fail: it never spends the retry budget nor counts as a failed recovery.
+  if (run.errorCode === "issue_reassigned") return false;
   const latestRetryReason = readNonEmptyString(run.contextSnapshot.retryReason);
   return latestRetryReason === expectedRetryReason && UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.has(run.status);
 }
