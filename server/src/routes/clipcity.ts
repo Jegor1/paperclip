@@ -3,6 +3,8 @@ import type { Db } from "@paperclipai/db";
 import { badRequest } from "../errors.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { MAX_TILE_SIZE, TILE_SIZE, clipcityService, type ClipcityServiceOptions } from "../services/clipcity.js";
+import { factoryBudgetSnapshot, factoryBudgetSnapshots } from "../services/clipcity-factory-budget.js";
+import { clipcityEconomyService } from "../services/clipcity-economy.js";
 
 const BASE = "/companies/:companyId/clipcity";
 
@@ -31,6 +33,21 @@ export function clipcityRoutes(db: Db, options: ClipcityServiceOptions = {}) {
     const size = tileIndex(req.query.size, "size", TILE_SIZE);
     if (size < 1 || size > MAX_TILE_SIZE) throw badRequest(`size must be between 1 and ${MAX_TILE_SIZE}`);
     res.json(await service.getTile(req.params.companyId as string, col, row, size));
+  });
+  router.get(`${BASE}/factories/:factoryId/budget`, async (req, res) => {
+    const month = req.query.month;
+    if (typeof month !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+      throw badRequest("Expected month YYYY-MM");
+    res.json(await factoryBudgetSnapshot(db, req.params.companyId as string, req.params.factoryId as string, month));
+  });
+  router.get(`${BASE}/factories/budgets`, async (req, res) => {
+    const month = req.query.month;
+    if (typeof month !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+      throw badRequest("Expected month YYYY-MM");
+    res.json(await factoryBudgetSnapshots(db, req.params.companyId as string, month));
+  });
+  router.get(`${BASE}/agents/:agentId/statement`, async (req, res) => {
+    res.json(await clipcityEconomyService(db).statement(req.params.companyId as string, req.params.agentId as string));
   });
   return router;
 }
