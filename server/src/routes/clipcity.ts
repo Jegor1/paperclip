@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { badRequest } from "../errors.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { clipcityDirectorService, type ClipcityDirectorOptions } from "../services/clipcity-director.js";
+import { clipcityStateService, subscribeStateDiffs } from "../services/clipcity-state.js";
 import { MAX_TILE_SIZE, TILE_SIZE, clipcityService, type ClipcityServiceOptions } from "../services/clipcity.js";
 
 const BASE = "/companies/:companyId/clipcity";
@@ -18,6 +19,7 @@ export function clipcityRoutes(db: Db, options: ClipcityServiceOptions & Clipcit
   const router = Router();
   const service = clipcityService(db, options);
   const director = clipcityDirectorService(db, options);
+  const stateService = clipcityStateService(db);
   router.use(BASE, (req, res, next) => {
     assertCompanyAccess(req, req.params.companyId as string);
     assertBoard(req);
@@ -56,6 +58,35 @@ export function clipcityRoutes(db: Db, options: ClipcityServiceOptions & Clipcit
   router.put(`${BASE}/params/:key`, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     res.json(await director.setParam(req.params.companyId as string, req.actor.userId ?? "board", req.params.key as string, body.value));
+  });
+  router.get(`${BASE}/state`, async (req, res) => {
+    const raw = req.query.since;
+    if (raw !== undefined && (typeof raw !== "string" || !/^\d{1,15}$/.test(raw))) throw badRequest("Invalid since");
+    const since = raw === undefined ? 0 : Number(raw);
+    res.json(await stateService.statesSince(req.params.companyId as string, since));
+  });
+  router.get(`${BASE}/stream`, async (req, res) => {
+    const companyId = req.params.companyId as string;
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "private, no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    const send = (diff: unknown) => res.write(`event: state\ndata: ${JSON.stringify(diff)}\n\n`);
+    const unsubscribe = subscribeStateDiffs(companyId, send);
+    const keepAlive = setInterval(() => res.write(": keep-alive\n\n"), 15_000);
+    keepAlive.unref?.();
+    req.on("close", () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
+    try {
+      const { stateVersion, states } = await stateService.statesSince(companyId, 0);
+      send({ stateVersion, states });
+    } catch {
+      res.write(": snapshot-unavailable\n\n");
+    }
   });
   return router;
 }

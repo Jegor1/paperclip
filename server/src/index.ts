@@ -175,6 +175,7 @@ import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
+import { startClipcityLiveState } from "./services/clipcity-state.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
@@ -1288,6 +1289,7 @@ async function startServerWithDatabaseTeardown(
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
+  startClipcityLiveState(db as any, (err, companyId) => logger.warn({ err, companyId }, "building state round failed"));
 
   try {
     const result = await startupTimeline.precondition("runtime_control_operations", () => workspaceOperationService(db as any)
