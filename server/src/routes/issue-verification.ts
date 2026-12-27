@@ -18,7 +18,7 @@ const requestSchema = z.object({
   motivo: z.string().min(1),
   approvatoreAgentId: z.string().uuid().nullish(),
 });
-const firstWriteSchema = z.object({ testo: z.string().min(1) });
+const firstWriteSchema = z.object({ testo: z.string().min(1), approvalId: z.string().uuid().optional() });
 const decisionSchema = z.object({
   decisione: z.enum(["approva", "respingi"]),
   motivazione: z.string().min(1),
@@ -95,7 +95,7 @@ export function registerIssueVerificationRoutes(
     const { info, actor } = actorOf(req);
     // Prima la riga autorevole: se la connessione esclusiva manca (ed è richiesta) o fallisce, niente cambia e niente 201.
     const scrittura = await writeFirstVerifica({ issueId: issue.id, companyId: issue.companyId, testo: parsed.data.testo,
-      agentId: actor.agentId ?? null, userId: actor.userId ?? null });
+      agentId: actor.agentId ?? null, userId: actor.userId ?? null, approvalId: parsed.data.approvalId ?? null });
     // "gia-presente" qui vuol dire lo stesso testo, rimasto in tabella da un tentativo la cui copia nella descrizione
     // non era riuscita: si completa la copia. Un testo diverso è già 409 (verifica_presente_diversa).
     const base = (issue.description ?? "").replace(/\s+$/g, "");

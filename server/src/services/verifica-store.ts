@@ -103,7 +103,7 @@ export type VerificaWriter = {
    * Prima scrittura (alla creazione, o su un task che non ce l'ha). Se la riga c'è già (task che ha la sua Verifica,
    * o riga rimasta da un tentativo il cui commit non è riuscito) non la tocca e dice se il testo è lo stesso.
    */
-  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
+  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null; approvalId?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
   /** Modifica approvata da un vendor diverso (o da Jegor). */
   updateApproved(input: { issueId: string; testo: string; approvalId: string }): Promise<void>;
 };
@@ -134,7 +134,7 @@ export function setVerificaWriter(next: VerificaWriter | null, options: { requir
  * riga resta com'era.
  */
 export async function writeFirstVerifica(input: {
-  issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null;
+  issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null; approvalId?: string | null;
 }): Promise<"scritta" | "gia-presente" | "non-configurata"> {
   if (!writer) {
     if (!required) return "non-configurata";
