@@ -5,7 +5,6 @@ import {
   LEGACY_RECOVERY_CAUSE,
   legacyExecutionNeedsReconciliation,
   legacyExecutionNeedsReconciliationWithEvidence,
-  legacyReconciliationRunFields,
   terminalizeLegacyExecution,
 } from "./legacy-execution-recovery.js";
 import { markExecutionReconciliation, validateExecutionReconciliation } from "./execution-recovery-resolution.js";
@@ -86,7 +85,7 @@ export async function reconcileLegacyHoldWithAgent(
     deliver?: (actionId: string) => Promise<unknown> },
 ): Promise<LegacyHoldAgentReconciliationOutcome> {
   const { companyId, issueId, agentId } = input;
-  const [source] = await db.select(legacyReconciliationRunFields).from(heartbeatRuns).where(and(
+  const [source] = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, input.sourceRunId),
   ));
   if (!source || source.agentId !== agentId || source.runtimeMode !== "legacy" ||

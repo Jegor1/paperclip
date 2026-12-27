@@ -102,7 +102,7 @@ import {
   legacyExecutionNeedsReconciliationWithEvidence,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
-import { reconcileLegacyHoldWithAgent, RESTART_INTERRUPTION_CODES } from "../legacy-hold-agent-reconciliation.js";
+import { reconcileLegacyHoldWithAgent } from "../legacy-hold-agent-reconciliation.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
