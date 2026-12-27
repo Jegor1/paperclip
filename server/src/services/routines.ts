@@ -1,4 +1,5 @@
 import { verifyAppWebhook } from "./app-webhook.js";
+import { resolveInvokableRoutineAssignee } from "./routine-assignee-fallback.js";
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
@@ -3212,6 +3213,10 @@ export function routineService(
 
       let triggered = 0;
       for (const row of due) {
+        // A failure on one row must not lose its firing nor stop the other rows.
+        let restoreClaim: { from: Date; to: Date } | null = null;
+        let dispatchedForRow = 0;
+        try {
         if (!row.trigger.nextRunAt || !row.trigger.cronExpression || !row.trigger.timezone) continue;
 
         // Suppress scheduled firings while the routine's project is paused. The tick is still
@@ -3256,6 +3261,7 @@ export function routineService(
           .returning({ id: routineTriggers.id })
           .then((rows) => rows[0] ?? null);
         if (!claimed) continue;
+        restoreClaim = { from: row.trigger.nextRunAt, to: claimedNextRunAt as Date };
 
         if (projectPaused || worktreeSuppressed) {
           await recordSuppressedAutomaticRun({
@@ -3289,14 +3295,45 @@ export function routineService(
           continue;
         }
 
+        const assignment = row.routine.assigneeAgentId
+          ? await resolveInvokableRoutineAssignee(db, {
+            companyId: row.routine.companyId,
+            assigneeAgentId: row.routine.assigneeAgentId,
+          }).catch(() => null)
+          : null;
+        if (assignment?.fallbackFrom) {
+          logger.warn(
+            { routineId: row.routine.id, triggerId: row.trigger.id, from: assignment.fallbackFrom, to: assignment.agentId, kind: assignment.fallbackKind },
+            "routine assignee is not invokable; firing handed to its manager or the company lead",
+          );
+        }
+
         for (let i = 0; i < runCount; i += 1) {
           await dispatchRoutineRun({
             routine: row.routine,
             trigger: row.trigger,
             source: "schedule",
             nextRunAtOverride: claimedNextRunAt,
+            ...(assignment?.fallbackFrom ? { assigneeAgentId: assignment.agentId } : {}),
           });
           triggered += 1;
+          dispatchedForRow += 1;
+        }
+        } catch (err) {
+          logger.error(
+            { err, routineId: row.routine.id, triggerId: row.trigger.id },
+            "scheduled routine dispatch failed; the same firing is retried on the next tick",
+          );
+          if (restoreClaim && dispatchedForRow === 0) {
+            const { from, to } = restoreClaim;
+            await db
+              .update(routineTriggers)
+              .set({ nextRunAt: from, updatedAt: new Date() })
+              .where(and(eq(routineTriggers.id, row.trigger.id), eq(routineTriggers.nextRunAt, to)))
+              .catch((restoreErr: unknown) => {
+                logger.error({ err: restoreErr, triggerId: row.trigger.id }, "failed to restore routine trigger nextRunAt");
+              });
+          }
         }
       }
 
