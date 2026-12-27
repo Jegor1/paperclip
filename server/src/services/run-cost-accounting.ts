@@ -4,7 +4,7 @@ import { accountingRuntimeBaselines, budgetReservations, agentRuntimeState, agen
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { conflict } from "../errors.js";
 import { createCostEventInTransaction } from "./costs.js";
-import { budgetService, deliverBudgetEnforcement, type BudgetServiceHooks } from "./budgets.js";
+import { type BudgetServiceHooks } from "./budgets.js";
 import { logger } from "../middleware/logger.js";
 import { promises as fs } from "node:fs";
 import { replayUsageReceipts, indexPendingUsageReceipts, recoverPendingRunUsageReceipts, type UsageReceiptIndex } from "./usage-receipts.js";
@@ -17,7 +17,7 @@ const amount = (value: unknown) => typeof value === "number" && Number.isFinite(
 /** The run's persisted usage is a durable receipt. Ledger, runtime totals, and
  * acknowledgement commit together, including after a restart or failed run. */
 export async function accountRunCost(db: Db, runId: string, hooks: BudgetServiceHooks = {}, receiptIndex?: UsageReceiptIndex) {
-  const [identity] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+  const [identity] = await db.select({ companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
     pending: heartbeatRuns.costAccountingPending, accountedAt: heartbeatRuns.costAccountedAt,
     issueId: sql<string | null>`${heartbeatRuns.usageJson}->'ledgerScope'->>'issueId'`,
   }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -150,7 +150,6 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     try { await fs.rm(file, { force: true }); }
     catch (error) { logger.warn({ err: error, runId }, "Accounting committed; recovered receipt cleanup will retry"); }
   }
-  await deliverBudgetEnforcement(db, hooks, identity.companyId, identity.agentId);
   return accounted;
 }
 
@@ -176,7 +175,6 @@ export async function reconcileRunCosts(db: Db, hooks: BudgetServiceHooks = {}) 
       logger.error({ err: error, runId: run.id }, "Run accounting remains pending for retry");
     }
   }
-  await budgetService(db, hooks).reconcilePolicies();
   return { scanned: pending.length, accounted };
 }
 

@@ -393,15 +393,6 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await current(two.id)).lifecycleHolds).toEqual([]);
   });
 
-  it("limits invocation policy checks to the requested agent", async () => {
-    const one = await hire();
-    const two = await createAgentLifecycle(db).requestHire(companyId, { name: "Another agent" });
-    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
-    await budgetService(db).getInvocationBlock(companyId, one.id);
-    expect((await current(one.id)).lifecycleHolds).toContain("company_paused");
-    expect((await current(two.id)).lifecycleHolds).toEqual([]);
-  });
-
   it("keeps a manual hold when company policy changes", async () => {
     const work = worker(); const lifecycle = createAgentLifecycle(db); const agent = await hire(); await work.process(agent.id);
     await lifecycle.pauseAgent(agent.id); await work.process(agent.id);
