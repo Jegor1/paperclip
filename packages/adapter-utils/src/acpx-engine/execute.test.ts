@@ -1836,7 +1836,10 @@ describe("shared ACPX engine runtime behavior", () => {
           paperclipSkillSync: { desiredSkills: [] },
         });
         const sessionEnv = (sessionInputs[0]!.sessionOptions as { env: Record<string, string> }).env;
-        expect(sessionEnv.CODEX_HOME).toBe(managedHome);
+        // Each run gets its own throwaway home (auth linked to the managed one).
+        expect(path.dirname(path.dirname(sessionEnv.CODEX_HOME!)).endsWith("run-codex-homes")).toBe(true);
+        expect(sessionEnv.CODEX_HOME).not.toBe(managedHome);
+        expect(await pathExists(sessionEnv.CODEX_HOME!)).toBe(false);
         expect(sessionEnv.DEFAULT_AUTH_REQUEST).toBe(JSON.stringify({ methodId: "api-key" }));
         expect((await fs.lstat(managedAuth)).isSymbolicLink()).toBe(false);
         expect(JSON.parse(await fs.readFile(managedAuth, "utf8"))).toEqual({ OPENAI_API_KEY: "sk-acp-test-key" });
@@ -1887,7 +1890,8 @@ describe("shared ACPX engine runtime behavior", () => {
       });
       const codexEnv = (codexRun.sessionInputs[0]?.sessionOptions as { env: Record<string, string> })
         .env;
-      expect(codexEnv.CODEX_HOME).toBe(codexHome);
+      expect(codexEnv.CODEX_HOME).not.toBe(codexHome);
+      expect(codexEnv.CODEX_HOME).toContain("run-codex-homes");
       expect(codexEnv.GROK_HOME).toBeUndefined();
     } finally {
       if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
