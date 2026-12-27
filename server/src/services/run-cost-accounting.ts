@@ -4,7 +4,7 @@ import { accountingRuntimeBaselines, budgetReservations, agentRuntimeState, agen
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { conflict } from "../errors.js";
 import { createCostEventInTransaction } from "./costs.js";
-import { budgetService, deliverBudgetEnforcement, type BudgetServiceHooks } from "./budgets.js";
+import { type BudgetServiceHooks } from "./budgets.js";
 import { logger } from "../middleware/logger.js";
 import { promises as fs } from "node:fs";
 import { replayUsageReceipts, indexPendingUsageReceipts, recoverPendingRunUsageReceipts, type UsageReceiptIndex } from "./usage-receipts.js";
@@ -150,7 +150,6 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     try { await fs.rm(file, { force: true }); }
     catch (error) { logger.warn({ err: error, runId }, "Accounting committed; recovered receipt cleanup will retry"); }
   }
-  await deliverBudgetEnforcement(db, hooks, identity.companyId);
   return accounted;
 }
 
@@ -176,7 +175,6 @@ export async function reconcileRunCosts(db: Db, hooks: BudgetServiceHooks = {}) 
       logger.error({ err: error, runId: run.id }, "Run accounting remains pending for retry");
     }
   }
-  await budgetService(db, hooks).reconcilePolicies();
   return { scanned: pending.length, accounted };
 }
 

@@ -14648,6 +14648,8 @@ export function issueRoutes(
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
+      let deferredReassignmentStop: { runId: string } | null = null;
+      let interruptedRunStoppedSynchronously = false;
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
         await stopRunnerGoalForOwnershipChange({
           companyId: existing.companyId,
@@ -14656,26 +14658,12 @@ export function issueRoutes(
         });
         const runToStopForReassignment = await resolveActiveIssueRun(existing);
         if (runToStopForReassignment) {
-          const cancelled = await heartbeat.cancelRun(
-            runToStopForReassignment.id,
-            "Cancelled before issue reassignment",
-            {
-              errorCode: "issue_reassigned",
-              resultJson: { reassignmentStopConfirmed: true, issueMutationStopId },
-              eventMessage: "run cancelled before issue reassignment",
-              eventPayload: { issueId: existing.id },
-            },
-          );
-          if (!cancelled || cancelled.status !== "cancelled") {
-            throw conflict(
-              "The active agent run could not be stopped before reassignment",
-              {
-                code: "runner_goal_reassignment_stop_unconfirmed",
-                runId: runToStopForReassignment.id,
-              },
-            );
-          }
-          interruptedRunId = cancelled.id;
+          // AGE-11875: saving a hand-off must never depend on the provider
+          // stopping the old run (it may be the caller itself: stopping it
+          // kills the process that is making this request). Save first, stop
+          // asynchronously after the commit.
+          deferredReassignmentStop = { runId: runToStopForReassignment.id };
+          interruptedRunId = runToStopForReassignment.id;
         }
       }
 
@@ -14720,6 +14708,7 @@ export function issueRoutes(
             );
           }
           interruptedRunId = cancelled.id;
+          interruptedRunStoppedSynchronously = true;
         }
       }
 
@@ -14756,7 +14745,7 @@ export function issueRoutes(
         expectedExecutionPolicy,
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
-        actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
+        actorRunStopId: actor.agentId && interruptedRunStoppedSynchronously && interruptedRunId === actor.runId ? issueMutationStopId : null,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
       };
       const shouldCollectCompletionPublication =
@@ -15753,6 +15742,25 @@ export function issueRoutes(
         existing.executionState,
       );
       const nextExecutionState = parseIssueExecutionState(issue.executionState);
+      if (deferredReassignmentStop) {
+        const stop = deferredReassignmentStop;
+        // Best effort, never awaited: the hand-off is already committed.
+        void Promise.resolve()
+          .then(() =>
+            heartbeat.cancelRun(stop.runId, "Cancelled after issue reassignment", {
+              errorCode: "issue_reassigned",
+              resultJson: { reassignmentStopConfirmed: true, issueMutationStopId },
+              eventMessage: "run cancelled after issue reassignment",
+              eventPayload: { issueId: existing.id },
+            }),
+          )
+          .catch((err) => {
+            logger.warn(
+              { err, issueId: existing.id, runId: stop.runId },
+              "failed to stop previous run after issue reassignment",
+            );
+          });
+      }
       const executionStageWakeup = buildExecutionStageWakeup({
         issueId: issue.id,
         previousState: previousExecutionState,

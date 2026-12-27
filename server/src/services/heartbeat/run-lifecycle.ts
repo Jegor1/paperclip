@@ -3,6 +3,7 @@ import {
   EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
   shouldRequireIssueCommentForWake,
 } from "./queue.js";
+import { settleWakesForTerminalRun } from "./terminal-run-wake-settlement.js";
 import {
   HEARTBEAT_RUN_TERMINAL_STATUSES,
   DETACHED_PROCESS_ERROR_CODE,
@@ -996,6 +997,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return recordHeartbeatRunRuntimeProgress(currentRun, update, issueId);
   }
 
+  // A terminal run must not leave its wake `queued`/`claimed`: that row would
+  // suppress Retry, the hand-off escalation and chat wakes. Best effort here;
+  // the queue's periodic repair covers any write that fails.
+  async function settleWakesOfTerminalRun(run: { id: string; companyId: string; status: string }) {
+    if (!isHeartbeatRunTerminalStatus(run.status)) return;
+    await settleWakesForTerminalRun(db, run).catch((error: unknown) => {
+      logger.warn({ err: error, runId: run.id }, "failed to settle wake rows of terminal run");
+    });
+  }
+
   async function setRunStatus(
     runId: string,
     status: string,
@@ -1058,6 +1069,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             .then((rows) => rows[0] ?? null);
 
     if (updated) {
+      await settleWakesOfTerminalRun(updated);
       publishLiveEvent({
         companyId: updated.companyId,
         type: "heartbeat.run.status",
@@ -1182,6 +1194,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             });
 
     if (updated) {
+      await settleWakesOfTerminalRun(updated);
       publishLiveEvent({
         companyId: updated.companyId,
         type: "heartbeat.run.status",

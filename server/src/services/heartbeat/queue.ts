@@ -1,4 +1,5 @@
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { repairWakesOfTerminalRuns } from "./terminal-run-wake-settlement.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import {
@@ -1788,8 +1789,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   const strandedQueueVisits = new Map<string, number>();
 
+  // Wake rows left `queued`/`claimed` by a run that is already terminal are
+  // repaired here, on every resume pass (throttled), so a missed settlement
+  // never keeps suppressing Retry, hand-off escalation or chat wakes.
+  let lastTerminalWakeRepairAt = 0;
+  async function repairTerminalRunWakesThrottled(minIntervalMs = 5 * 60_000) {
+    const now = Date.now();
+    if (now - lastTerminalWakeRepairAt < minIntervalMs) return;
+    lastTerminalWakeRepairAt = now;
+    try {
+      const settled = await repairWakesOfTerminalRuns(db);
+      if (settled > 0) logger.info({ settled }, "settled wake rows of terminal runs");
+    } catch (err) {
+      logger.warn({ err }, "failed to repair wake rows of terminal runs");
+    }
+  }
+
   async function resumeQueuedRuns() {
     if ((await getSchedulingSuppression()).suppressed) return;
+    await repairTerminalRunWakesThrottled();
     await resumeExecutionWaitComments();
     const cutoff = await getWorktreeExecutionCutoff();
     const pendingInterrupts = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })

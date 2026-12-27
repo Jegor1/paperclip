@@ -317,6 +317,7 @@ export function createPostgresRunDispatchAdapter(
     const budgetBlock = await budgetsForRead.getInvocationBlock(input.companyId, input.agentId, {
       issueId,
       projectId: readNonEmptyString(input.contextSnapshot.projectId),
+      provider: agent.adapterType,
     });
     facts.budgetBlock = budgetBlock
       ? { reason: budgetBlock.reason, scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId }
