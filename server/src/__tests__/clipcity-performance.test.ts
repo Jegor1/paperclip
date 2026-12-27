@@ -58,4 +58,15 @@ describe("FR-036 verified monthly performance source", () => {
         ? { troncato: false, valutazioni: [] } : evidence()(_companyId, key)))
       .rejects.toThrow(/verified evaluation/i);
   });
+
+  it("FR-036 ignores unrelated registry runs without a task", async () => {
+    const read = async (_companyId: string, key: string) => key === "registro"
+      ? { troncato: false, giri: [
+        { runId: randomUUID(), issueId: null, agentId, esito: "riuscito" },
+        { runId, issueId, agentId, esito: "riuscito" },
+      ] }
+      : evidence()(_companyId, key);
+    expect(await verifiedPerformanceScores(db, companyId, "2027-01", "2027-03-01", read))
+      .toEqual([{ agentId, p: 1 }]);
+  });
 });
