@@ -1,6 +1,6 @@
-import { and, desc, eq, gte, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import {
-  agents, clipcityAccounts, clipcityItems, clipcityLedger, clipcityOwnedItems,
+  agents, clipcityAccounts, clipcityItems, clipcityLedger, clipcityMoneySupply, clipcityOwnedItems,
   clipcityPayGrades, clipcityShops, type Db,
 } from "@paperclipai/db";
 
@@ -80,12 +80,12 @@ export function clipcityEconomyService(db: Db) {
   }
 
   /** Inputs for the monthly regulator; its policy calculation lives in the city economy package. */
-  async function monthlyInputs(companyId: string) {
-    const [supply] = await db.select({ total: sql<string>`coalesce(sum(${clipcityLedger.amountCoins}), 0)` })
+  async function monthlyInputs(companyId: string, reader: Reader = db) {
+    const [supply] = await reader.select({ total: sql<string>`coalesce(sum(${clipcityLedger.amountCoins}), 0)` })
       .from(clipcityLedger).innerJoin(clipcityAccounts, eq(clipcityLedger.accountId, clipcityAccounts.id))
       .where(and(eq(clipcityLedger.companyId, companyId), eq(clipcityAccounts.companyId, companyId),
         eq(clipcityAccounts.kind, "agent"), isNull(clipcityAccounts.closedAt), eq(clipcityLedger.applied, true)));
-    const [payroll] = await db.select({ total: sql<string>`coalesce(sum(${clipcityPayGrades.monthlyCoins}), 0)` })
+    const [payroll] = await reader.select({ total: sql<string>`coalesce(sum(${clipcityPayGrades.monthlyCoins}), 0)` })
       .from(agents).innerJoin(clipcityPayGrades, and(eq(clipcityPayGrades.companyId, agents.companyId),
         eq(clipcityPayGrades.role, agents.role)))
       .where(and(eq(agents.companyId, companyId), eq(agents.lifecycleState, "ready"),
@@ -96,6 +96,71 @@ export function clipcityEconomyService(db: Db) {
       throw new Error("Monthly economy inputs exceed safe integer range");
     }
     return { moneySupplyCoins, monthlyPayrollCoins };
+  }
+
+  /** Monthly snapshot and balanced regulator entries. The bank never constrains issuance. */
+  async function regulateMonthly(companyId: string, month: string) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error("Expected month YYYY-MM");
+    return db.transaction(async (tx) => {
+      await lockCompany(tx, companyId);
+      const [existing] = await tx.select().from(clipcityMoneySupply)
+        .where(and(eq(clipcityMoneySupply.companyId, companyId), eq(clipcityMoneySupply.month, month))).limit(1);
+      if (existing) return {
+        applied: false, moneySupplyCoins: existing.supplyCoins, monthlyPayrollCoins: existing.payrollCoins,
+        ratio: existing.ratio, wealthTaxRate: existing.wealthTaxRate,
+        fundFactor: existing.fundFactor, dividendCoins: existing.dividendCoins,
+        taxedCoins: 0, paidDividends: 0,
+      };
+
+      const { moneySupplyCoins, monthlyPayrollCoins } = await monthlyInputs(companyId, tx);
+      const target = 3 * monthlyPayrollCoins;
+      const ratio = target > 0 ? moneySupplyCoins / target : 0;
+      const [previous] = await tx.select({ wealthTaxRate: clipcityMoneySupply.wealthTaxRate })
+        .from(clipcityMoneySupply)
+        .where(and(eq(clipcityMoneySupply.companyId, companyId), lt(clipcityMoneySupply.month, month)))
+        .orderBy(desc(clipcityMoneySupply.month)).limit(1);
+      const wealthTaxRate = Math.max(0, Math.min(0.1,
+        (previous?.wealthTaxRate ?? 0) + 0.1 * (ratio - 1)));
+      const fundFactor = ratio > 1.2 ? Math.max(0.3, 1 - 2 * (ratio - 1.2)) : 1;
+      const active = await tx.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.lifecycleState, "ready"),
+          ne(agents.status, "terminated")));
+      const dividendCoins = target > 0 && ratio < 0.6 && active.length > 0
+        ? Math.max(0, Math.floor((target - moneySupplyCoins) / 4 / active.length)) : 0;
+      if (![ratio, wealthTaxRate, fundFactor].every(Number.isFinite)
+        || !Number.isSafeInteger(dividendCoins)) throw new Error("Invalid monthly regulator result");
+      await tx.insert(clipcityMoneySupply).values({ companyId, month,
+        supplyCoins: moneySupplyCoins, payrollCoins: monthlyPayrollCoins, ratio,
+        wealthTaxRate, fundFactor, dividendCoins });
+
+      const bank = await bankAccount(tx, companyId);
+      let taxedCoins = 0;
+      let paidDividends = 0;
+      for (const agent of active) {
+        const grade = await agentAndGrade(tx, companyId, agent.id);
+        const wallet = await agentAccount(tx, companyId, agent.id);
+        const current = await accountBalance(tx, wallet.id);
+        const tax = Math.round(Math.max(0, current - 2 * grade.monthlyCoins) * wealthTaxRate);
+        if (tax > 0) {
+          const base = `${companyId}:${agent.id}:regulator:${month}:wealth`;
+          await movement(tx, { companyId, accountId: wallet.id, kind: "wealth_tax", amountCoins: -tax,
+            period: month, sourceRef: `${base}:agent`, description: "Monthly wealth tax" });
+          await movement(tx, { companyId, accountId: bank.id, kind: "wealth_tax", amountCoins: tax,
+            period: month, sourceRef: `${base}:bank`, description: "Monthly wealth tax received" });
+          taxedCoins += tax;
+        }
+        if (dividendCoins > 0) {
+          const base = `${companyId}:${agent.id}:regulator:${month}:dividend`;
+          await movement(tx, { companyId, accountId: wallet.id, kind: "dividend", amountCoins: dividendCoins,
+            period: month, sourceRef: `${base}:agent`, description: "Equal monthly dividend" });
+          await movement(tx, { companyId, accountId: bank.id, kind: "dividend", amountCoins: -dividendCoins,
+            period: month, sourceRef: `${base}:bank`, description: "Monthly dividend issued" });
+          paidDividends++;
+        }
+      }
+      return { applied: true, moneySupplyCoins, monthlyPayrollCoins, ratio,
+        wealthTaxRate, fundFactor, dividendCoins, taxedCoins, paidDividends };
+    });
   }
 
   async function payDaily(companyId: string, agentId: string, day: string) {
@@ -246,5 +311,5 @@ export function clipcityEconomyService(db: Db) {
     });
   }
 
-  return { balance, monthlyInputs, payDaily, entryBonus, charge, shopList, shopItems, ownedItems, buy, statement };
+  return { balance, monthlyInputs, regulateMonthly, payDaily, entryBonus, charge, shopList, shopItems, ownedItems, buy, statement };
 }
