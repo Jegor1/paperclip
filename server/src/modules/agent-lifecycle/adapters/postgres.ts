@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { agents, agentApiKeys, companies, budgetPolicies, type Db } from "@paperclipai/db";
+import { agents, agentApiKeys, companies, type Db } from "@paperclipai/db";
 import type { AgentLifecycleOperation } from "@paperclipai/shared";
 import { AgentLifecycleConflict, compatibilityStatus, transition } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
@@ -41,12 +41,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
         if (command === "reconcile") {
           if (["pending_approval", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return agent;
           const [company] = await tx.select().from(companies).where(eq(companies.id, agent.companyId));
-          const policies = await tx.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, agent.companyId),
-            eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, id)));
-          let budgetBlocked = false;
-          for (const policy of policies) if (await effects.policyBlocks(tx, policy)) budgetBlocked = true;
           holds = holds.filter(hold => hold !== "budget" && hold !== "company_archived" && hold !== "company_paused");
-          if (budgetBlocked) holds.push("budget");
           if (company.status === "archived") holds.push("company_archived");
           if (company.status === "paused") holds.push("company_paused");
         }

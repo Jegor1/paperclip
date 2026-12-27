@@ -113,136 +113,11 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     return event!;
   }
 
-  it("raises one soft incident per window before hard-stopping and safely logging agent telemetry", async () => {
-    const { companyId, agentId } = await createBudgetFixture();
-    const cancelWorkForScope = vi.fn().mockResolvedValue(undefined);
-    const service = budgetService(db, { cancelWorkForScope });
-    const [policy] = await db
-      .insert(budgetPolicies)
-      .values({
-        companyId,
-        scopeType: "agent",
-        scopeId: agentId,
-        metric: "billed_cents",
-        windowKind: "calendar_month_utc",
-        amount: 100,
-        warnPercent: 80,
-        hardStopEnabled: true,
-        notifyEnabled: true,
-        isActive: true,
-      })
-      .returning();
-
-    const softEvent = await insertCostEvent({ companyId, agentId, costCents: 80 });
-    await service.evaluateCostEvent(softEvent);
-    await service.evaluateCostEvent(softEvent);
-
-    let incidentRows = await db
-      .select()
-      .from(budgetIncidents);
-    expect(incidentRows.filter((incident) => incident.thresholdType === "soft")).toHaveLength(1);
-    expect(incidentRows[0]).toMatchObject({
-      companyId,
-      policyId: policy!.id,
-      scopeType: "agent",
-      scopeId: agentId,
-      thresholdType: "soft",
-      amountLimit: 100,
-      amountObserved: 80,
-      approvalId: null,
-      status: "open",
-    });
-
-    const [agentBeforeHardStop] = await db
-      .select({ status: agents.status, pauseReason: agents.pauseReason })
-      .from(agents);
-    expect(agentBeforeHardStop).toEqual({ status: "active", pauseReason: null });
-
-    const hardEvent = await insertCostEvent({ companyId, agentId, costCents: 25 });
-    await service.evaluateCostEvent(hardEvent);
-    await service.evaluateCostEvent(hardEvent);
-
-    incidentRows = await db
-      .select()
-      .from(budgetIncidents);
-    expect(incidentRows.filter((incident) => incident.thresholdType === "soft")).toHaveLength(1);
-    expect(incidentRows.filter((incident) => incident.thresholdType === "hard")).toHaveLength(1);
-    expect(incidentRows.find((incident) => incident.thresholdType === "soft")).toMatchObject({
-      status: "resolved",
-    });
-    expect(incidentRows.find((incident) => incident.thresholdType === "hard")).toMatchObject({
-      amountLimit: 100,
-      amountObserved: 105,
-      status: "open",
-    });
-
-    const [approval] = await db.select().from(approvals);
-    expect(approval).toMatchObject({
-      companyId,
-      type: "budget_override_required",
-      status: "pending",
-    });
-
-    const [agentAfterHardStop] = await db
-      .select({ status: agents.status, pauseReason: agents.pauseReason, pausedAt: agents.pausedAt })
-      .from(agents);
-    expect(agentAfterHardStop).toMatchObject({ status: "paused", pauseReason: "budget" });
-    expect(agentAfterHardStop?.pausedAt).toBeInstanceOf(Date);
-    expect(cancelWorkForScope).toHaveBeenCalledTimes(2);
-    expect(cancelWorkForScope).toHaveBeenCalledWith({ companyId, scopeType: "agent", scopeId: agentId, createdBefore: expect.any(Date), enforcement: { policyId: expect.any(String), version: expect.any(Number) } });
-
-    const block = await service.getInvocationBlock(companyId, agentId);
-    expect(block).toEqual({
-      scopeType: "agent",
-      scopeId: agentId,
-      scopeName: "Budget Agent SECRET_TOKEN_SHOULD_NOT_LEAK",
-      reason: "Agent is paused because its budget hard-stop was reached.",
-    });
-
-    const telemetryCalls = mockLogActivity.mock.calls.map(([, input]) => input);
-    expect(telemetryCalls.filter((call) => call.action === "budget.soft_threshold_crossed")).toHaveLength(1);
-    expect(telemetryCalls.filter((call) => call.action === "budget.hard_threshold_crossed")).toHaveLength(1);
-    expect(telemetryCalls).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          action: "budget.soft_threshold_crossed",
-          entityType: "budget_incident",
-          details: expect.objectContaining({
-            scopeType: "agent",
-            scopeId: agentId,
-            amountObserved: 80,
-            amountLimit: 100,
-          }),
-        }),
-        expect.objectContaining({
-          action: "budget.hard_threshold_crossed",
-          entityType: "budget_incident",
-          details: expect.objectContaining({
-            scopeType: "agent",
-            scopeId: agentId,
-            amountObserved: 105,
-            amountLimit: 100,
-            approvalId: approval!.id,
-          }),
-        }),
-      ]),
-    );
-    for (const call of telemetryCalls) {
-      expect(JSON.stringify(call.details)).not.toContain("SECRET_TOKEN_SHOULD_NOT_LEAK");
-      expect(call.details).not.toHaveProperty("prompt");
-      expect(call.details).not.toHaveProperty("message");
-    }
-  });
-
-  it("distinguishes a company budget pause from a manual company pause", async () => {
+  it("a company budget pause no longer blocks admission, a manual company pause still does", async () => {
     const { companyId, agentId } = await createBudgetFixture();
     const service = budgetService(db);
     await db.update(companies).set({ status: "paused", pauseReason: "budget" }).where(eq(companies.id, companyId));
-    expect(await service.getInvocationBlock(companyId, agentId)).toMatchObject({
-      scopeType: "company",
-      scopeId: companyId,
-      reason: "Budget pause requires a policy or an explicit operator resume.",
-    });
+    expect(await service.getInvocationBlock(companyId, agentId)).toBeNull();
     await db.update(companies).set({ pauseReason: null }).where(eq(companies.id, companyId));
     expect(await service.getInvocationBlock(companyId, agentId)).toMatchObject({
       scopeType: "company",
@@ -251,108 +126,19 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     });
   });
 
-  it("hard-stops project work until a valid budget raise resumes it and overview reconciles ledger spend", async () => {
-    const { companyId, agentId, projectId } = await createBudgetFixture();
+  it("budget policies no longer hold, pause or raise incidents (provider-credit gate is the only hard stop)", async () => {
+    const { companyId, agentId } = await createBudgetFixture();
     const cancelWorkForScope = vi.fn().mockResolvedValue(undefined);
     const service = budgetService(db, { cancelWorkForScope });
     await db.insert(budgetPolicies).values({
-      companyId,
-      scopeType: "project",
-      scopeId: projectId,
-      metric: "billed_cents",
-      windowKind: "lifetime",
-      amount: 100,
-      warnPercent: 75,
-      hardStopEnabled: true,
-      notifyEnabled: true,
-      isActive: true,
+      companyId, scopeType: "agent", scopeId: agentId, metric: "billed_cents", windowKind: "lifetime",
+      amount: 100, warnPercent: 80, hardStopEnabled: true, notifyEnabled: true, isActive: true,
     });
-
-    const event = await insertCostEvent({ companyId, agentId, projectId, costCents: 125 });
-    await service.evaluateCostEvent(event);
-    await service.evaluateCostEvent(event);
-
-    const incidentRows = await db
-      .select()
-      .from(budgetIncidents);
-    expect(incidentRows.filter((incident) => incident.thresholdType === "hard")).toHaveLength(1);
-    const hardIncident = incidentRows.find((incident) => incident.thresholdType === "hard")!;
-    expect(hardIncident).toMatchObject({
-      companyId,
-      scopeType: "project",
-      scopeId: projectId,
-      amountLimit: 100,
-      amountObserved: 125,
-      status: "open",
-    });
-
-    const [projectAfterHardStop] = await db
-      .select({ pauseReason: projects.pauseReason, pausedAt: projects.pausedAt })
-      .from(projects);
-    expect(projectAfterHardStop?.pauseReason).toBe("budget");
-    expect(projectAfterHardStop?.pausedAt).toBeInstanceOf(Date);
-    expect(cancelWorkForScope).toHaveBeenCalledWith({ companyId, scopeType: "project", scopeId: projectId, createdBefore: expect.any(Date), enforcement: { policyId: expect.any(String), version: expect.any(Number) } });
-
-    const overviewWhileBlocked = await service.overview(companyId);
-    expect(overviewWhileBlocked.pausedProjectCount).toBe(1);
-    expect(overviewWhileBlocked.pendingApprovalCount).toBe(1);
-    expect(overviewWhileBlocked.policies[0]).toMatchObject({
-      scopeType: "project",
-      scopeId: projectId,
-      amount: 100,
-      observedAmount: 125,
-      remainingAmount: 0,
-      utilizationPercent: 125,
-      status: "hard_stop",
-      paused: true,
-      pauseReason: "budget",
-    });
-    expect(overviewWhileBlocked.activeIncidents).toHaveLength(1);
-
-    await expect(
-      service.resolveIncident(
-        companyId,
-        hardIncident.id,
-        { action: "raise_budget_and_resume", amount: 125 },
-        "board-user",
-      ),
-    ).rejects.toThrow("New budget must exceed current observed spend");
-
-    expect(await service.getInvocationBlock(companyId, agentId, { projectId })).toEqual({
-      scopeType: "project",
-      scopeId: projectId,
-      scopeName: "Budget Project",
-      reason: "Project cannot start work because its budget hard-stop is still exceeded.",
-    });
-
-    const resolved = await service.resolveIncident(
-      companyId,
-      hardIncident.id,
-      { action: "raise_budget_and_resume", amount: 175, decisionNote: "Approved release-gate budget raise." },
-      "board-user",
-    );
-    expect(resolved).toMatchObject({ status: "resolved", approvalStatus: "approved" });
-
-    const [projectAfterResume] = await db
-      .select({ pauseReason: projects.pauseReason, pausedAt: projects.pausedAt })
-      .from(projects);
-    expect(projectAfterResume).toEqual({ pauseReason: null, pausedAt: null });
-    expect(await service.getInvocationBlock(companyId, agentId, { projectId })).toBeNull();
-
-    const overviewAfterResume = await service.overview(companyId);
-    expect(overviewAfterResume.pausedProjectCount).toBe(0);
-    expect(overviewAfterResume.pendingApprovalCount).toBe(0);
-    expect(overviewAfterResume.policies[0]).toMatchObject({
-      scopeType: "project",
-      scopeId: projectId,
-      amount: 175,
-      observedAmount: 125,
-      remainingAmount: 50,
-      utilizationPercent: expect.closeTo(71.43, 2),
-      status: "ok",
-      paused: false,
-      pauseReason: null,
-    });
-    expect(overviewAfterResume.activeIncidents).toHaveLength(0);
+    await service.evaluateCostEvent(await insertCostEvent({ companyId, agentId, costCents: 125 }));
+    expect(await db.select().from(budgetIncidents)).toEqual([]);
+    expect(await service.getInvocationBlock(companyId, agentId)).toBeNull();
+    const [agent] = await db.select({ status: agents.status, pauseReason: agents.pauseReason }).from(agents);
+    expect(agent).toEqual({ status: "active", pauseReason: null });
+    expect(cancelWorkForScope).not.toHaveBeenCalled();
   });
 });

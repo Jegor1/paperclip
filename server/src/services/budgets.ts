@@ -27,6 +27,7 @@ import type {
   BudgetWindowKind,
 } from "@paperclipai/shared";
 import { HttpError, notFound, unprocessable } from "../errors.js";
+import { providerCreditGate } from "./provider-credit-gate.js";
 import { logger } from "../middleware/logger.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
@@ -225,6 +226,9 @@ function observedBlocks(policy: PolicyRow, observed: Awaited<ReturnType<typeof c
   if (!policy.isActive || !policy.hardStopEnabled || policy.amount <= 0) return false;
   return compareCents(observed.totalExact, policy.amount) >= 0 || (observed.pendingRunCount - observed.recoveringRunCount) > 0 || (policy.unpricedUsagePolicy !== "allow" && observed.unpricedEventCount > 0);
 }
+/** Off: spend limits are enforced at the provider-credit level, not per policy. */
+const BUDGET_POLICY_ENFORCEMENT_ENABLED = false;
+
 export async function policyBlocks(db: Db, policy: PolicyRow) {
   if (!policy.isActive || !policy.hardStopEnabled || policy.amount <= 0) return false;
   return observedBlocks(policy, await computeObservedSpend(db, policy));
@@ -771,6 +775,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     },
 
     evaluateCostEvent: async (event: typeof costEvents.$inferSelect) => {
+      // Budget policies no longer raise incidents, pause scopes or hold agents
+      // (AGE-11875): hard stops come only from the provider-credit gate.
+      if (!BUDGET_POLICY_ENFORCEMENT_ENABLED) return;
       const candidatePolicies = await db
         .select()
         .from(budgetPolicies)
@@ -837,18 +844,26 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     getInvocationBlock: async (
       companyId: string,
       agentId: string | null,
-      context?: { issueId?: string | null; projectId?: string | null },
+      context?: { issueId?: string | null; projectId?: string | null; provider?: string | null },
     ) => {
+      // Hard stops come only from the provider-credit gate (in-memory flag).
+      // Budget policies no longer hold or pause work (AGE-11875).
+      const credit = providerCreditGate(context?.provider);
+      if (!credit.ok) {
+        return { scopeType: "company" as BudgetScopeType, scopeId: companyId, scopeName: credit.provider,
+          reason: `Provider ${credit.provider} cannot start work: ${credit.reason}.` };
+      }
       const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
         { scopeType: "company", scopeId: companyId }, ...(agentId ? [{ scopeType: "agent" as const, scopeId: agentId }] : []),
         ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
       ];
       for (const { scopeType, scopeId } of scopes) {
-        if ((await resolveScopeRecord(db, scopeType, scopeId)).companyId !== companyId) throw notFound("Budget scope not found");
-      }
-      for (const { scopeType, scopeId } of scopes) {
-        const block = await reconcileScope(companyId, scopeType, scopeId);
-        if (block) return block;
+        const scope = await resolveScopeRecord(db, scopeType, scopeId);
+        if (scope.companyId !== companyId) throw notFound("Budget scope not found");
+        // Manual pauses of a company or project stay operator decisions.
+        if (scopeType !== "agent" && scope.paused && scope.pauseReason !== "budget") {
+          return { scopeType, scopeId, scopeName: scope.name, reason: `${scopeType === "company" ? "Company" : "Project"} is paused and cannot start new work.` };
+        }
       }
       return null;
     },
@@ -969,66 +984,32 @@ export async function withCurrentBudgetEnforcement<T>(db: Db, scope: BudgetEnfor
   });
 }
 
-/** Cancellation is an at-least-once external effect. A failed delivery never
- * rolls back committed spend, and its version remains pending for recovery. */
-export async function deliverBudgetEnforcement(db: Db, hooks: BudgetServiceHooks, companyId?: string, agentId?: string | null) {
+/** Budget policies no longer hold or cancel work (AGE-11875): hard stops come
+ * only from the provider-credit gate. The only remaining effect is the explicit,
+ * event-driven reconcile of ONE agent (edit of that agent: company paused or
+ * archived holds). Without an agent id it does nothing: no company-wide scan,
+ * no company locks. */
+export async function deliverBudgetEnforcement(db: Db, _hooks: BudgetServiceHooks, companyId?: string, agentId?: string | null) {
+  if (!companyId || !agentId) return;
   const { createAgentLifecycle } = await import("./agent-lifecycle.js");
-  // Company-wide recovery (no agent id) is left to the bounded, paged policy
-  // sweep in startAgentLifecycle (modules/agent-lifecycle/index.ts): scanning
-  // every agent here took one company-lock transaction per agent on each call.
-  if (companyId && agentId) await createAgentLifecycle(db).reconcilePolicyHolds(companyId, agentId);
-  if (!hooks.cancelWorkForScope) return;
-  const pending = await db.select().from(budgetPolicies).where(and(
-    sql`${budgetPolicies.enforcementVersion} > ${budgetPolicies.enforcementDeliveredVersion}`,
-    companyId ? eq(budgetPolicies.companyId, companyId) : undefined,
-  ));
-  for (const policy of pending) {
-    try {
-      const cancellation = await withAccountingTransaction(db, policy.companyId, async (tx) => {
-        const [current] = await tx.select().from(budgetPolicies).where(eq(budgetPolicies.id, policy.id));
-        if (!current || current.enforcementVersion !== policy.enforcementVersion || !(await policyBlocks(tx, current))) return null;
-        return { companyId: policy.companyId, scopeType: policy.scopeType as BudgetScopeType, scopeId: policy.scopeId, createdBefore: new Date(), enforcement: { policyId: policy.id, version: policy.enforcementVersion } };
-      });
-      if (cancellation) await hooks.cancelWorkForScope(cancellation);
-      await db.update(budgetPolicies).set({ enforcementDeliveredVersion: policy.enforcementVersion })
-        .where(and(eq(budgetPolicies.id, policy.id), eq(budgetPolicies.enforcementVersion, policy.enforcementVersion)));
-    } catch (error) {
-      logger.warn({ err: error, policyId: policy.id }, "Budget cancellation delivery pending; accounting is committed");
-    }
-  }
+  await createAgentLifecycle(db).reconcilePolicyHolds(companyId, agentId);
 }
 
 export function budgetService(db: Db, hooks: BudgetServiceHooks = {}) {
   const reads = budgetServiceInTransaction(db);
   async function mutate<T>(companyId: string, work: (service: ReturnType<typeof budgetServiceInTransaction>) => Promise<T>, agentId?: string | null) {
     const result = await withAccountingTransaction(db, companyId, (tx, publications) => work(budgetServiceInTransaction(tx, publications)));
-    await deliverBudgetEnforcement(db, hooks, companyId, agentId);
     return result;
   }
   return {
     ...reads,
     deliverPendingEnforcement: (companyId?: string) => deliverBudgetEnforcement(db, hooks, companyId),
-    reconcilePolicies: async () => {
-      const scopes = await db.selectDistinct({ companyId: budgetPolicies.companyId, scopeType: budgetPolicies.scopeType, scopeId: budgetPolicies.scopeId })
-        .from(budgetPolicies).orderBy(budgetPolicies.companyId, budgetPolicies.scopeType, budgetPolicies.scopeId);
-      // Each scope commits independently: deleted targets and a failed scope
-      // must not roll back recovery or cancellation delivery for other work.
-      for (const scope of scopes) {
-        try {
-          await mutate(scope.companyId, (service) => service.reconcileScope(scope.companyId, scope.scopeType as BudgetScopeType, scope.scopeId),
-            scope.scopeType === "agent" ? scope.scopeId : undefined);
-        } catch (error) {
-          if (error instanceof HttpError && error.status === 404) continue;
-          logger.warn({ err: error, ...scope }, "Budget scope recovery pending; continuing remaining scopes");
-        }
-      }
-    },
     upsertPolicy: (companyId: string, input: BudgetPolicyUpsertInput, actorUserId: string | null) =>
-      mutate(companyId, (service) => service.upsertPolicy(companyId, input, actorUserId), input.scopeType === "agent" ? input.scopeId : undefined),
+      mutate(companyId, (service) => service.upsertPolicy(companyId, input, actorUserId)),
     evaluateCostEvent: (event: typeof costEvents.$inferSelect) =>
-      mutate(event.companyId, (service) => service.evaluateCostEvent(event), event.agentId),
-    getInvocationBlock: (companyId: string, agentId: string | null, context?: { issueId?: string | null; projectId?: string | null }) =>
-      mutate(companyId, (service) => service.getInvocationBlock(companyId, agentId, context), agentId),
+      mutate(event.companyId, (service) => service.evaluateCostEvent(event)),
+    getInvocationBlock: (companyId: string, agentId: string | null, context?: { issueId?: string | null; projectId?: string | null; provider?: string | null }) =>
+      reads.getInvocationBlock(companyId, agentId, context),
     resolveIncident: (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string) =>
       mutate(companyId, (service) => service.resolveIncident(companyId, incidentId, input, actorUserId)),
   };
