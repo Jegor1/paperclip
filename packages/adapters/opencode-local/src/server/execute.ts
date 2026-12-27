@@ -28,6 +28,11 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
+  parseLocalProcessNetworkAllowlist,
+  parseLocalProcessNetworkScope,
+  type LocalProcessSandboxOptions,
+} from "@paperclipai/adapter-utils/local-process-sandbox";
+import {
   asString,
   asNumber,
   asStringArray,
@@ -635,6 +640,32 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
     // Remote targets receive only the prepared environment, never host keys.
     const accountingEnv = executionTargetIsRemote ? preparedRuntimeConfig.env : runtimeEnv;
+    // AGE-11311: same network confinement claude-local/codex-local apply through
+    // local-process-sandbox. When the adapter config asks for networkScope
+    // "allowlist" or "deny", the run process is spawned inside a network
+    // namespace whose only egress is the Paperclip allowlist proxy (403
+    // network_target_denied outside the list). No extra config key is needed:
+    // unlike claude/codex, opencode_local has no engine switch, the scope is
+    // enforced whenever networkScope is set on a local execution target.
+    const networkScope = parseLocalProcessNetworkScope(config.networkScope);
+    const localProcessSandbox: LocalProcessSandboxOptions | null =
+      networkScope && !executionTargetIsRemote
+        ? {
+            workspaceDir: effectiveExecutionCwd,
+            networkScope,
+            networkAllowlist: parseLocalProcessNetworkAllowlist(config.networkAllowlist),
+            networkTrustedUrls: [preparedRuntimeConfig.env.PAPERCLIP_API_URL].filter(
+              (value): value is string => typeof value === "string" && value.length > 0,
+            ),
+            command: asString(config.filesystemSandboxCommand, "bwrap"),
+          }
+        : null;
+    if (localProcessSandbox) {
+      await onLog(
+        "stdout",
+        `[paperclip] Confining OpenCode with ${networkScope} network scope.\n`,
+      );
+    }
     const runAttempt = async (resumeSessionId: string | null) => {
       await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
       const { basePrompt, promptMetrics } = buildPrompt(Boolean(resumeSessionId));
@@ -683,6 +714,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         onLog: accountingLog,
         runLogTail: paperclipBridge?.runLogTail,
         settleRunDisposition: paperclipBridge?.settleRunDisposition,
+        localProcessSandbox,
       });
       // Parse any unterminated final record before deciding whether its usage
       // is complete. A clean exit alone cannot turn absent counters into zero.
