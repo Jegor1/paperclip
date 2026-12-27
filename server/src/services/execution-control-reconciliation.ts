@@ -52,6 +52,72 @@ function normalizeNameKey(value: string | null | undefined) {
   return trimmed ? trimmed : null;
 }
 
+
+/** Queue a continuation after the provider stop was verified, keeping the issue status. */
+export async function queueStopVerifiedContinuation(
+  tx: Db,
+  input: { task: typeof issues.$inferSelect; run: typeof heartbeatRuns.$inferSelect; now: Date },
+) {
+  const { task, run, now } = input;
+  const [agent] = await tx.select().from(agents).where(eq(agents.id, run.agentId));
+  if (!agent || ["paused", "terminated"].includes(String(agent.status))) return null;
+  const [wakeup] = await tx
+    .insert(agentWakeupRequests)
+    .values({
+      companyId: run.companyId,
+      agentId: agent.id,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_continuation_needed",
+      payload: withRecoveryContext({ issueId: task.id, retryOfRunId: run.id }, "normal_model"),
+      status: "queued",
+      requestedByActorType: "system",
+      requestedByActorId: null,
+      updatedAt: now,
+    })
+    .returning();
+  const [queued] = await tx
+    .insert(heartbeatRuns)
+    .values({
+      companyId: run.companyId,
+      agentId: agent.id,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId: wakeup!.id,
+      retryOfRunId: run.id,
+      responsibleUserId: run.responsibleUserId ?? null,
+      contextSnapshot: withRecoveryContext(
+        {
+          issueId: task.id,
+          taskId: task.id,
+          wakeReason: "issue_continuation_needed",
+          retryReason: "execution_stop_verified",
+          source: "recovery.execution_stop_verified",
+          retryOfRunId: run.id,
+          recoveryInstruction: STOP_VERIFIED_CONTINUATION_NOTE,
+        },
+        "normal_model",
+      ),
+      updatedAt: now,
+    })
+    .returning();
+  await tx
+    .update(agentWakeupRequests)
+    .set({ runId: queued!.id, updatedAt: now })
+    .where(eq(agentWakeupRequests.id, wakeup!.id));
+  await tx
+    .update(issues)
+    .set({
+      executionRunId: queued!.id,
+      executionAgentNameKey: normalizeNameKey(agent.name),
+      executionLockedAt: now,
+      updatedAt: now,
+    })
+    .where(eq(issues.id, task.id));
+  return queued!;
+}
+
 /** Only newly recorded control deadlines are eligible. Upgrades never replay ambiguous historical runs. */
 export async function reconcileAbandonedExecutionControl(
   db: Db,
@@ -307,63 +373,7 @@ export async function reconcileAbandonedExecutionControl(
                 replay: "allowed",
               },
             });
-            const [agent] = await tx.select().from(agents).where(eq(agents.id, run.agentId));
-            if (agent && !["paused", "terminated"].includes(String(agent.status))) {
-              const [wakeup] = await tx
-                .insert(agentWakeupRequests)
-                .values({
-                  companyId: run.companyId,
-                  agentId: agent.id,
-                  source: "automation",
-                  triggerDetail: "system",
-                  reason: "issue_continuation_needed",
-                  payload: withRecoveryContext({ issueId: task.id, retryOfRunId: run.id }, "normal_model"),
-                  status: "queued",
-                  requestedByActorType: "system",
-                  requestedByActorId: null,
-                  updatedAt: now,
-                })
-                .returning();
-              const [queued] = await tx
-                .insert(heartbeatRuns)
-                .values({
-                  companyId: run.companyId,
-                  agentId: agent.id,
-                  invocationSource: "automation",
-                  triggerDetail: "system",
-                  status: "queued",
-                  wakeupRequestId: wakeup!.id,
-                  retryOfRunId: run.id,
-                  responsibleUserId: run.responsibleUserId ?? null,
-                  contextSnapshot: withRecoveryContext(
-                    {
-                      issueId: task.id,
-                      taskId: task.id,
-                      wakeReason: "issue_continuation_needed",
-                      retryReason: "execution_stop_verified",
-                      source: "recovery.execution_stop_verified",
-                      retryOfRunId: run.id,
-                      recoveryInstruction: STOP_VERIFIED_CONTINUATION_NOTE,
-                    },
-                    "normal_model",
-                  ),
-                  updatedAt: now,
-                })
-                .returning();
-              await tx
-                .update(agentWakeupRequests)
-                .set({ runId: queued!.id, updatedAt: now })
-                .where(eq(agentWakeupRequests.id, wakeup!.id));
-              await tx
-                .update(issues)
-                .set({
-                  executionRunId: queued!.id,
-                  executionAgentNameKey: normalizeNameKey(agent.name),
-                  executionLockedAt: now,
-                  updatedAt: now,
-                })
-                .where(eq(issues.id, task.id));
-            }
+            await queueStopVerifiedContinuation(tx as unknown as Db, { task, run, now });
             return true;
           }
           await issueRecoveryActionService(

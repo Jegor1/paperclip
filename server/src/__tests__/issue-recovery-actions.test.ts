@@ -766,9 +766,12 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
 
     const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
+    // AGE-11875: an agent-assigned issue keeps its status; a continuation is scheduled.
     expect(updatedIssue).toMatchObject({
-      status: "blocked",
+      status: sourceIssue.status,
     });
+    const scheduled = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, coderId));
+    expect(scheduled.filter((run) => run.status === "scheduled_retry" || run.status === "queued")).not.toHaveLength(0);
     const recoveryIssues = await db
       .select()
       .from(issues)
@@ -1011,7 +1014,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
           preservesSourceAssignee: true,
         }),
       });
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      // AGE-11875: the one blocking case still reaches the manager, and nobody else is woken.
+      for (const call of enqueueWakeup.mock.calls as unknown as Array<[string, { contextSnapshot?: { source?: string } }]>) {
+        expect(call[1].contextSnapshot?.source).toBe("recovery.blocked_needs_manager");
+      }
     },
   );
 
@@ -1677,7 +1683,11 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       cause: "configuration_incomplete",
       recoveryIssueId: null,
     });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    // AGE-11875: a blocking configuration failure must still reach the manager.
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
+      contextSnapshot: expect.objectContaining({ source: "recovery.blocked_needs_manager" }),
+    }));
   });
 
   it("uses the default quota backoff when the provider does not state a reset time", async () => {
@@ -1710,7 +1720,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   });
 
   it("classifies model lookup failures as configuration incomplete without waking a recovery owner", async () => {
-    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: runId,
@@ -1741,7 +1751,11 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       cause: "configuration_incomplete",
       recoveryIssueId: null,
     });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    // AGE-11875: a blocking configuration failure must still reach the manager.
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
+      contextSnapshot: expect.objectContaining({ source: "recovery.blocked_needs_manager" }),
+    }));
   });
 
   it("does not classify stale configuration failures from a non-assignee run", async () => {
@@ -1932,7 +1946,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       tone: "danger",
       title: "Workspace validation failed",
     });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    // AGE-11875: the one blocking case still reaches the manager, and nobody else is woken.
+    for (const call of enqueueWakeup.mock.calls as unknown as Array<[string, { contextSnapshot?: { source?: string } }]>) {
+      expect(call[1].contextSnapshot?.source).toBe("recovery.blocked_needs_manager");
+    }
   });
 
   it("keeps the source issue blocked when source-scoped wakeup is claimed synchronously", async () => {
@@ -1964,7 +1981,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
 
     const [afterFirst] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
-    expect(afterFirst?.status).toBe("blocked");
+    expect(afterFirst?.status).toBe("in_progress");
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, coderId)))
+      .some((run) => run.status === "scheduled_retry")).toBe(true);
     expect(afterFirst?.assigneeAgentId).toBe(coderId);
 
     const secondLatestRun = {
@@ -1993,7 +2012,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       attemptCount: 2,
     });
     const [afterSecond] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
-    expect(afterSecond?.status).toBe("blocked");
+    expect(afterSecond?.status).toBe("in_progress");
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
     expect(comments).toHaveLength(1);
@@ -2045,7 +2064,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "stranded_issue_recovery")));
     expect(recoveryIssues).toHaveLength(1);
-    expect(recoveryIssues[0]?.status).toBe("blocked");
+    // AGE-11875: the recovery issue is owned by an invokable agent, so it keeps its status.
+    expect(recoveryIssues[0]?.status).toBe("in_progress");
   });
 
   it("exposes active recovery actions on the issue read API", async () => {

@@ -2,9 +2,11 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { activityLog, heartbeatRunEvents, agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
+import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -28,6 +30,7 @@ describeDb("expired execution-control deadline with a local run (AGE-11875 H4)",
     await db.delete(activityLog);
     await db.delete(issueRecoveryActions);
     await db.delete(issues);
+    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(agents);
@@ -79,5 +82,24 @@ describeDb("expired execution-control deadline with a local run (AGE-11875 H4)",
     expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue?.status).toBe("in_progress");
+  });
+
+  it("settleUnrecoverableExecutions does not block when the local stop is verified (settle)", async () => {
+    const { companyId, agentId, issueId, runId } = await seed(await deadPid());
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), executionControlDeadlineAt: null,
+      errorCode: "process_lost" }).where(eq(heartbeatRuns.id, runId));
+    await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "board", ownerAgentId: null,
+      returnOwnerAgentId: agentId, cause: "execution_finalization_deadline_exceeded", fingerprint: `execution-control:${runId}`,
+      evidence: { runId, providerOwnership: "unverified" }, nextAction: "Inspect", wakePolicy: null, maxAttempts: 3,
+    });
+
+    await settleUnrecoverableExecutions(db);
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.status).toBe("in_progress");
+    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    const pending = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]));
+    expect(pending.some((run) => run.agentId === agentId && run.id !== runId)).toBe(true);
   });
 });
