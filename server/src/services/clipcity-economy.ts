@@ -1,0 +1,231 @@
+import { and, desc, eq, gte, isNull, lte, sql } from "drizzle-orm";
+import {
+  agents, clipcityAccounts, clipcityItems, clipcityLedger, clipcityOwnedItems,
+  clipcityPayGrades, clipcityShops, type Db,
+} from "@paperclipai/db";
+
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+type Reader = Db | Tx;
+type ChargeKind = "food" | "rent" | "bill" | "fine_paid" | "shop" | "lawyer" | "wealth_tax";
+
+/** These rows are simulation money. They are never consulted by task checkout, execution or closure. */
+export function clipcityEconomyService(db: Db) {
+  const lockCompany = (tx: Tx, companyId: string) =>
+    tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`city-economy:${companyId}`}, 0))`);
+
+  async function agentAndGrade(reader: Reader, companyId: string, agentId: string) {
+    const [agent] = await reader.select({ role: agents.role }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).limit(1);
+    if (!agent) throw new Error("Agent is not in this company");
+    const [grade] = await reader.select().from(clipcityPayGrades)
+      .where(and(eq(clipcityPayGrades.companyId, companyId), eq(clipcityPayGrades.role, agent.role))).limit(1);
+    if (!grade) throw new Error(`Missing pay grade for role ${agent.role}`);
+    return grade;
+  }
+
+  async function account(reader: Reader, companyId: string, agentId: string) {
+    const [row] = await reader.select().from(clipcityAccounts)
+      .where(and(eq(clipcityAccounts.companyId, companyId), eq(clipcityAccounts.ownerAgentId, agentId),
+        eq(clipcityAccounts.kind, "agent"), isNull(clipcityAccounts.closedAt))).limit(1);
+    return row;
+  }
+
+  async function agentAccount(tx: Tx, companyId: string, agentId: string) {
+    await agentAndGrade(tx, companyId, agentId);
+    const existing = await account(tx, companyId, agentId);
+    if (existing) return existing;
+    const [created] = await tx.insert(clipcityAccounts).values({ companyId, ownerAgentId: agentId, kind: "agent" }).returning();
+    return created!;
+  }
+
+  async function bankAccount(tx: Tx, companyId: string) {
+    const [existing] = await tx.select().from(clipcityAccounts)
+      .where(and(eq(clipcityAccounts.companyId, companyId), eq(clipcityAccounts.kind, "bank"), isNull(clipcityAccounts.closedAt))).limit(1);
+    if (existing) return existing;
+    const [created] = await tx.insert(clipcityAccounts).values({ companyId, kind: "bank" }).returning();
+    return created!;
+  }
+
+  async function accountBalance(reader: Reader, accountId: string): Promise<number> {
+    const [row] = await reader.select({ total: sql<string>`coalesce(sum(${clipcityLedger.amountCoins}), 0)` })
+      .from(clipcityLedger).where(and(eq(clipcityLedger.accountId, accountId), eq(clipcityLedger.applied, true)));
+    return Number(row?.total ?? 0);
+  }
+
+  function validAmount(amount: number) {
+    if (!Number.isSafeInteger(amount) || amount < 0) throw new Error("Amount must be a nonnegative integer");
+  }
+
+  function validDay(day: string) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])-([0-2]\d|3[01])$/.test(day) || Number.isNaN(Date.parse(`${day}T00:00:00Z`))) {
+      throw new Error("Expected a calendar day YYYY-MM-DD");
+    }
+  }
+
+  async function movement(tx: Tx, values: {
+    companyId: string; accountId: string; kind: string; amountCoins: number; applied?: boolean;
+    period: string; sourceRef: string; description: string; merchant?: string | null; occurredAt?: Date;
+  }) {
+    if (!Number.isSafeInteger(values.amountCoins)) throw new Error("Ledger amounts must be integers");
+    const [row] = await tx.insert(clipcityLedger).values({
+      ...values, applied: values.applied ?? true, merchant: values.merchant ?? null,
+    }).onConflictDoNothing({ target: [clipcityLedger.kind, clipcityLedger.sourceRef] }).returning();
+    return row;
+  }
+
+  async function balance(companyId: string, agentId: string) {
+    await agentAndGrade(db, companyId, agentId);
+    const current = await account(db, companyId, agentId);
+    return current ? accountBalance(db, current.id) : 0;
+  }
+
+  async function payDaily(companyId: string, agentId: string, day: string) {
+    validDay(day);
+    return db.transaction(async (tx) => {
+      await lockCompany(tx, companyId);
+      const grade = await agentAndGrade(tx, companyId, agentId);
+      const wallet = await agentAccount(tx, companyId, agentId);
+      const bank = await bankAccount(tx, companyId);
+      const gross = Math.round(grade.monthlyCoins / 30);
+      const tax = Math.round(gross * 0.12);
+      const base = `${companyId}:${agentId}:salary:${day}`;
+      const first = await movement(tx, { companyId, accountId: wallet.id, kind: "salary", amountCoins: gross,
+        period: day.slice(0, 7), sourceRef: `${base}:agent`, description: "Daily salary" });
+      if (!first) return { gross, tax, net: gross - tax, applied: false, bankAccountId: bank.id };
+      await movement(tx, { companyId, accountId: bank.id, kind: "salary", amountCoins: -gross,
+        period: day.slice(0, 7), sourceRef: `${base}:bank`, description: "Daily salary issued" });
+      await movement(tx, { companyId, accountId: wallet.id, kind: "tax", amountCoins: -tax,
+        period: day.slice(0, 7), sourceRef: `${base}:tax-agent`, description: "Salary tax" });
+      await movement(tx, { companyId, accountId: bank.id, kind: "tax", amountCoins: tax,
+        period: day.slice(0, 7), sourceRef: `${base}:tax-bank`, description: "Salary tax received" });
+      return { gross, tax, net: gross - tax, applied: true, bankAccountId: bank.id };
+    });
+  }
+
+  async function entryBonus(companyId: string, agentId: string, hiringEventId: string) {
+    if (!hiringEventId) throw new Error("Hiring event ID is required");
+    return db.transaction(async (tx) => {
+      await lockCompany(tx, companyId);
+      const grade = await agentAndGrade(tx, companyId, agentId);
+      const wallet = await agentAccount(tx, companyId, agentId);
+      const bank = await bankAccount(tx, companyId);
+      const amount = Math.round(grade.monthlyCoins * 0.5);
+      const period = new Date().toISOString().slice(0, 7);
+      const base = `${companyId}:${agentId}:hire:${hiringEventId}`;
+      const first = await movement(tx, { companyId, accountId: wallet.id, kind: "entry_bonus", amountCoins: amount,
+        period, sourceRef: `${base}:agent`, description: "Entry bonus" });
+      if (!first) return { amount, applied: false };
+      await movement(tx, { companyId, accountId: bank.id, kind: "entry_bonus", amountCoins: -amount,
+        period, sourceRef: `${base}:bank`, description: "Entry bonus issued" });
+      return { amount, applied: true };
+    });
+  }
+
+  async function charge(companyId: string, agentId: string, input: {
+    kind: ChargeKind; amount: number; sourceRef: string; description: string; merchant?: string; occurredAt?: Date;
+    freeIfInDebt?: boolean; period?: string;
+  }) {
+    validAmount(input.amount);
+    if (!input.sourceRef) throw new Error("Origin reference is required");
+    return db.transaction(async (tx) => {
+      await lockCompany(tx, companyId);
+      const grade = await agentAndGrade(tx, companyId, agentId);
+      const wallet = await agentAccount(tx, companyId, agentId);
+      const bank = await bankAccount(tx, companyId);
+      const sourceRef = `${companyId}:${agentId}:${input.sourceRef}:agent`;
+      const [old] = await tx.select().from(clipcityLedger)
+        .where(and(eq(clipcityLedger.kind, input.kind), eq(clipcityLedger.sourceRef, sourceRef))).limit(1);
+      if (old) return { charged: 0, applied: false };
+      const currentBalance = await accountBalance(tx, wallet.id);
+      const mayApply = !(input.freeIfInDebt && currentBalance < 0)
+        && currentBalance - input.amount >= -grade.monthlyCoins;
+      const occurredAt = input.occurredAt ?? new Date();
+      const period = input.period ?? occurredAt.toISOString().slice(0, 7);
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) throw new Error("Expected period YYYY-MM");
+      await movement(tx, { companyId, accountId: wallet.id, kind: input.kind, amountCoins: -input.amount,
+        applied: mayApply, period, sourceRef, description: input.description,
+        merchant: input.merchant ?? null, occurredAt });
+      if (mayApply) await movement(tx, { companyId, accountId: bank.id, kind: input.kind, amountCoins: input.amount,
+        period, sourceRef: `${companyId}:${agentId}:${input.sourceRef}:bank`, description: `${input.description} received`,
+        merchant: input.merchant ?? null, occurredAt });
+      return { charged: mayApply ? input.amount : 0, applied: mayApply };
+    });
+  }
+
+  async function shopList(companyId: string) {
+    return db.select({ id: clipcityShops.id, name: clipcityShops.name, kind: clipcityShops.kind })
+      .from(clipcityShops).where(and(eq(clipcityShops.companyId, companyId), eq(clipcityShops.active, true)));
+  }
+
+  async function shopItems(companyId: string, shopId: string) {
+    const [shop] = await db.select({ id: clipcityShops.id }).from(clipcityShops)
+      .where(and(eq(clipcityShops.companyId, companyId), eq(clipcityShops.id, shopId), eq(clipcityShops.active, true))).limit(1);
+    if (!shop) throw new Error("Shop is not available in this company");
+    return db.select({ id: clipcityItems.id, name: clipcityItems.name, priceCoins: clipcityItems.priceCoins,
+      statusPoints: clipcityItems.statusPoints }).from(clipcityItems)
+      .where(and(eq(clipcityItems.companyId, companyId), eq(clipcityItems.shopId, shopId)));
+  }
+
+  async function ownedItems(companyId: string, agentId: string) {
+    await agentAndGrade(db, companyId, agentId);
+    const wallet = await account(db, companyId, agentId);
+    if (!wallet) return [];
+    return db.select({ itemId: clipcityOwnedItems.itemId, boughtAt: clipcityOwnedItems.boughtAt })
+      .from(clipcityOwnedItems).where(and(eq(clipcityOwnedItems.companyId, companyId),
+        eq(clipcityOwnedItems.accountId, wallet.id), isNull(clipcityOwnedItems.lostAt)));
+  }
+
+  async function buy(companyId: string, agentId: string, itemId: string, purchaseId: string) {
+    if (!purchaseId) throw new Error("Purchase ID is required");
+    return db.transaction(async (tx) => {
+      await lockCompany(tx, companyId);
+      const wallet = await agentAccount(tx, companyId, agentId);
+      const bank = await bankAccount(tx, companyId);
+      const [item] = await tx.select({ id: clipcityItems.id, priceCoins: clipcityItems.priceCoins,
+        name: clipcityItems.name, shopName: clipcityShops.name })
+        .from(clipcityItems).innerJoin(clipcityShops, eq(clipcityItems.shopId, clipcityShops.id))
+        .where(and(eq(clipcityItems.companyId, companyId), eq(clipcityItems.id, itemId),
+          eq(clipcityShops.companyId, companyId), eq(clipcityShops.active, true))).limit(1);
+      if (!item) throw new Error("Item is not available in this company");
+      const base = `${companyId}:${agentId}:purchase:${purchaseId}`;
+      const [old] = await tx.select({ id: clipcityLedger.id }).from(clipcityLedger)
+        .where(and(eq(clipcityLedger.kind, "shop"), eq(clipcityLedger.sourceRef, `${base}:agent`))).limit(1);
+      if (old) return { priceCoins: item.priceCoins, applied: false };
+      if (await accountBalance(tx, wallet.id) < item.priceCoins) throw new Error("Insufficient funds");
+      const period = new Date().toISOString().slice(0, 7);
+      await movement(tx, { companyId, accountId: wallet.id, kind: "shop", amountCoins: -item.priceCoins,
+        period, sourceRef: `${base}:agent`, description: `Card purchase: ${item.name}`, merchant: item.shopName });
+      await movement(tx, { companyId, accountId: bank.id, kind: "shop", amountCoins: item.priceCoins,
+        period, sourceRef: `${base}:bank`, description: `Card purchase received: ${item.name}`, merchant: item.shopName });
+      await tx.insert(clipcityOwnedItems).values({ companyId, accountId: wallet.id, itemId });
+      return { priceCoins: item.priceCoins, applied: true };
+    });
+  }
+
+  async function statement(companyId: string, agentId: string, asOf: Date = new Date()) {
+    await agentAndGrade(db, companyId, agentId);
+    const wallet = await account(db, companyId, agentId);
+    if (!wallet) return [];
+    const from = new Date(asOf.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const rows = await db.select({ kind: clipcityLedger.kind, amountCoins: clipcityLedger.amountCoins,
+      applied: clipcityLedger.applied, merchant: clipcityLedger.merchant,
+      description: clipcityLedger.description, occurredAt: clipcityLedger.occurredAt })
+      .from(clipcityLedger).where(and(eq(clipcityLedger.companyId, companyId),
+        eq(clipcityLedger.accountId, wallet.id), gte(clipcityLedger.occurredAt, from),
+        lte(clipcityLedger.occurredAt, asOf))).orderBy(desc(clipcityLedger.occurredAt));
+    return rows.map((row) => {
+      const cardPurchase = row.amountCoins < 0;
+      return {
+        ...row,
+        displayDescription: cardPurchase
+          ? `Card purchase at ${row.merchant ?? "the city"}: ${row.description}${row.applied ? "" : " (not applied)"}`
+          : row.description,
+        agentMessage: cardPurchase && row.applied
+          ? `You bought ${row.description} with your card at ${row.merchant ?? "the city"}.`
+          : row.description,
+      };
+    });
+  }
+
+  return { balance, payDaily, entryBonus, charge, shopList, shopItems, ownedItems, buy, statement };
+}
