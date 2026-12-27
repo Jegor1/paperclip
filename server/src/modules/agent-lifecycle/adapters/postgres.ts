@@ -8,6 +8,20 @@ import type { LifecycleStore } from "../application/ports.js";
 
 /** Pending lifecycle steps retry every 2 s for this many attempts, then every minute. */
 export const LIFECYCLE_FAST_RETRY_ATTEMPTS = 15;
+const LIFECYCLE_BACKOFF_BASE_MS = 60_000;
+const LIFECYCLE_BACKOFF_CAP_MS = 3_600_000;
+
+/**
+ * Delay before the next attempt of a lifecycle step. A step that is only
+ * "still pending" is retried quickly for a while; a failing step (or one that
+ * stays pending) backs off exponentially, 60 s doubling per attempt up to 1 h,
+ * so a permanently failing probe does not hit its dependency every minute.
+ */
+export function lifecycleRetryDelayMs(attempts: number, failed: boolean): number {
+  if (!failed && attempts <= LIFECYCLE_FAST_RETRY_ATTEMPTS) return 2_000;
+  const steps = failed ? Math.max(0, attempts - 1) : Math.max(0, attempts - LIFECYCLE_FAST_RETRY_ATTEMPTS - 1);
+  return Math.min(LIFECYCLE_BACKOFF_CAP_MS, LIFECYCLE_BACKOFF_BASE_MS * 2 ** Math.min(steps, 16));
+}
 
 export function assertRootDatabase(db: Db) {
   if ("nestedIndex" in db) throw new AgentLifecycleConflict("Lifecycle commands require the root database connection");
@@ -139,7 +153,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       // evidence, is re-checked once a minute instead of every sweep: each check
       // reads the agents' run history.
       const attempts = Number(agent.lifecycleOperation?.attempts ?? 0);
-      const delayMs = error || attempts > LIFECYCLE_FAST_RETRY_ATTEMPTS ? 60_000 : 2_000;
+      const delayMs = lifecycleRetryDelayMs(attempts, Boolean(error));
       const rows = await db.update(agents).set({
         lifecycleError: error,
         lifecycleOperation: sql`(${agents.lifecycleOperation} - 'leaseOwner' - 'leaseUntil')
