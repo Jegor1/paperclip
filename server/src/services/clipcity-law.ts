@@ -1,3 +1,5 @@
+import { isLawyerRole } from "./clipcity-law-mcp.js";
+
 /** Initial in-world legal corpus. These are product rules from spec 001, not civil law. */
 export const INITIAL_LAWS = [
   { id: "LAW-001", version: 1, title: "Supervisor orders", bodyEn: "An authenticated order from the human supervisor takes precedence over city law and must begin immediately. Its execution is not punishable by a city fine." },
@@ -30,7 +32,7 @@ export function createLawSearch<L extends SearchRow, R extends SearchRow, P exte
   return async ({ companyId, agentId, query }: { companyId: string; agentId: string; query: string }) => {
     if (!companyId || !agentId || !query.trim() || query.length > 1000) throw new TypeError("invalid law search request");
     const role = await deps.getRole(companyId, agentId);
-    if (!role || !/\b(lawyer|attorney|counsel)\b/i.test(role)) throw new Error("law_search is reserved for the lawyer role");
+    if (!isLawyerRole(role)) throw new Error("law_search is reserved for the lawyer role");
     const embedding = await deps.embed(query.trim());
     if (!Array.isArray(embedding) || !embedding.length || !embedding.every((n) => typeof n === "number" && Number.isFinite(n))) throw new TypeError("invalid query embedding");
     const [laws, cityRules, precedents] = await Promise.all([

@@ -32,4 +32,11 @@ describe("FR-057 legal corpus (T073)", () => {
     await expect(search({ companyId: "c1", agentId: "a1", query: "fine" })).rejects.toThrow(/embedding/i);
     expect(findLaws).not.toHaveBeenCalled();
   });
+
+  it("does not accept a misleading role containing the word lawyer", async () => {
+    const embed = vi.fn(async () => [0.2]);
+    const search = createLawSearch({ getRole: async () => "not lawyer", embed, findLaws: async () => [], findRules: async () => [], findPrecedents: async () => [] });
+    await expect(search({ companyId: "c1", agentId: "a1", query: "fine" })).rejects.toThrow(/lawyer/i);
+    expect(embed).not.toHaveBeenCalled();
+  });
 });
