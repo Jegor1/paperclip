@@ -69,4 +69,17 @@ describe("FR-036 verified monthly performance source", () => {
     expect(await verifiedPerformanceScores(db, companyId, "2027-01", "2027-03-01", read))
       .toEqual([{ agentId, p: 1 }]);
   });
+
+  it("FR-036 reads a verified month completely when the registry page is truncated", async () => {
+    const read = async (_companyId: string, key: string, params: { da: string; a: string; limite: number }) => {
+      expect(params.limite).toBeLessThanOrEqual(1000);
+      if (key !== "registro") return evidence()(_companyId, key);
+      if (params.da === "2027-01-01T00:00:00.000Z" && params.a === "2027-02-01T00:00:00.000Z")
+        return { troncato: true, giri: [{ runId, issueId, agentId, esito: "riuscito" }] };
+      const taskRun = "2027-01-04T00:00:00.000Z" >= params.da && "2027-01-04T00:00:00.000Z" < params.a;
+      return { troncato: false, giri: taskRun ? [{ runId, issueId, agentId, esito: "riuscito" }] : [] };
+    };
+    expect(await verifiedPerformanceScores(db, companyId, "2027-01", "2027-03-01", read))
+      .toEqual([{ agentId, p: 1 }]);
+  });
 });
