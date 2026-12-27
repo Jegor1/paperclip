@@ -321,6 +321,7 @@ async function spawnText(
       }));
     });
 
+    child.stdin?.on("error", () => {});
     if (options.stdin != null && child.stdin) {
       child.stdin.end(options.stdin);
     }
