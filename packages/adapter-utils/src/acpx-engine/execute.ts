@@ -10,6 +10,7 @@ import { codexShellEnvironmentKeys } from "../codex-shell-environment.js";
 import { applyObservabilityEnvironment } from "../agent-observability.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
 import { emitStartupReuse, environmentStartupReuse, summarizeStartupReuse, type StartupReuseReason } from "../startup-reuse.js";
+import { prepareAcpxCodexRunHome } from "../codex-run-home.js";
 import { withAdapterExecutionPhase, type AdapterExecutionPhase } from "../execution-phase.js";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
@@ -1356,6 +1357,11 @@ async function reconcileManagedCodexSkills(input: {
 async function prepareCodexSkillRuntime(input: {
   companyId: string;
   agentId: string;
+  // Per-run isolated CODEX_HOME (local lane only): when both are set the launch
+  // env points at a throwaway home whose cleanup is registered for the run's
+  // `finally`. The managed home stays the identity/credential owner.
+  runId?: string;
+  registerRunCleanup?: (cleanup: () => Promise<void>) => void;
   config: Record<string, unknown>;
   env: Record<string, string>;
   moduleDir: string;
@@ -1455,6 +1461,19 @@ async function prepareCodexSkillRuntime(input: {
   await writeManagedCodexSkillsManifest(skillsHome, selectedSkills.map((entry) => entry.runtimeName));
 
   input.env.CODEX_HOME = launchCodexHome;
+  if (input.runId && input.registerRunCleanup) {
+    // `launchCodexHome` is the settings baseline: with company observability it
+    // carries the export config, otherwise it is the managed home itself.
+    const runHome = await prepareAcpxCodexRunHome({
+      authHome: effectiveCodexHome,
+      configHome: launchCodexHome,
+      parentDir: path.join(defaultStateDir(input.companyId, input.agentId), "run-codex-homes"),
+      agentId: input.agentId,
+      runId: input.runId,
+    });
+    input.registerRunCleanup(runHome.cleanup);
+    input.env.CODEX_HOME = runHome.home;
+  }
 
   return {
     identity: {
@@ -1875,6 +1894,8 @@ async function disposeFreshStagedRuntime(input: {
 async function buildRuntime(input: {
   ctx: AdapterExecutionContext;
   onWorkspaceReuse?: (reused: boolean, compatible: boolean) => Promise<void>;
+  // Registers a cleanup the run's root `finally` must await (per-run Codex home).
+  registerRunCleanup?: (cleanup: () => Promise<void>) => void;
   engine: AcpxEngineSettings;
   deps: AcpxEngineExecutorOptions;
   // The run resource ledger. `executeAcpxEngine` creates the one ledger for the
@@ -2244,6 +2265,7 @@ async function buildRuntime(input: {
       prepareCodexSkillRuntime({
         companyId: agent.companyId,
         agentId: agent.id,
+        ...(executionTargetIsRemote ? {} : { runId, registerRunCleanup: input.registerRunCleanup }),
         config,
         env,
         observability: input.ctx.observability,
@@ -2749,7 +2771,11 @@ async function buildRuntime(input: {
     await emitRunPhaseTiming(input.ctx, "start_transport", nowMs() - startTransportStart, "failed");
     throw err;
   }
-  const currentSkillRoot = acpxAgent === "codex" && runtimeEnv.CODEX_HOME
+  // Local Codex runs launch from a per-run home that is removed afterwards; the
+  // skill root handed to the model is the stable managed one it links to.
+  const currentSkillRoot = acpxAgent === "codex" && !executionTargetIsRemote && typeof skillsIdentity.skillsHome === "string"
+    ? skillsIdentity.skillsHome
+    : acpxAgent === "codex" && runtimeEnv.CODEX_HOME
     ? path.join(runtimeEnv.CODEX_HOME, "skills")
     : acpxAgent === "gemini" && !executionTargetIsRemote && typeof skillsIdentity.skillsHome === "string"
       ? skillsIdentity.skillsHome
@@ -4422,6 +4448,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
     // null on the host lane (no staging) and on a build failure (where
     // `buildRuntime` already released its own partial lease).
     let releaseStagingLease: (() => void) | null = null;
+    const runCleanups: Array<() => Promise<void>> = [];
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let removeStopListener: (() => void) | undefined;
     // Unregisters the sandbox duplex bridge's loss listener (below, in
@@ -4677,6 +4704,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                 state: reused ? "reused" : "fresh",
                 reason: reused ? "verified_reuse" : compatible ? "cache_miss" : "identity_mismatch",
               }),
+              registerRunCleanup: (cleanup) => { runCleanups.push(cleanup); },
               engine,
               deps,
               ledger: runResourceLedger,
@@ -6028,7 +6056,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           // Host lane: save a clean persistent warm-eligible turn, but carry the
           // live run-scoped credential so the gate blocks the transfer.
           if (!slots.has("acp_runtime")) return null;
-          const permits = clean && prepared.mode === "persistent" && warmIdleMs > 0;
+          // A per-run Codex home is removed when the run ends, so a process that
+          // was launched from it must not stay warm for a later run.
+          const permits = clean && prepared.mode === "persistent" && warmIdleMs > 0 && runCleanups.length === 0;
           if (!permits) return null;
           return { kind: "host", causePermitsSave: true, liveRunScopedCredentials: [LIVE_RUN_SCOPED_API_KEY] };
         },
@@ -6269,6 +6299,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       }
       attemptResult = result;
     } finally {
+      for (const cleanup of runCleanups) await cleanup().catch(() => {});
       // Record the in-memory evidence synchronously, but never let diagnostic
       // persistence hold the staging lease or delay the completed run's return.
       // The emitter catches sink failures, including a later rejection.
