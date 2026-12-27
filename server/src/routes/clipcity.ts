@@ -1,6 +1,7 @@
 import { Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { badRequest } from "../errors.js";
+import { clipcityDetailService, isUuid } from "../services/clipcity-detail.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { clipcityDirectorService, type ClipcityDirectorOptions } from "../services/clipcity-director.js";
 import { clipcityStateService, subscribeStateDiffs } from "../services/clipcity-state.js";
@@ -58,6 +59,20 @@ export function clipcityRoutes(db: Db, options: ClipcityServiceOptions & Clipcit
   router.put(`${BASE}/params/:key`, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     res.json(await director.setParam(req.params.companyId as string, req.actor.userId ?? "board", req.params.key as string, body.value));
+  });
+  const detail = clipcityDetailService(db);
+  const uuidParam = (value: unknown, name: string) => {
+    if (typeof value !== "string" || !isUuid(value)) throw badRequest(`Invalid ${name}`);
+    return value;
+  };
+  router.get(`${BASE}/interiors/:objectId`, async (req, res) => {
+    res.json(await detail.interior(req.params.companyId as string, uuidParam(req.params.objectId, "objectId")));
+  });
+  router.get(`${BASE}/projects/:projectId/tree`, async (req, res) => {
+    res.json(await detail.projectTree(req.params.companyId as string, uuidParam(req.params.projectId, "projectId")));
+  });
+  router.get(`${BASE}/tasks/:issueId/detail`, async (req, res) => {
+    res.json(await detail.taskDetail(req.params.companyId as string, uuidParam(req.params.issueId, "issueId")));
   });
   router.get(`${BASE}/state`, async (req, res) => {
     const raw = req.query.since;
