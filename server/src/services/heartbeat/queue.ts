@@ -1,4 +1,5 @@
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { ADAPTIVE_MAX_CONCURRENT_RUNS, ADAPTIVE_QUEUE_DEPTH, effectiveMaxConcurrentRuns, prioritizeQueuedRuns } from "./queue-fairness.js";
 import { deferWakeBehindExecutionOwner, EXECUTION_OWNER_BLOCKER_CAUSE, promoteAllWakesDeferredBehindExecutionOwner } from "./execution-owner-wakes.js";
 import { repairWakesOfTerminalRuns } from "./terminal-run-wake-settlement.js";
 import { normalizeAgentNameKey } from "./retries.js";
@@ -228,6 +229,7 @@ export const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
 
 const TIMER_ACTIONABLE_ISSUE_STATUSES = ["todo", "in_progress"] as const;
 const TIMER_REDIRECT_CANDIDATES = 25;
+const QUEUE_PRUNE_BATCH = 200;
 
 export class ChatControlRecoveryUnresolvedError extends Error {
   constructor() {
@@ -2094,6 +2096,81 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return claimed;
   }
 
+  // Backlogged agents may use extra slots while the instance has spare capacity.
+  async function readEffectiveMaxConcurrentRuns(
+    agentId: string,
+    policyMax: number,
+    cutoff: Date | null,
+  ) {
+    if (policyMax >= ADAPTIVE_MAX_CONCURRENT_RUNS) return policyMax;
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.agentId, agentId),
+        eq(heartbeatRuns.status, "queued"),
+        cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+      ));
+    if (Number(count) <= ADAPTIVE_QUEUE_DEPTH) return policyMax;
+    const [globalLimit, globalRunning] = await Promise.all([readGlobalRunLimit(db), countGlobalRunningRuns(db)]);
+    return effectiveMaxConcurrentRuns({ policyMax, queuedCount: Number(count), globalRunning, globalLimit });
+  }
+
+  // Queued runs that can never start (issue already done/cancelled, or the
+  // issue still has unresolved blockers) are cancelled here instead of waiting
+  // for a slot: a blocked run is re-woken when its blockers resolve. Runs under
+  // the agent start lock; bounded per pass.
+  async function pruneUnclaimableQueuedRuns(
+    agent: typeof agents.$inferSelect,
+    cutoff: Date | null,
+    deferredPostCommitEffects: WakeQueuePostCommitEffect[],
+  ) {
+    try {
+      const queued = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.agentId, agent.id),
+          eq(heartbeatRuns.status, "queued"),
+          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+        ))
+        .orderBy(asc(heartbeatRuns.createdAt))
+        .limit(QUEUE_PRUNE_BATCH);
+      const issueIds = [...new Set(queued
+        .map((run) => readNonEmptyString(parseObject(run.contextSnapshot).issueId))
+        .filter((issueId): issueId is string => Boolean(issueId)))];
+      if (issueIds.length === 0) return;
+      const rows = await db.select({ id: issues.id, status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, agent.companyId), inArray(issues.id, issueIds)));
+      const statusById = new Map(rows.map((row) => [row.id, row.status]));
+      const readiness = await listQueuedRunDependencyReadiness(agent.companyId, queued);
+      for (const run of queued) {
+        const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        if (!issueId) continue;
+        if (run.startedAt) continue;
+        const status = statusById.get(issueId);
+        if (status === "done" || status === "cancelled") {
+          const staleness = await runDispatch.cancelStaleQueuedRun({
+            runId: run.id, companyId: run.companyId, expectedStatus: "queued",
+          });
+          if (staleness.outcome === "cancelled" || staleness.outcome === "deferred") {
+            applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+          }
+          continue;
+        }
+        const blocked = readiness.get(issueId);
+        if (
+          (blocked?.unresolvedBlockerCount ?? 0) > 0 &&
+          !allowsIssueInteractionWake(parseObject(run.contextSnapshot), DEPENDENCY_BLOCKED_INTERACTION_WAKE_REASONS)
+        ) {
+          await cancelQueuedRunForBlockedDependencies(run, issueId, blocked?.unresolvedBlockerIssueIds ?? []);
+        }
+      }
+    } catch (err) {
+      logger.warn({ err, agentId: agent.id }, "failed to prune unclaimable queued runs");
+    }
+  }
+
   async function startQueuedRunsForAgentLocal(agentId: string, maxClaims: number) {
     if ((await getSchedulingSuppression()).suppressed) return [];
     const cutoff = await getWorktreeExecutionCutoff();
@@ -2114,10 +2191,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return [];
       }
       const policy = parseHeartbeatPolicy(agent);
+      // Stale and dependency-blocked queued runs are settled even when the
+      // agent has no free slot, so they never pile up behind a busy agent.
+      await pruneUnclaimableQueuedRuns(agent, cutoff, deferredPostCommitEffects);
       const runningCount = await countRunningRunsForAgent(agentId);
       const availableSlots = Math.max(
         0,
-        Math.min(maxClaims, policy.maxConcurrentRuns - runningCount),
+        Math.min(maxClaims, (await readEffectiveMaxConcurrentRuns(agentId, policy.maxConcurrentRuns, cutoff)) - runningCount),
       );
       if (availableSlots <= 0) return [];
 
@@ -2164,47 +2244,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         );
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
-      const prioritizedRuns = [...queuedRuns].sort((left, right) => {
-        const leftIssueId = readNonEmptyString(
-          parseObject(left.contextSnapshot).issueId,
-        );
-        const rightIssueId = readNonEmptyString(
-          parseObject(right.contextSnapshot).issueId,
-        );
-        const leftReadiness = leftIssueId
-          ? dependencyReadiness.get(leftIssueId)
-          : null;
-        const rightReadiness = rightIssueId
-          ? dependencyReadiness.get(rightIssueId)
-          : null;
-        const leftReady = leftIssueId
-          ? (leftReadiness?.isDependencyReady ?? true)
-          : true;
-        const rightReady = rightIssueId
-          ? (rightReadiness?.isDependencyReady ?? true)
-          : true;
-        const leftIssue = leftIssueId ? issueById.get(leftIssueId) : null;
-        const rightIssue = rightIssueId ? issueById.get(rightIssueId) : null;
-        const leftRank = leftIssueId
-          ? leftReady
-            ? leftIssue?.status === "in_progress"
-              ? 0
-              : 1
-            : 3
-          : 2;
-        const rightRank = rightIssueId
-          ? rightReady
-            ? rightIssue?.status === "in_progress"
-              ? 0
-              : 1
-            : 3
-          : 2;
-        if (leftRank !== rightRank) return leftRank - rightRank;
-        const leftPriorityRank = issueRunPriorityRank(leftIssue?.priority);
-        const rightPriorityRank = issueRunPriorityRank(rightIssue?.priority);
-        if (leftPriorityRank !== rightPriorityRank)
-          return leftPriorityRank - rightPriorityRank;
-        return left.createdAt.getTime() - right.createdAt.getTime();
+      const prioritizedRuns = prioritizeQueuedRuns({
+        queuedRuns,
+        dependencyReadiness,
+        issueById,
+        now: Date.now(),
       });
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];

@@ -2,7 +2,7 @@ import type { Db } from "@paperclipai/db";
 import { randomUUID } from "node:crypto";
 import { issueRecoveryActions } from "@paperclipai/db";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueue } from "./queue.js";
@@ -25,7 +25,7 @@ describe.skipIf(!support.supported)("queue: work never stops", () => {
 
   async function company() {
     const suffix = Math.random().toString(36).slice(2, 8).toUpperCase();
-    const [co] = await db.insert(companies).values({ name: `Co ${suffix}`, issuePrefix: `Q${suffix}` }).returning();
+    const [co] = await db.insert(companies).values({ name: `Co ${suffix}`, issuePrefix: `Q${suffix}`, defaultResponsibleUserId: "u1" }).returning();
     const [agent] = await db.insert(agents).values({ companyId: co.id, name: "A", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {} }).returning();
     return { co, agent };
   }
@@ -82,6 +82,55 @@ describe.skipIf(!support.supported)("queue: work never stops", () => {
       const queue = createHeartbeatQueue(db, queueCallbacks(db));
       const [agentRow] = await db.select().from(agents).where(eq(agents.id, agent.id));
       expect((await queue.firstActionableAssignedIssue(agentRow))?.id).toBe(only.id);
+    });
+  });
+
+  describe("Q4 per-agent queue", () => {
+    async function saturatedAgent(queuedCount: number, issueStatus = "todo") {
+      const { co, agent } = await company();
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } }).where(eq(agents.id, agent.id));
+      const [agentRow] = await db.select().from(agents).where(eq(agents.id, agent.id));
+      const [busyIssue] = await db.insert(issues).values({ companyId: co.id, title: "busy", status: "in_progress", assigneeAgentId: agent.id }).returning();
+      await db.insert(heartbeatRuns).values({ companyId: co.id, agentId: agent.id, status: "running", invocationSource: "timer", startedAt: new Date(), contextSnapshot: { issueId: busyIssue.id } });
+      const queued = [];
+      for (let i = 0; i < queuedCount; i += 1) {
+        const [issue] = await db.insert(issues).values({ companyId: co.id, title: `q${i}`, status: issueStatus, assigneeAgentId: agent.id }).returning();
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId: co.id, agentId: agent.id, source: "timer", status: "queued" }).returning();
+        const [run] = await db.insert(heartbeatRuns).values({ companyId: co.id, agentId: agent.id, status: "queued", invocationSource: "timer", wakeupRequestId: wake.id, contextSnapshot: { issueId: issue.id } }).returning();
+        await db.update(agentWakeupRequests).set({ runId: run.id }).where(eq(agentWakeupRequests.id, wake.id));
+        queued.push({ run, issue, wake });
+      }
+      return { co, agent: agentRow, queued };
+    }
+
+    it("(b) cancels queued runs of a done issue even while the agent has no free slot", async () => {
+      const { agent, queued } = await saturatedAgent(2, "done");
+      const deps = queueCallbacks(db);
+      deps.getAgent.mockResolvedValue(agent);
+      await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id);
+      const rows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agent.id));
+      for (const { run } of queued) expect(rows.find((r) => r.id === run.id)?.status).toBe("cancelled");
+      expect(rows.filter((r) => r.status === "running")).toHaveLength(1);
+    });
+
+    it("(b) defers queued runs whose issue has unresolved blockers without taking the slot", async () => {
+      const { agent, queued } = await saturatedAgent(2, "todo");
+      const deps = queueCallbacks(db);
+      deps.getAgent.mockResolvedValue(agent);
+      deps.issuesSvc.listDependencyReadiness.mockResolvedValue(new Map(queued.map(({ issue }) => [issue.id, { isDependencyReady: false, unresolvedBlockerCount: 1, unresolvedBlockerIssueIds: [randomUUID()] }])) as never);
+      await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id);
+      const rows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agent.id));
+      for (const { run } of queued) expect(rows.find((r) => r.id === run.id)).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked" });
+    });
+
+    it("(c) lets a backlogged agent run up to 3 concurrent runs while the instance is idle", async () => {
+      const { agent } = await saturatedAgent(12, "todo");
+      const deps = queueCallbacks(db);
+      deps.getAgent.mockResolvedValue(agent);
+      await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id);
+      const running = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.status, "running")));
+      expect(running.length).toBeGreaterThan(1);
+      expect(running.length).toBeLessThanOrEqual(3);
     });
   });
 });
