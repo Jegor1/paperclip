@@ -1070,6 +1070,8 @@ export function heartbeatService(
     cancelWorkForScope: cancelBudgetScopeWork,
   };
   const budgets = budgetService(db, budgetHooks);
+  // One reconciler per service: its single-flight guard only works if it is shared across ticks.
+  let costAccountingReconciler: ReturnType<typeof createCostAccountingReconciler> | undefined;
   const recovery = recoveryService(db, {
     enqueueWakeup,
     liveRunExecutions,
@@ -5358,7 +5360,7 @@ export function heartbeatService(
     reconcileTaskWatchdogs,
     reconcileCostAccounting: async () => {
       await decisionModelService(db, { budgetHooks }).recoverInterrupted();
-      return createCostAccountingReconciler(db, budgetHooks)();
+      return (costAccountingReconciler ??= createCostAccountingReconciler(db, budgetHooks))();
     },
 
     buildRunOutputSilence,

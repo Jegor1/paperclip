@@ -17,7 +17,7 @@ const amount = (value: unknown) => typeof value === "number" && Number.isFinite(
 /** The run's persisted usage is a durable receipt. Ledger, runtime totals, and
  * acknowledgement commit together, including after a restart or failed run. */
 export async function accountRunCost(db: Db, runId: string, hooks: BudgetServiceHooks = {}, receiptIndex?: UsageReceiptIndex) {
-  const [identity] = await db.select({ companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
+  const [identity] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
     pending: heartbeatRuns.costAccountingPending, accountedAt: heartbeatRuns.costAccountedAt,
     issueId: sql<string | null>`${heartbeatRuns.usageJson}->'ledgerScope'->>'issueId'`,
   }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -150,7 +150,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     try { await fs.rm(file, { force: true }); }
     catch (error) { logger.warn({ err: error, runId }, "Accounting committed; recovered receipt cleanup will retry"); }
   }
-  await deliverBudgetEnforcement(db, hooks, identity.companyId);
+  await deliverBudgetEnforcement(db, hooks, identity.companyId, identity.agentId);
   return accounted;
 }
 

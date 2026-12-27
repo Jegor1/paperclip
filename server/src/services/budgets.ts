@@ -973,8 +973,10 @@ export async function withCurrentBudgetEnforcement<T>(db: Db, scope: BudgetEnfor
  * rolls back committed spend, and its version remains pending for recovery. */
 export async function deliverBudgetEnforcement(db: Db, hooks: BudgetServiceHooks, companyId?: string, agentId?: string | null) {
   const { createAgentLifecycle } = await import("./agent-lifecycle.js");
-  // Global recovery uses the bounded lifecycle sweep for policy holds.
-  if (companyId) await createAgentLifecycle(db).reconcilePolicyHolds(companyId, agentId);
+  // Company-wide recovery (no agent id) is left to the bounded, paged policy
+  // sweep in startAgentLifecycle (modules/agent-lifecycle/index.ts): scanning
+  // every agent here took one company-lock transaction per agent on each call.
+  if (companyId && agentId) await createAgentLifecycle(db).reconcilePolicyHolds(companyId, agentId);
   if (!hooks.cancelWorkForScope) return;
   const pending = await db.select().from(budgetPolicies).where(and(
     sql`${budgetPolicies.enforcementVersion} > ${budgetPolicies.enforcementDeliveredVersion}`,
@@ -1013,7 +1015,8 @@ export function budgetService(db: Db, hooks: BudgetServiceHooks = {}) {
       // must not roll back recovery or cancellation delivery for other work.
       for (const scope of scopes) {
         try {
-          await mutate(scope.companyId, (service) => service.reconcileScope(scope.companyId, scope.scopeType as BudgetScopeType, scope.scopeId));
+          await mutate(scope.companyId, (service) => service.reconcileScope(scope.companyId, scope.scopeType as BudgetScopeType, scope.scopeId),
+            scope.scopeType === "agent" ? scope.scopeId : undefined);
         } catch (error) {
           if (error instanceof HttpError && error.status === 404) continue;
           logger.warn({ err: error, ...scope }, "Budget scope recovery pending; continuing remaining scopes");
