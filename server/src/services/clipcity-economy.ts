@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, isNull, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lte, ne, sql } from "drizzle-orm";
 import {
   agents, clipcityAccounts, clipcityItems, clipcityLedger, clipcityOwnedItems,
   clipcityPayGrades, clipcityShops, type Db,
@@ -77,6 +77,25 @@ export function clipcityEconomyService(db: Db) {
     await agentAndGrade(db, companyId, agentId);
     const current = await account(db, companyId, agentId);
     return current ? accountBalance(db, current.id) : 0;
+  }
+
+  /** Inputs for the monthly regulator; its policy calculation lives in the city economy package. */
+  async function monthlyInputs(companyId: string) {
+    const [supply] = await db.select({ total: sql<string>`coalesce(sum(${clipcityLedger.amountCoins}), 0)` })
+      .from(clipcityLedger).innerJoin(clipcityAccounts, eq(clipcityLedger.accountId, clipcityAccounts.id))
+      .where(and(eq(clipcityLedger.companyId, companyId), eq(clipcityAccounts.companyId, companyId),
+        eq(clipcityAccounts.kind, "agent"), isNull(clipcityAccounts.closedAt), eq(clipcityLedger.applied, true)));
+    const [payroll] = await db.select({ total: sql<string>`coalesce(sum(${clipcityPayGrades.monthlyCoins}), 0)` })
+      .from(agents).innerJoin(clipcityPayGrades, and(eq(clipcityPayGrades.companyId, agents.companyId),
+        eq(clipcityPayGrades.role, agents.role)))
+      .where(and(eq(agents.companyId, companyId), eq(agents.lifecycleState, "ready"),
+        ne(agents.status, "terminated")));
+    const moneySupplyCoins = Number(supply?.total ?? 0);
+    const monthlyPayrollCoins = Number(payroll?.total ?? 0);
+    if (!Number.isSafeInteger(moneySupplyCoins) || !Number.isSafeInteger(monthlyPayrollCoins)) {
+      throw new Error("Monthly economy inputs exceed safe integer range");
+    }
+    return { moneySupplyCoins, monthlyPayrollCoins };
   }
 
   async function payDaily(companyId: string, agentId: string, day: string) {
@@ -227,5 +246,5 @@ export function clipcityEconomyService(db: Db) {
     });
   }
 
-  return { balance, payDaily, entryBonus, charge, shopList, shopItems, ownedItems, buy, statement };
+  return { balance, monthlyInputs, payDaily, entryBonus, charge, shopList, shopItems, ownedItems, buy, statement };
 }
