@@ -1,6 +1,7 @@
-import { eq } from "drizzle-orm";
-import { agents, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { agents, clipcityBuildingStates, clipcityObjects, issues, type Db } from "@paperclipai/db";
 import { clipcityEconomyService } from "./clipcity-economy.js";
+import { issueService } from "./issues.js";
 
 /** Local wall-clock schedules; the owning scheduler registers their next real deadline. */
 export const CHARGE_SCHEDULES = {
@@ -75,5 +76,56 @@ export function clipcityEconomyJobs(db: Db) {
     return { chargedAgents };
   }
 
-  return { runFood, runRent };
+  async function runDiskBills(companyId: string, month: string, prices: { coinsPerGiB: number }) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error("Expected billing month YYYY-MM");
+    if (!Number.isSafeInteger(prices.coinsPerGiB) || prices.coinsPerGiB < 0) throw new Error("Invalid disk price");
+    // Unknown usage stays unknown: a missing measurement cannot become a guessed bill.
+    const measured = await db.select({ agentId: clipcityObjects.entityId, diskBytes: clipcityBuildingStates.diskBytes })
+      .from(clipcityObjects)
+      .innerJoin(clipcityBuildingStates, and(eq(clipcityBuildingStates.objectId, clipcityObjects.id),
+        eq(clipcityBuildingStates.companyId, companyId)))
+      .where(and(eq(clipcityObjects.companyId, companyId), eq(clipcityObjects.kind, "office"),
+        eq(clipcityObjects.entityType, "agent"), isNull(clipcityObjects.demolishedAt),
+        isNotNull(clipcityBuildingStates.diskBytes)));
+    let chargedAgents = 0;
+    for (const row of measured) {
+      if (!row.agentId || row.diskBytes === null) continue;
+      if (!Number.isSafeInteger(row.diskBytes) || row.diskBytes < 0) throw new Error("Invalid measured disk bytes");
+      const amount = Math.round(row.diskBytes / 1024 ** 3 * prices.coinsPerGiB);
+      const receipt = await economy.charge(companyId, row.agentId, {
+        kind: "bill", amount, sourceRef: `bill:${month}`, description: "Measured disk bill",
+        merchant: "City utilities", period: month,
+      });
+      if (receipt.applied) chargedAgents++;
+    }
+    return { chargedAgents };
+  }
+
+  async function assignWealthTasks(companyId: string, day: string) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])-([0-2]\d|3[01])$/.test(day)) throw new Error("Expected day YYYY-MM-DD");
+    const idle = await db.select({ id: agents.id }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.status, "idle"), eq(agents.lifecycleState, "ready")));
+    let createdTasks = 0;
+    for (const agent of idle) {
+      const [open] = await db.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agent.id),
+          inArray(issues.status, ["todo", "in_progress", "in_review", "blocked"]))).limit(1);
+      if (open) continue;
+      const [today] = await db.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "clipcity_wealth"),
+          eq(issues.originId, `${agent.id}:${day}`))).limit(1);
+      if (today) continue;
+      await issueService(db).create(companyId, {
+        title: "gestione del patrimonio",
+        description: "Consulta i negozi con shop_list, poi gli articoli con shop_items e gli oggetti posseduti con owned_items. Acquista con buy solo se il saldo lo consente.\n\n## Verifica\n- Il task registra la consultazione dei negozi e degli oggetti posseduti, oppure un acquisto con ricevuta atomica.",
+        status: "todo", priority: "low", assigneeAgentId: agent.id,
+        originKind: "clipcity_wealth", originId: `${agent.id}:${day}`,
+        idempotencyKey: `clipcity_wealth:${companyId}:${agent.id}:${day}`,
+      });
+      createdTasks++;
+    }
+    return { createdTasks };
+  }
+
+  return { runFood, runRent, runDiskBills, assignWealthTasks };
 }
