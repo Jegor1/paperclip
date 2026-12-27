@@ -4,9 +4,11 @@ import { agents, clipcityPayGrades, heartbeatRuns, issueComments, issues, type D
 
 const row = z.object({}).passthrough();
 const registry = <T extends z.ZodType>(entries: T, key: string, value: unknown): z.infer<T>[] => {
-  const parsed = z.object({ troncato: z.literal(false), [key]: z.array(entries) }).passthrough().safeParse(value);
+  const parsed = z.object({ troncato: z.literal(false) }).passthrough().safeParse(value);
   if (!parsed.success) throw new Error(`Incomplete or truncated verified performance ${key}`);
-  return parsed.data[key] as z.infer<T>[];
+  const rows = z.array(entries).safeParse(parsed.data[key]);
+  if (!rows.success) throw new Error(`Incomplete or truncated verified performance ${key}`);
+  return rows.data as z.infer<T>[];
 };
 const runEvidence = row.extend({ runId: z.string().uuid(), issueId: z.string().uuid(), agentId: z.string().uuid() });
 const verdictEvidence = row.extend({ id: z.string(), giroId: z.string().uuid(), agentId: z.string().uuid(),
@@ -75,6 +77,7 @@ export async function verifiedPerformanceScores(db: Db, companyId: string, earne
     counts.set(agentId, (counts.get(agentId) ?? 0) + 1);
     const related = valutazioni.filter((v) => v.agentId === agentId && eligibleRuns.get(task.id)?.includes(v.giroId))
       .sort((a, b) => b.ts.localeCompare(a.ts));
+    if (!related.length) throw new Error(`Missing verified evaluation for held task ${task.id}`);
     quality.set(agentId, (quality.get(agentId) ?? 0) + (related[0]?.valutazione === "OK" ? 1 : 0));
   }
   const q = new Map(workers.map((worker) => [worker.id,

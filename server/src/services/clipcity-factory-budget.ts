@@ -9,6 +9,8 @@ export async function factoryBudgetSnapshot(db: Db, companyId: string, factoryId
     budget: clipcityCompanies.softBudgetUsdCents }).from(clipcityCompanies)
     .where(and(eq(clipcityCompanies.companyId, companyId), eq(clipcityCompanies.id, factoryId))).limit(1);
   if (!factory) throw notFound("Factory is not in this company");
+  if (factory.budget !== null && (!Number.isSafeInteger(factory.budget) || factory.budget < 0))
+    throw new Error("Invalid factory dollar budget");
   let spentUsdCents: number | null = null;
   if (factory.projectId) {
     const [project] = await db.select({ id: projects.id }).from(projects)
