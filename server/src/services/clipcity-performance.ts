@@ -3,13 +3,25 @@ import { z } from "zod";
 import { agents, clipcityPayGrades, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 
 const row = z.object({}).passthrough();
-const registry = <T extends z.ZodType>(entries: T, key: string, value: unknown): z.infer<T>[] => {
-  const parsed = z.object({ troncato: z.literal(false) }).passthrough().safeParse(value);
+async function registry<T extends z.ZodType>(entries: T, key: "giri" | "valutazioni" | "punti",
+  companyId: string, source: "registro" | "valutazioni" | "punti",
+  params: { da: string; a: string; limite: number }, read: VerifiedPerformanceReader): Promise<z.infer<T>[]> {
+  const parsed = z.object({ troncato: z.boolean() }).passthrough()
+    .safeParse(await read(companyId, source, params));
   if (!parsed.success) throw new Error(`Incomplete or truncated verified performance ${key}`);
   const rows = z.array(entries).safeParse(parsed.data[key]);
   if (!rows.success) throw new Error(`Incomplete or truncated verified performance ${key}`);
-  return rows.data as z.infer<T>[];
-};
+  if (!parsed.data.troncato) return rows.data as z.infer<T>[];
+  const start = Date.parse(params.da), end = Date.parse(params.a);
+  if (!rows.data.length || !Number.isFinite(start) || !Number.isFinite(end) || end - start <= 1)
+    throw new Error(`Incomplete or truncated verified performance ${key}`);
+  const middle = new Date(start + Math.floor((end - start) / 2)).toISOString();
+  const [left, right] = await Promise.all([
+    registry(entries, key, companyId, source, { ...params, a: middle }, read),
+    registry(entries, key, companyId, source, { ...params, da: middle }, read),
+  ]);
+  return [...left, ...right];
+}
 const runEvidence = row.extend({ runId: z.string().uuid(), issueId: z.string().uuid().nullable().optional(), agentId: z.string().uuid() });
 const verdictEvidence = row.extend({ id: z.string(), giroId: z.string().uuid(), agentId: z.string().uuid(),
   valutazione: z.enum(["OK", "KO"]), ts: z.string() });
@@ -36,12 +48,12 @@ export async function verifiedPerformanceScores(db: Db, companyId: string, earne
   const payout = new Date(`${payoutDay}T00:00:00Z`);
   if (Number.isNaN(payout.getTime()) || payout.getTime() < end.getTime()) throw new Error("Invalid bonus payout day");
   const heldBy = new Date(payout.getTime() - 30 * 24 * 60 * 60 * 1000);
-  const limit = 20_000;
+  const limit = 1000;
   const period = { da: start.toISOString(), a: end.toISOString(), limite };
-  const giri = registry(runEvidence, "giri", await read(companyId, "registro", period));
-  const valutazioni = registry(verdictEvidence, "valutazioni", await read(companyId, "valutazioni",
-    { ...period, a: payout.toISOString() }));
-  const punti = registry(pointEvidence, "punti", await read(companyId, "punti", period));
+  const giri = await registry(runEvidence, "giri", companyId, "registro", period, read);
+  const valutazioni = await registry(verdictEvidence, "valutazioni", companyId, "valutazioni",
+    { ...period, a: payout.toISOString() }, read);
+  const punti = await registry(pointEvidence, "punti", companyId, "punti", period, read);
   const workers = await db.select({ id: agents.id, role: agents.role, reportsTo: agents.reportsTo,
     class: clipcityPayGrades.class }).from(agents)
     .innerJoin(clipcityPayGrades, and(eq(clipcityPayGrades.companyId, companyId), eq(clipcityPayGrades.role, agents.role)))
