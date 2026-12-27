@@ -49,7 +49,7 @@ export async function verifiedPerformanceScores(db: Db, companyId: string, earne
   if (Number.isNaN(payout.getTime()) || payout.getTime() < end.getTime()) throw new Error("Invalid bonus payout day");
   const heldBy = new Date(payout.getTime() - 30 * 24 * 60 * 60 * 1000);
   const limit = 1000;
-  const period = { da: start.toISOString(), a: end.toISOString(), limite };
+  const period = { da: start.toISOString(), a: end.toISOString(), limite: limit };
   const giri = await registry(runEvidence, "giri", companyId, "registro", period, read);
   const valutazioni = await registry(verdictEvidence, "valutazioni", companyId, "valutazioni",
     { ...period, a: payout.toISOString() }, read);
