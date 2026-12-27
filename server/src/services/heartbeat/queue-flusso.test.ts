@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueue } from "./queue.js";
-import { queueCallbacks } from "./queue-test-support.js";
+import { queueCallbacks } from "../../__tests__/helpers/queue-callbacks.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 if (!support.supported) console.warn(`Skipping queue flow tests: ${support.reason}`);
