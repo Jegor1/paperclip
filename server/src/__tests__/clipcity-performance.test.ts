@@ -51,4 +51,11 @@ describe("FR-036 verified monthly performance source", () => {
     await expect(verifiedPerformanceScores(db, companyId, "2027-01", "2027-03-01",
       async () => { throw new Error("Registry unavailable"); })).rejects.toThrow(/Registry unavailable/);
   });
+
+  it("FR-036 keeps the bonus pending when a held task has no ex-post verdict", async () => {
+    await expect(verifiedPerformanceScores(db, companyId, "2027-01", "2027-03-01",
+      async (_companyId, key) => key === "valutazioni"
+        ? { troncato: false, valutazioni: [] } : evidence()(_companyId, key)))
+      .rejects.toThrow(/verified evaluation/i);
+  });
 });
