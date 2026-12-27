@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, clipcityBuildingStates, clipcityCities, clipcityLedger, clipcityObjects, clipcityPayGrades, companies, createDb, issues,
+import { agents, clipcityBuildingStates, clipcityCities, clipcityLedger, clipcityObjects, clipcityParams, clipcityPayGrades, companies, createDb, issues,
   startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { clipcityEconomyService } from "../services/clipcity-economy.js";
 import { CHARGE_SCHEDULES, clipcityEconomyJobs } from "../services/clipcity-economy-jobs.js";
+import { registerClipcityEconomyWork } from "../services/clipcity-economy-scheduler.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import type { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 
 const companyId = randomUUID();
 
@@ -113,5 +116,23 @@ describe("T057 FR-041/FR-042 scheduled living charges", () => {
     const jobs = clipcityEconomyJobs(db);
     expect(await jobs.runFood(companyId, "breakfast", new Date("2027-01-03T06:30:00Z"),
       { dailyFoodCoins: 19 })).toMatchObject({ chargedAgents: 1 });
+  });
+
+  it("FR-038/FR-042/FR-043 runs due salary and food through the registered scheduler without an agent run", async () => {
+    await db.insert(clipcityParams).values({ companyId, key: "daily_food_coins", valueJson: 19, updatedBy: "test" });
+    const now = new Date("2027-01-04T06:31:00Z");
+    let task: { run: (signal: AbortSignal) => Promise<unknown>; nextRunAt: () => number | null } | undefined;
+    let queue: string | undefined;
+    const coordinator = { register: (name: string, value: typeof task) => {
+      queue = name; task = value;
+      return { ready: Promise.resolve(), wake: () => {}, stop: async () => {} };
+    } } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+    registerClipcityEconomyWork(db, coordinator, async () => { throw new Error("No historical bonus"); }, () => now);
+    expect(queue).toBe(DELIVERY_QUEUES.clipcityEconomy);
+    await task!.run(new AbortController().signal);
+    expect(new Date(task!.nextRunAt()!).toISOString()).toBe("2027-01-04T11:30:00.000Z");
+    const movements = await db.select().from(clipcityLedger).where(eq(clipcityLedger.companyId, companyId));
+    expect(movements.some((line) => line.sourceRef.includes("salary:2027-01-04:agent"))).toBe(true);
+    expect(movements.some((line) => line.sourceRef.includes("food:2027-01-04:breakfast:agent"))).toBe(true);
   });
 });
