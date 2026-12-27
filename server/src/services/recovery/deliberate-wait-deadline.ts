@@ -130,6 +130,22 @@ async function resolveEscalationTarget(
   return null;
 }
 
+// AGE-11246. When no agent can take the action it is parked on the board with
+// a new deadline. Parking alone wakes nobody, so every park/re-arm also wakes the
+// source issue's own assignee (if invokable) to choose a disposition.
+async function wakeSourceAssignee(
+  db: Db,
+  input: { action: ActionRow; issue: IssueRow; reason: string },
+  options: DeliberateWaitDeadlineOptions,
+  level: number,
+): Promise<void> {
+  const assigneeId = input.issue.assigneeAgentId;
+  if (!assigneeId || !options.wakeOwner) return;
+  if (!(await sameCompanyAgent(db, assigneeId, input.action.companyId))) return;
+  if (!(await options.isAgentInvokable(assigneeId))) return;
+  await options.wakeOwner(assigneeId, { issue: input.issue, action: input.action, level });
+}
+
 /** Moves one overdue action to the next responsible agent. Returns true only for the caller that won the swap. */
 export async function escalateDeliberateWaitAction(
   db: Db,
@@ -159,6 +175,7 @@ export async function escalateDeliberateWaitAction(
       const [rearmed] = await db.update(issueRecoveryActions)
         .set({ evidence: nextEvidence, timeoutAt: deadline, updatedAt: now })
         .where(sameState(action)).returning({ id: issueRecoveryActions.id });
+      if (rearmed) await wakeSourceAssignee(db, input, options, level);
       return Boolean(rearmed);
     }
     const [updated] = await db.update(issueRecoveryActions).set({
@@ -172,6 +189,7 @@ export async function escalateDeliberateWaitAction(
     await audit(db, action, "issue.deliberate_wait_deadline_escalated", {
       level, reason: input.reason, ownerType: "board", fromAgentId, deadline: deadline.toISOString(),
     });
+    await wakeSourceAssignee(db, input, options, level);
     return true;
   }
 
