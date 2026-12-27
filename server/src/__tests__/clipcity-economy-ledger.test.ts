@@ -8,6 +8,7 @@ import {
   createDb, startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { clipcityEconomyService } from "../services/clipcity-economy.js";
+import { issueService } from "../services/issues.js";
 
 const companyId = randomUUID();
 const otherCompanyId = randomUUID();
@@ -70,6 +71,22 @@ describe("T056/T060 FR-034, FR-035, FR-038 economy ledger and salary", () => {
 
   it("FR-034 cannot read an account across companies", async () => {
     await expect(economy.balance(otherCompanyId, agentId)).rejects.toThrow();
+  });
+
+  it("FR-034 lets an agent with a negative wallet check out and close a task", async () => {
+    const [debtor] = await db.insert(agents).values({ companyId, name: "Working debtor", role: "developer" })
+      .returning({ id: agents.id });
+    await economy.charge(companyId, debtor!.id, { kind: "rent", amount: 3_000,
+      sourceRef: "debt-for-work", description: "Rent" });
+    expect(await economy.balance(companyId, debtor!.id)).toBe(-3_000);
+    const service = issueService(db);
+    const task = await service.create(companyId, { title: "Work despite debt",
+      description: "## Verifica\n- The assigned worker can complete this task while their wallet is negative.",
+      status: "todo", priority: "medium", assigneeAgentId: debtor!.id });
+    expect(await service.checkout(task.id, debtor!.id, ["todo"], null)).toBeTruthy();
+    expect(await service.update(task.id, { status: "done", companyGuard: companyId,
+      actorAgentId: debtor!.id })).toMatchObject({ status: "done" });
+    expect(await economy.balance(companyId, debtor!.id)).toBe(-3_000);
   });
 
   it("T058 FR-043 lists shops, then items, then owned items, and buys atomically once", async () => {
