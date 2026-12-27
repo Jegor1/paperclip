@@ -6,6 +6,7 @@ import {
   agents,
   agentWakeupRequests,
   agentRuntimeState,
+  authUsers,
   budgetPolicies,
   companies,
   companyMemberships,
@@ -128,6 +129,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     await db.delete(companyMemberships);
     await db.delete(companySkills);
     await db.delete(companies);
+    await db.delete(authUsers);
   });
 
   afterAll(async () => {
