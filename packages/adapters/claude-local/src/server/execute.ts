@@ -1004,7 +1004,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       parsedStream: ReturnType<typeof parseClaudeStreamJson>;
       parsed: Record<string, unknown> | null;
     },
-    opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
+    opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean; resumedSession?: boolean },
   ): AdapterExecutionResult => {
     const { proc, parsedStream, parsed } = attempt;
     const loginMeta = detectClaudeLoginRequired({
@@ -1088,7 +1088,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? "provider_quota"
         : transientUpstream
         ? "claude_transient_upstream"
+        // AGE-11875: exit 0 with nothing parseable is a transient CLI/transport
+        // glitch, never a clean success and never a reason to keep a broken session.
+        : (proc.exitCode ?? 0) === 0
+        ? "claude_output_unparseable"
         : null;
+      const unparseableExitZero = errorCode === "claude_output_unparseable";
       const errorFamily = providerQuota ? "provider_quota" : transientUpstream ? "transient_upstream" : null;
       return {
         exitCode: proc.exitCode,
@@ -1123,7 +1128,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             : {}),
           ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
         },
-        clearSession: Boolean(opts.clearSessionOnMissingSession),
+        clearSession: Boolean(opts.clearSessionOnMissingSession) || (unparseableExitZero && Boolean(opts.resumedSession)),
       };
     }
 
@@ -1290,7 +1295,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // state error. Force the server to drop persisted session state for
         // this issue so the next continuation starts from a clean slate.
         poisonedPreviousMessageId ||
-        Boolean(opts.clearSessionOnMissingSession && !resolvedSessionId),
+        Boolean(opts.clearSessionOnMissingSession && (!resolvedSessionId || isClaudeUnknownSessionError(parsed))),
     };
   };
 
@@ -1342,7 +1347,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const sessionErrorKind =
       sessionId &&
       !initial.proc.timedOut &&
-      (initial.proc.exitCode ?? 0) !== 0 &&
+      // Claude can report a failed resume as `is_error: true` with exit code 0.
+      ((initial.proc.exitCode ?? 0) !== 0 || initial.parsed?.is_error === true) &&
       initial.parsed
         ? isClaudeUnknownSessionError(initial.parsed)
           ? "unknown"
@@ -1388,7 +1394,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       return toAdapterResult(retry, { fallbackSessionId: null, clearSessionOnMissingSession: true });
     }
 
-    return toAdapterResult(initial, { fallbackSessionId: runtimeSessionId || runtime.sessionId });
+    return toAdapterResult(initial, { fallbackSessionId: runtimeSessionId || runtime.sessionId, resumedSession: Boolean(sessionId) });
   } finally {
     try {
       await providerStop.collectBeforeRestore();

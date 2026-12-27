@@ -304,6 +304,12 @@ function spawnAliveProcess() {
   });
 }
 
+/** AGE-11875: runs created by the never-stop continuation are not retry-budget successors. */
+const withoutNeverStop = <T extends { scheduledRetryReason?: string | null }>(rows: T[]) =>
+  rows.filter((row) => row.scheduledRetryReason !== "stranded_never_stop");
+const onlyNeverStop = <T extends { scheduledRetryReason?: string | null }>(rows: T[]) =>
+  rows.filter((row) => row.scheduledRetryReason === "stranded_never_stop");
+
 function isPidAlive(pid: number | null | undefined) {
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0)
     return false;
@@ -1337,6 +1343,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     issueId: string;
     runId: string;
     previousStatus: "todo" | "in_progress" | "in_review";
+    /** Disposition-repair exhaustion parks the issue through its own path. */
+    issueStatusAfter?: "blocked";
     retryReason?:
       | "assignment_recovery"
       | "issue_continuation_needed"
@@ -1416,14 +1424,23 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .where(
         sql`${agentWakeupRequests.payload} ->> 'recoveryActionId' = ${action.id}`,
       );
-    expect(recoveryWakeups).toHaveLength(0);
+    // AGE-11875: only the never-stop continuation may reference the action.
+    expect(recoveryWakeups.filter((wake) => !wake.idempotencyKey?.startsWith("stranded_never_stop:"))).toHaveLength(0);
     await waitForHeartbeatIdle(db);
     const sourceIssue = await db
       .select()
       .from(issues)
       .where(eq(issues.id, input.issueId))
       .then((rows) => rows[0] ?? null);
-    expect(sourceIssue?.status).toBe("blocked");
+    // AGE-11875: an agent-assigned issue keeps its status and gets a scheduled continuation;
+    // only workspace/configuration/review-participant causes still park it in `blocked`.
+    const parked = input.issueStatusAfter === "blocked" || ["workspace_validation_failed", "configuration_incomplete", "execution_review_participant_recovery"]
+      .includes(String(action.cause));
+    expect(sourceIssue?.status).toBe(parked ? "blocked" : input.previousStatus);
+    if (!parked) {
+      const continuation = onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, input.agentId)));
+      expect(continuation.length).toBeGreaterThan(0);
+    }
 
     return action;
   }
@@ -2053,19 +2070,21 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         ([input]) => (input as { runId?: string } | undefined)?.runId === runId,
       ),
     ).toBe(false);
-    expect(
-      await db
-        .select()
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.retryOfRunId, runId)),
-    ).toHaveLength(0);
+    // AGE-11875: nothing is continued immediately, but the work is not parked either:
+    // a delayed (scheduled_retry) continuation keeps the issue moving.
+    const successors = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect(successors.filter((row) => row.status !== "scheduled_retry")).toHaveLength(0);
+    expect(successors.filter((row) => row.status === "scheduled_retry")).toHaveLength(1);
     expect(
       await db
         .select({ status: issues.status })
         .from(issues)
         .where(eq(issues.id, issueId))
         .then((rows) => rows[0]?.status),
-    ).toBe("blocked");
+    ).not.toBe("blocked");
     await expect(
       db
         .select({ status: agents.status, errorReason: agents.errorReason })
@@ -4530,12 +4549,13 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const reconciled = await heartbeatService(db).reconcileStrandedAssignedIssues();
     // The budget stays spent across the restart: no successor run is
     // queued, by the process-loss retry or by the sweeper.
-    expect(
-      await db
-        .select()
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.agentId, agentId)),
-    ).toHaveLength(1);
+    const allRuns = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    expect(withoutNeverStop(allRuns)).toHaveLength(1);
+    // AGE-11875: the spent budget never ends the work: one never-stop continuation is scheduled.
+    expect(onlyNeverStop(allRuns)).toHaveLength(1);
     // A spent budget is no longer left to sit: the sweeper escalates the
     // issue to a board-owned recovery action instead of skipping it on
     // every tick with no live path. The action spawns no run of its own.
@@ -4551,16 +4571,17 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(escalatedIssue?.status).toBe("blocked");
+    expect(escalatedIssue?.status).toBe("in_progress");
     // And the escalation is idempotent across further sweeps.
     const again = await heartbeatService(db).reconcileStrandedAssignedIssues();
     expect(again.escalated).toBe(0);
-    expect(
-      await db
-        .select()
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.agentId, agentId)),
-    ).toHaveLength(1);
+    const runsAfterSecondSweep = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    expect(withoutNeverStop(runsAfterSecondSweep)).toHaveLength(1);
+    // the never-stop continuation is not duplicated by the second sweep
+    expect(onlyNeverStop(runsAfterSecondSweep)).toHaveLength(1);
   });
 
   it("releases active environment leases when an orphaned run is reaped", async () => {
@@ -5549,7 +5570,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .select()
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.agentId, agentId));
-    expect(runs.some((row) => row.retryOfRunId === runId)).toBe(false);
+    expect(withoutNeverStop(runs).some((row) => row.retryOfRunId === runId)).toBe(false);
     expect(
       runs.some(
         (row) =>
@@ -5566,7 +5587,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(issue?.status).toBe("blocked");
+    expect(issue?.status).toBe("in_progress");
 
     const recoveryAction = await db
       .select({
@@ -5666,7 +5687,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(issue?.status).toBe("blocked");
+    expect(issue?.status).toBe("in_review");
 
     const recoveryAction = await db
       .select({
@@ -6204,11 +6225,14 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       expect(run.error).toContain("Could not resolve hostname");
       expect(mockAdapterExecute).not.toHaveBeenCalled();
       const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      expect(issue).toMatchObject({ status: "blocked", executionRunId: null, projectId, projectWorkspaceId: workspaceId });
+      expect(issue).toMatchObject({ status: "in_progress", executionRunId: null, projectId, projectWorkspaceId: workspaceId });
       const [action] = await db.select().from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       ));
-      expect(action).toMatchObject({ status: "active", ownerType: "board" });
+      // AGE-11875: no board hold; the failed setup is retried with backoff.
+      expect(action).toBeUndefined();
+      const continuation = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+      expect(continuation.filter((row) => row.status === "scheduled_retry")).toHaveLength(1);
       expect(mockCaptureRunFailure.mock.calls.filter(([event]) => event.runId === runId)).toHaveLength(0);
       const calls = (await fs.readFile(cloneCalls, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
       expect(calls).toHaveLength(1);
@@ -6705,7 +6729,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(sourceIssue?.status).toBe("blocked");
+    expect(sourceIssue?.status).toBe("in_progress");
+    expect(onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).length).toBeGreaterThan(0);
     await expect(sourceBlockerIssueIds(companyId, issueId)).resolves.toEqual(
       [],
     );
@@ -6912,10 +6937,11 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(result.successfulRunHandoffEscalated).toBe(1);
     expect(result.issueIds).toEqual([issueId]);
     const retryRuns = await db
-      .select({ id: heartbeatRuns.id })
+      .select({ id: heartbeatRuns.id, scheduledRetryReason: heartbeatRuns.scheduledRetryReason })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.retryOfRunId, runId));
-    expect(retryRuns).toHaveLength(0);
+    expect(withoutNeverStop(retryRuns)).toHaveLength(0);
+    expect(onlyNeverStop(retryRuns)).toHaveLength(1);
 
     const recoveryAction = await expectSourceScopedStrandedRecoveryAction({
       companyId,
@@ -6939,7 +6965,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(sourceIssue?.status).toBe("blocked");
+    expect(sourceIssue?.status).toBe("in_progress");
+    expect(onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).length).toBeGreaterThan(0);
   });
 
   it("escalates an in_progress issue whose interrupted run has spent its transient retry budget", async () => {
@@ -6984,17 +7011,19 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(result.skipped).toBe(0);
     expect(result.issueIds).toEqual([issueId]);
     const successors = await db
-      .select({ id: heartbeatRuns.id })
+      .select({ id: heartbeatRuns.id, scheduledRetryReason: heartbeatRuns.scheduledRetryReason })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.retryOfRunId, runId));
-    expect(successors).toHaveLength(0);
+    expect(withoutNeverStop(successors)).toHaveLength(0);
+    expect(onlyNeverStop(successors)).toHaveLength(1);
 
     const sourceIssue = await db
       .select()
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(sourceIssue?.status).toBe("blocked");
+    expect(sourceIssue?.status).toBe("in_progress");
+    expect(onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).length).toBeGreaterThan(0);
     expect(sourceIssue?.assigneeAgentId).toBe(agentId);
     const recoveryActions = await db
       .select()
@@ -7103,7 +7132,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(sourceIssue?.status).toBe("blocked");
+    expect(sourceIssue?.status).toBe("todo");
+    expect(onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).length).toBeGreaterThan(0);
     expect(sourceIssue?.assigneeAgentId).toBe(agentId);
     const comments = await db
       .select()
@@ -10370,10 +10400,10 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(result.reviewParticipantRequeued).toBe(0);
     expect(result.issueIds).toEqual([issueId]);
     const successors = await db
-      .select({ id: heartbeatRuns.id })
+      .select({ id: heartbeatRuns.id, scheduledRetryReason: heartbeatRuns.scheduledRetryReason })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.retryOfRunId, runId));
-    expect(successors).toHaveLength(0);
+    expect(withoutNeverStop(successors)).toHaveLength(0);
     const sourceIssue = await db
       .select()
       .from(issues)
@@ -11874,7 +11904,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(issue?.status).toBe("blocked");
+    expect(issue?.status).toBe("todo");
+    expect(onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).length).toBeGreaterThan(0);
 
     const recoveryAction = await expectSourceScopedStrandedRecoveryAction({
       companyId,
@@ -11981,9 +12012,10 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         ),
       );
     expect(recoveryIssues).toHaveLength(1);
+    // AGE-11875: the recovery issue is owned by an invokable agent, so it keeps its status.
     expect(recoveryIssues[0]).toMatchObject({
       id: issueId,
-      status: "blocked",
+      status: "todo",
       parentId: sourceIssueId,
       originId: sourceIssueId,
       originRunId: sourceRunId,
@@ -12486,7 +12518,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(issue?.status).toBe("blocked");
+    expect(issue?.status).toBe("in_progress");
+    expect(onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).length).toBeGreaterThan(0);
 
     const recoveryAction = await expectSourceScopedStrandedRecoveryAction({
       companyId,
@@ -12657,7 +12690,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(issue?.status).toBe("blocked");
+    expect(issue?.status).toBe("in_progress");
+    expect(onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).length).toBeGreaterThan(0);
 
     await expectSourceScopedStrandedRecoveryAction({
       companyId,
@@ -12735,7 +12769,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(issue?.status).toBe("blocked");
+    expect(issue?.status).toBe("in_progress");
+    expect(onlyNeverStop(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).length).toBeGreaterThan(0);
 
     await expectSourceScopedStrandedRecoveryAction({
       companyId,
@@ -14651,7 +14686,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .from(issues)
       .where(eq(issues.id, issueId))
       .then((rows) => rows[0] ?? null);
-    expect(recoveryIssue?.status).toBe("blocked");
+    expect(recoveryIssue?.status).toBe("in_progress");
     expect(recoveryIssue?.assigneeAgentId).toBe(agentId);
     expect(recoveryIssue?.originKind).toBe("stranded_issue_recovery");
     expect(recoveryIssue?.originId).toBe(sourceIssueId);
@@ -14672,8 +14707,10 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .select()
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.agentId, agentId));
-    expect(runs).toHaveLength(1);
-    expect(runs[0]?.id).toBe(runId);
+    // AGE-11875: besides the failed run only the never-stop continuation exists.
+    expect(withoutNeverStop(runs)).toHaveLength(1);
+    expect(onlyNeverStop(runs)).toHaveLength(1);
+    expect(withoutNeverStop(runs)[0]?.id).toBe(runId);
 
     const comments = await db
       .select()
@@ -14760,6 +14797,13 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         executionRunId: null,
       })
       .where(eq(issues.id, issueId));
+
+    // AGE-11875: the first escalation scheduled a never-stop continuation; the repeated
+    // failure is that continuation failing.
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "cancelled", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "scheduled_retry")));
 
     const secondResult = await heartbeat.reconcileStrandedAssignedIssues();
     expect(secondResult.dispatchRequeued).toBe(0);
@@ -15002,6 +15046,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(issue?.status).toBe("blocked");
 
     await expectSourceScopedStrandedRecoveryAction({
+      issueStatusAfter: "blocked",
       companyId,
       agentId,
       issueId,
@@ -15137,6 +15182,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(issue?.status).toBe("blocked");
 
     const recoveryAction = await expectSourceScopedStrandedRecoveryAction({
+      issueStatusAfter: "blocked",
       companyId,
       agentId,
       issueId,

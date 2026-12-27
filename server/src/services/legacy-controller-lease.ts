@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { LegacyControllerLeaseLostError } from "./legacy-controller-lease-error.js";
 import { and, eq, gt, lte, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 
@@ -70,7 +71,7 @@ export function watchLegacyControllerLease(db: Db, run: Run, controller: AbortCo
   }
   let stopped = false;
   let pending = false;
-  const lost = () => { if (!stopped) controller.abort(new Error("Legacy controller lease lost")); };
+  const lost = () => { if (!stopped) controller.abort(new LegacyControllerLeaseLostError()); };
   let deadline = setTimeout(lost, Math.max(0,
     (run.controllerLeaseExpiresAt?.getTime() ?? 0) - Date.now()));
   deadline.unref();

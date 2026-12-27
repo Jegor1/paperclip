@@ -65,10 +65,13 @@ function isExecutionReviewParticipantRecoveryEligibleRun(run: Pick<RunSnapshot, 
     || isExecutionReviewParticipantRecoveryRun(run);
 }
 
-function didAutomaticRecoveryFail(
-  run: Pick<RunSnapshot, "status" | "contextSnapshot">,
+export function didAutomaticRecoveryFail(
+  run: Pick<RunSnapshot, "status" | "contextSnapshot"> & Partial<Pick<RunSnapshot, "errorCode">>,
   expectedRetryReason: "assignment_recovery" | "issue_continuation_needed",
 ): boolean {
+  // AGE-11875: a run stopped only because the issue was handed to someone else
+  // did not fail: it never spends the retry budget nor counts as a failed recovery.
+  if (run.errorCode === "issue_reassigned") return false;
   const latestRetryReason = readNonEmptyString(run.contextSnapshot.retryReason);
   return latestRetryReason === expectedRetryReason && UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.has(run.status);
 }
@@ -694,6 +697,17 @@ async function runReleaseRecoveryTail(
     source: recoverySource,
     retryOfRunId: run.id,
   };
+  // AGE-11875: a recovery that already failed keeps going, but with growing
+  // delay (2 min doubling, cap 30 min) instead of parking the issue.
+  let backoffDelayMs: number | undefined;
+  if (decision.kind === "queue_recovery" && decision.withBackoff) {
+    const previousAttempt = Number(run.contextSnapshot.releaseRecoveryBackoffAttempt);
+    const backoffAttempt = (Number.isFinite(previousAttempt) && previousAttempt > 0 ? Math.floor(previousAttempt) : 0) + 1;
+    backoffDelayMs = Math.min(30 * 60_000, 2 * 60_000 * 2 ** Math.min(backoffAttempt - 1, 16));
+    recoveryContextSnapshot.releaseRecoveryBackoffAttempt = backoffAttempt;
+    recoveryContextSnapshot.recoveryInstruction =
+      "Automatic recovery has already failed for this issue. Check its current state before repeating external actions, then continue the work.";
+  }
 
   const recoveryResponsibleUserId = await resolveResponsibleUserForQueuedRun(
     host,
@@ -732,8 +746,9 @@ async function runReleaseRecoveryTail(
     responsibleUserId: recoveryResponsibleUserId,
     sessionBefore,
     now: input.now,
+    ...(backoffDelayMs !== undefined ? { delayMs: backoffDelayMs } : {}),
   });
-  postCommitEffects.push({ kind: "run_queued", run: queuedRun });
+  if (backoffDelayMs === undefined) postCommitEffects.push({ kind: "run_queued", run: queuedRun });
   return {
     outcome: { kind: "queued_recovery", run: queuedRun },
     postCommitEffects,

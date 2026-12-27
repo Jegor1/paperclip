@@ -456,6 +456,37 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(2);
   });
 
+  it.each([false, true])("AGE-11875: a resolved action for the failed run counts as reconciled for the deferred comment wake (resolved=%s)", async (resolved) => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+    // A failed legacy run that did provider work: it needs reconciliation.
+    const runId = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId }, errorCode: "adapter_failed" });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 1000) }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "board",
+      cause: "legacy_execution_requires_reconciliation", status: resolved ? "resolved" : "active",
+      fingerprint: `legacy-execution:${runId}`, evidence: { runId }, nextAction: "Check the stopped execution.",
+    });
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
+      authorUserId: "responsible-user", body: "Please continue." }).returning();
+    const wakeId = await seedDeferredWake({ companyId, agentId, issueId, requestedByActorId: "responsible-user",
+      payload: { commentId: comment.id, _paperclipWakeContext: { issueId, wakeReason: "issue_commented", wakeCommentIds: [comment.id] } } });
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => {}, escalateStrandedRecoveryIssueInPlace: async () => {} } });
+
+    const result = await release({ companyId, runId, now: new Date() });
+
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    if (resolved) {
+      expect(result.outcome.kind).toBe("promoted");
+      expect(wake?.runId).not.toBeNull();
+    } else {
+      expect(result.outcome.kind).toBe("released");
+      expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    }
+  });
+
   it("leaves deferred work untouched until the effective execution hold clears", async () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });

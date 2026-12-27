@@ -24,6 +24,22 @@ export function executionBlockerPredicate() {
     // sandbox can be running before the run records it.
     sql`(${issueRecoveryActions.status} in ('active', 'escalated')
       or (${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+        -- AGE-11875: a resolved no-replay hold stops holding once the issue was later moved
+        -- back to todo/in_progress by anyone (workspace-restore holds still hold).
+        and not (${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' is distinct from 'restore_unsafe_archive'
+          and ${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null
+          and ${issueRecoveryActions.status} not in ('active', 'escalated')
+          and exists (select 1 from issues moved_issue
+            where moved_issue.company_id = ${issueRecoveryActions.companyId}
+              and moved_issue.id = ${issueRecoveryActions.sourceIssueId}
+              and moved_issue.status in ('todo', 'in_progress')
+              and exists (select 1 from activity_log moved_log
+                where moved_log.company_id = moved_issue.company_id
+                  and moved_log.entity_type = 'issue'
+                  and moved_log.entity_id = moved_issue.id::text
+                  and moved_log.action = 'issue.updated'
+                  and moved_log.details->>'status' = moved_issue.status
+                  and moved_log.created_at > ${issueRecoveryActions.updatedAt})))
         and not (${issueRecoveryActions.cause} = 'legacy_execution_requires_reconciliation'
           and ${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' is distinct from 'restore_unsafe_archive'
           and ${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null
