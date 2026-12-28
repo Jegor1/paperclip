@@ -1,5 +1,7 @@
 -- Solo per un PostgreSQL vuoto e isolato in ambiente di prova; mai in produzione.
 CREATE ROLE paperclip_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+-- La 0418 crea lo schema verifica come app: il fixture deve consentirlo sul DB isolato.
+SELECT format('GRANT CREATE ON DATABASE %I TO paperclip_app', current_database()) \gexec
 GRANT CREATE ON SCHEMA public TO paperclip_app;
 SET ROLE paperclip_app;
 CREATE TABLE public.issues (
