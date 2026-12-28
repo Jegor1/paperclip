@@ -33,6 +33,13 @@ export const companies = pgTable(
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()
       .default(false),
+    // When on, agent-created tasks must carry a «## Verifica» section (the
+    // conditions under which the task counts as done), the section is
+    // immutable once written, and a task without it cannot be closed.
+    // Off by default.
+    requireIssueVerification: boolean("require_issue_verification")
+      .notNull()
+      .default(false),
     interactionResolverGovernance: jsonb("interaction_resolver_governance")
       .$type<InteractionResolverGovernance>()
       .notNull()

@@ -41,7 +41,7 @@ import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
 import { agentBlockersGuardError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
-import { assertCancelReason, assertClosingProofs, evaluateVerificaPatch } from "../services/issue-verification.js";
+import { assertCancelReason, assertClosingProofs, companyRequiresIssueVerification, evaluateVerificaPatch } from "../services/issue-verification.js";
 import { extractCancellationReason } from "../services/issue-blocker-outcome.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
@@ -17036,11 +17036,21 @@ export function issueRoutes(
       if (!issueMutationAccess) return;
       // Verifica separata (AGE-5951): prima di ogni scrittura. Un testo diverso dalla Verifica è un tentativo: 403,
       // dati invariati, tentativo registrato e KO per l'agente.
-      const verificaOutcome = evaluateVerificaPatch(
+      // Solo nelle company che accendono la regola (require_issue_verification); altrimenti la descrizione passa com'è.
+      let verificaRequired: boolean | undefined;
+      const isVerificaRequired = async () =>
+        (verificaRequired ??= await companyRequiresIssueVerification(db, existing.companyId));
+      const evaluatedVerificaOutcome = evaluateVerificaPatch(
         await withAuthoritativeVerifica(db, existing),
         existing.description,
         { description: req.body.description, verifica: res.locals.verificaInBody },
       );
+      const verificaOutcome: typeof evaluatedVerificaOutcome =
+        evaluatedVerificaOutcome.kind === "none"
+        || (evaluatedVerificaOutcome.kind === "ok" && evaluatedVerificaOutcome.description === req.body.description)
+        || await isVerificaRequired()
+          ? evaluatedVerificaOutcome
+          : { kind: "none" };
       if (verificaOutcome.kind === "tamper") {
         await rejectVerificaTamper({
           db,
@@ -17065,7 +17075,8 @@ export function issueRoutes(
       if (
         ((req.body.status === "done" && existing.status !== "done") ||
           (req.body.status === "cancelled" && existing.status !== "cancelled")) &&
-        req.actor.type !== "board"
+        req.actor.type !== "board" &&
+        await isVerificaRequired()
       ) {
         // prova di chiusura (AGE-5163) e motivo di annullamento (AGE-5208): nel commento di questa richiesta, o nell'ultimo commento di chi chiude
         let closingBody: string | null = typeof req.body.comment === "string" ? req.body.comment : null;

@@ -90,6 +90,8 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
       id: companyId,
       name: `Verifica ${companyId}`,
       issuePrefix: `VS${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`,
+      // La regola Verifica è un'impostazione della company, spenta per default: qui la si accende.
+      requireIssueVerification: true,
     });
     await db.insert(authUsers).values({
       id: userId, name: "Jegor", email: `${userId}@example.com`, emailVerified: true, createdAt: now, updatedAt: now,

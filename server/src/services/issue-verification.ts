@@ -8,7 +8,7 @@
 // con `issue_approvals`.
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray } from "drizzle-orm";
-import { agents, approvals, issueApprovals, type Db } from "@paperclipai/db";
+import { agents, approvals, companies, issueApprovals, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { getVerificaWriter, readStoredVerifica } from "./verifica-store.js";
 import { logger } from "../middleware/logger.js";
@@ -242,6 +242,20 @@ type IssueLike = {
   identifier?: string | null;
 };
 
+/**
+ * La regola vale solo per le company che la accendono (`companies.require_issue_verification`, spenta per default:
+ * Paperclip si comporta come la versione ufficiale). Da noi la accende la migrazione 0599.
+ */
+export async function companyRequiresIssueVerification(db: Pick<Db, "select">, companyId: string): Promise<boolean> {
+  // I db finti dei test di rotta senza select non hanno company: la regola resta spenta, come per default.
+  if (typeof (db as { select?: unknown }).select !== "function") return false;
+  const [row] = await db
+    .select({ required: companies.requireIssueVerification })
+    .from(companies)
+    .where(eq(companies.id, companyId));
+  return row?.required === true;
+}
+
 function isRegulated(originKind: string | null | undefined): boolean {
   return REGULATED_ORIGINS.has(originKind ?? "manual");
 }
@@ -369,8 +383,8 @@ export function evaluateVerificaPatch(
  * agente né alla preparazione della sua run (AGE-9967): l'agente deve poter partire, e la prima cosa che fa è
  * scrivere la verifica (vedi `verificaDaScrivereNota`). Il blocco che conta resta quello sulla chiusura.
  */
-export function assertVerificaBeforeWork(existing: IssueLike) {
-  if (!verificaDaScrivere(existing)) return;
+export function assertVerificaBeforeWork(existing: IssueLike, required = true) {
+  if (!required || !verificaDaScrivere(existing)) return;
   throw unprocessable(
     `${existing.identifier ?? "Il task"} è arrivato senza verifica (richiesta di Jegor o routine): prima di lavorarlo scrivi tu la sezione «## Verifica» `
       + "nella descrizione, con condizioni controllabili da un altro e ricavate da ciò che è stato chiesto (ammessa una volta sola, poi è immutabile).\n"

@@ -64,7 +64,7 @@ import {
 import { deriveProjectCodebase, toProjectWorkspace } from "./projects.js";
 import { selectCurrentRuntimeServiceRows } from "./workspace-runtime-read-model.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate, parseVerifica } from "./issue-verification.js";
+import { assertVerificaBeforeWork, assertVerificaOnCreate, assertVerificaOnUpdate, companyRequiresIssueVerification, parseVerifica } from "./issue-verification.js";
 import { withAuthoritativeVerifica, writeFirstVerifica } from "./verifica-store.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
@@ -12931,12 +12931,15 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         expectedParentId,
         ...issueData
       } = data;
-      // Verifica obbligatoria (AGE-5163): un task creato da un agente deve avere la sezione «## Verifica».
-      assertVerificaOnCreate({
-        createdByAgentId: issueData.createdByAgentId,
-        description: issueData.description,
-        originKind: issueData.originKind,
-      });
+      // Verifica obbligatoria (AGE-5163): un task creato da un agente deve avere la sezione «## Verifica»,
+      // nelle company che accendono la regola (require_issue_verification).
+      if (issueData.createdByAgentId && await companyRequiresIssueVerification(dbOrTx, companyId)) {
+        assertVerificaOnCreate({
+          createdByAgentId: issueData.createdByAgentId,
+          description: issueData.description,
+          originKind: issueData.originKind,
+        });
+      }
       // The parent the caller asked for. It still drives provenance, privacy and
       // workspace inheritance when the depth policy places the task elsewhere.
       const requestedParentId = issueData.parentId ?? null;
@@ -14186,13 +14189,18 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       // Verifica immutabile e obbligatoria per chiudere (AGE-5163).
       // Verifica separata (AGE-5951): il confronto si fa con la riga in tabella, se c'è.
       // AGE-5208: la verifica si controlla solo se cambia la descrizione o si chiude.
-      if (data.description !== undefined || data.status === "done") {
+      // Tutto solo nelle company che accendono la regola (require_issue_verification).
+      const verificaRequired =
+        (data.description !== undefined || data.status === "done"
+          || (data.status === "in_progress" && existing.status !== "in_progress"))
+        && await companyRequiresIssueVerification(dbOrTx, existing.companyId);
+      if (verificaRequired && (data.description !== undefined || data.status === "done")) {
         assertVerificaOnUpdate(await withAuthoritativeVerifica(dbOrTx as Db, existing), { description: data.description, status: data.status });
       }
       // Il blocco vale per chi porta a mano un task in lavorazione senza verifica; se nella stessa richiesta la
       // descrizione la porta, si passa (AGE-9967).
       if (data.status === "in_progress" && existing.status !== "in_progress") {
-        assertVerificaBeforeWork(data.description !== undefined ? { ...existing, description: data.description } : existing);
+        assertVerificaBeforeWork(data.description !== undefined ? { ...existing, description: data.description } : existing, verificaRequired);
       }
       let parentAdjustment: IssueParentAdjustment | null = null;
       // A move placed beside its requested parent still inherits that parent's privacy.

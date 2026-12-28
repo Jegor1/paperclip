@@ -4173,6 +4173,20 @@
       "when": 1798064047159,
       "tag": "0597_clipcity_ledger_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 598,
+      "version": "7",
+      "when": 1798064107159,
+      "tag": "0598_clipcity_ledger_allow_truncate",
+      "breakpoints": true
+    },
+    {
+      "idx": 599,
+      "version": "7",
+      "when": 1798064167159,
+      "tag": "0599_company_require_issue_verification",
+      "breakpoints": true
     }
   ]
 }

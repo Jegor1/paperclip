@@ -517,7 +517,7 @@ import {
 } from "./workspace-runtime.js";
 
 import { issueService } from "./issues.js";
-import { verificaDaScrivereNota } from "./issue-verification.js";
+import { companyRequiresIssueVerification, verificaDaScrivereNota } from "./issue-verification.js";
 import {
   failRunnerGoalAction,
 } from "./runner-goals.js";
@@ -3463,7 +3463,8 @@ export function heartbeatService(
               services: { issuesSvc, getPinnedSkillTestContext },
             }));
             // AGE-9967: task nuovo senza «## Verifica» = la prima cosa che l'agente fa è scriverla.
-            const verificaNota = issueRef && !isConversation(issueContext)
+            // Solo nelle company che accendono la regola (require_issue_verification).
+            const verificaNotaCandidata = issueRef && !isConversation(issueContext)
               ? (verificaDaScrivereNota({
                   identifier: issueRef.identifier,
                   description: issueRef.description,
@@ -3471,6 +3472,9 @@ export function heartbeatService(
                   originKind: issueContext?.originKind ?? null,
                   status: issueContext?.status ?? "todo",
                 }) ?? "")
+              : "";
+            const verificaNota = verificaNotaCandidata && await companyRequiresIssueVerification(db, agent.companyId)
+              ? verificaNotaCandidata
               : "";
             if (verificaNota) {
               context.paperclipTaskMarkdown = (readNonEmptyString(context.paperclipTaskMarkdown) ?? "") + verificaNota;

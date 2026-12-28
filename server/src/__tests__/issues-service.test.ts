@@ -1165,6 +1165,8 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
   // AGE-9967: la run di un agente deve poter partire su un task nuovo senza «## Verifica»: sarà lui a scriverla.
   it("il checkout di un agente riesce su un task regolato nuovo senza verifica (AGE-9967)", async () => {
     const companyId = await seedAssignableAgentCompany();
+    // La regola Verifica è un'impostazione della company, spenta per default: qui la si accende.
+    await db.update(companies).set({ requireIssueVerification: true }).where(eq(companies.id, companyId));
     const agentId = randomUUID();
     await db.insert(agents).values(agentRow(companyId, { id: agentId, name: "CheckoutSenzaVerifica" }));
     const issue = await svc.create(companyId, {

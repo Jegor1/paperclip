@@ -47,6 +47,12 @@ export interface Company {
    */
   budgetOwnerUserId: string | null;
   requireBoardApprovalForNewAgents: boolean;
+  /**
+   * Tasks created by agents must carry a «## Verifica» section (when the task
+   * counts as done); the section is immutable and a task without it cannot be
+   * closed. Off by default.
+   */
+  requireIssueVerification: boolean;
   interactionResolverGovernance: InteractionResolverGovernance;
   feedbackDataSharingEnabled: boolean;
   feedbackDataSharingConsentAt: Date | null;
