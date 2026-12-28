@@ -155,7 +155,8 @@ function buttonByText(label: string) {
 
 describe("ProviderAuthStep inline subscription card and Connections", () => {
   it.each([
-    ["claude_local", "Waiting for code…"],
+    // AGE-7043: managed Claude login returns to a localhost callback URL, not a code.
+    ["claude_local", "Waiting…"],
     ["codex_local", "Waiting…"],
   ] as const)("keeps %s sign-in in the inline card and hides footer when configured", async (adapter, waiting) => {
     mocks.healthGet.mockResolvedValue({ localAiLoginSupported: true });
@@ -205,6 +206,7 @@ describe("ProviderAuthStep inline subscription card and Connections", () => {
     expect(buttonByText("Back")).toBeUndefined();
     const reopen = host.querySelector('a[href="https://example.test/login"]');
     expect(reopen?.textContent).toBe("Open sign-in link again");
+    expect(Boolean(host.querySelector('input[aria-label="Full localhost callback URL"]'))).toBe(adapter === "claude_local");
   });
 
   it("auto-saves a ready local account and completes once", async () => {
