@@ -1,10 +1,12 @@
-import { and, asc, eq, exists, isNull, inArray } from "drizzle-orm";
+import { and, asc, eq, exists, isNull, inArray, notInArray } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, issueRelations, issues } from "@paperclipai/db";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { logger } from "../../middleware/logger.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { logActivity } from "../activity-log.js";
+import { countTransitiveDependents, escalatedPriorityForImpact, type BlockEdge } from "./stalled-blocker-impact.js";
 
 /**
  * AGE-11246 (mechanism 1). A blocked chain ends on a terminal issue: when that
@@ -70,7 +72,7 @@ export async function reconcileTerminalBlockerWakes(
   if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
 
   const candidates = await db
-    .select({ companyId: issues.companyId, issueId: issues.id, agentId: agents.id, status: issues.status })
+    .select({ companyId: issues.companyId, issueId: issues.id, agentId: agents.id, status: issues.status, priority: issues.priority })
     .from(issues)
     .innerJoin(agents, and(eq(agents.id, issues.assigneeAgentId), eq(agents.companyId, issues.companyId)))
     .where(and(...filters))
@@ -78,17 +80,47 @@ export async function reconcileTerminalBlockerWakes(
     .limit(TERMINAL_BLOCKER_WAKE_CANDIDATE_LIMIT);
   result.checked = candidates.length;
 
+  // AGE-8473: open "blocks" edges per company, to count who depends on each leaf.
+  const edgesByCompany = new Map<string, BlockEdge[]>();
+  for (const companyId of new Set(candidates.map((c) => c.companyId))) {
+    const rows = await db
+      .select({ blockerId: issueRelations.issueId, dependentId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .innerJoin(dependent, and(eq(dependent.id, issueRelations.relatedIssueId), eq(dependent.companyId, issueRelations.companyId)))
+      .where(and(
+        eq(issueRelations.type, "blocks"),
+        eq(issueRelations.companyId, companyId),
+        notInArray(dependent.status, ["done", "cancelled"]),
+      ));
+    edgesByCompany.set(companyId, rows);
+  }
+
   for (const candidate of candidates) {
     try {
       if (await isAutomaticRecoverySuppressedByPauseHold(db, candidate.companyId, candidate.issueId)) {
         result.pauseHoldSkipped += 1;
         continue;
       }
+      const dependents = countTransitiveDependents(edgesByCompany.get(candidate.companyId) ?? [], candidate.issueId);
+      const raised = escalatedPriorityForImpact(candidate.priority, dependents);
+      if (raised) {
+        await db.update(issues).set({ priority: raised, updatedAt: now }).where(eq(issues.id, candidate.issueId));
+        await logActivity(db, {
+          companyId: candidate.companyId,
+          actorType: "system",
+          actorId: TERMINAL_BLOCKER_WAKE_ACTOR_ID,
+          agentId: candidate.agentId,
+          action: "issue.priority_raised_by_chain_impact",
+          entityType: "issue",
+          entityId: candidate.issueId,
+          details: { from: candidate.priority, to: raised, dependents },
+        });
+      }
       const wake = await deps.enqueueWakeup(candidate.agentId, {
         source: "automation",
         triggerDetail: "system",
         reason: TERMINAL_BLOCKER_WAKE_REASON,
-        payload: { issueId: candidate.issueId, status: candidate.status },
+        payload: { issueId: candidate.issueId, status: candidate.status, dependents },
         idempotencyKey: buildTerminalBlockerWakeKey(candidate.issueId, now),
         requestedByActorType: "system",
         requestedByActorId: TERMINAL_BLOCKER_WAKE_ACTOR_ID,
