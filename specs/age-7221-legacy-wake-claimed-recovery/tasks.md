@@ -1,0 +1,1 @@
+- [x] T1 test rossi · [x] T2 patch service.ts · [ ] T3 PR verso develop, revisione di vendor diverso, rilascio (figli separati)

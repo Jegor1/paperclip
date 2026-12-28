@@ -4,7 +4,7 @@
 # Con la connessione dell'app (variabili libpq o ~/.pgpass, come l'app). Esce 0 solo se ogni riga di
 # verifica.stato_confine(session_user) è vera; altrimenti il rilascio si ferma.
 set -uo pipefail
-if ! righe=$(psql -X -v ON_ERROR_STOP=1 -qAt -F ' | ' -c "SELECT ok, controllo, dettaglio FROM verifica.stato_confine(session_user)" 2>&1); then
+if ! righe=$(psql -X -w -v ON_ERROR_STOP=1 -qAt -F ' | ' -c "SELECT ok, controllo, dettaglio FROM verifica.stato_confine(session_user)" 2>&1); then
 	echo "❌ NON RIUSCITO: stato_confine non leggibile (irrigidisci.sql non lanciato?): $righe" >&2
 	exit 1
 fi

@@ -1,4 +1,4 @@
-// Vendored from Jegor1/clipcity packages/generator/src/grid.ts @ 7f2e67e. Do not edit here: change it in clipcity and copy it again.
+// Vendored from Jegor1/clipcity packages/generator/src/grid.ts @ 7b41c7c. Do not edit here: change it in clipcity and copy it again.
 /**
  * City structure: square blocks of 7×7 cells between one-cell roads (an avenue every other line, a highway ring
  * on the outside) and a river two cells wide along one block line, crossed by bridges on the avenues and the
@@ -7,7 +7,8 @@
  */
 import type { Cell } from "./iso-types.js";
 import { rngFor } from "./rng.js";
-import { ROAD_KINDS, type RoadCell, type RoadKind } from "./types.js";
+import { roadCells } from "./roads.js";
+import { ROAD_KINDS, type RoadCell, type RoadKind, type RoadSegment } from "./types.js";
 
 export const BLOCK = 7;
 export const PITCH = BLOCK + 1;
@@ -27,6 +28,7 @@ export interface Lot {
 }
 
 export interface CityStructure {
+  /** Block columns. For a city that never grew the same number of block rows. */
   blocks: number;
   /** Index of the road line followed by the river (rows), or null for a city of one block row. */
   riverLine: number | null;
@@ -92,15 +94,21 @@ export function cityStructure(seed: string, blocks: number): CityStructure {
   }
   for (const row of waterRows) for (let col = 0; col < cityCols; col++) water.push({ col, row });
 
+  const lots = lotsOf(colLines, blockRows, cityCols, cityRows);
+  return { blocks, riverLine, cityCols, cityRows, colLines, rowLines, blockRows, water, roadCells: [...roads.values()], lots };
+}
+
+/** Four lots per block, sorted by distance from the city centre (then angle, col, row). */
+function lotsOf(colLines: readonly number[], blockRows: readonly number[], cityCols: number, cityRows: number): Lot[] {
   const cx = cityCols / 2;
   const cy = cityRows / 2;
   const lots: Lot[] = [];
-  for (let bi = 0; bi < blocks; bi++) {
-    for (let bj = 0; bj < blocks; bj++) {
+  for (let bi = 0; bi < colLines.length - 1; bi++) {
+    for (const blockRow of blockRows) {
       for (const ox of LOT_OFFSETS) {
         for (const oy of LOT_OFFSETS) {
           const col = colLines[bi]! + 1 + ox;
-          const row = blockRows[bj]! + oy;
+          const row = blockRow + oy;
           const dx = col + LOT / 2 - cx;
           const dy = row + LOT / 2 - cy;
           lots.push({ col, row, alignEast: ox > 0, alignSouth: oy > 0, dist: Math.hypot(dx, dy), angle: Math.atan2(dy, dx) });
@@ -108,11 +116,108 @@ export function cityStructure(seed: string, blocks: number): CityStructure {
       }
     }
   }
-  lots.sort((a, b) => a.dist - b.dist || a.angle - b.angle || a.col - b.col || a.row - b.row);
-  return { blocks, riverLine, cityCols, cityRows, colLines, rowLines, blockRows, water, roadCells: [...roads.values()], lots };
+  return lots.sort((a, b) => a.dist - b.dist || a.angle - b.angle || a.col - b.col || a.row - b.row);
 }
 
-/** Blocks per side from the city width stored in the DB. */
+const cellKey = (col: number, row: number) => `${col},${row}`;
+
+/**
+ * FR-015a: the terrain of a stored city, read back from its roads instead of (seed, blocks), so it still holds
+ * after the city has grown. Column lines are one every PITCH cells; row lines are the rows with a road on
+ * column 1 (inside the first block column, where no column line runs); the river rows are those with a bridge on
+ * the west highway. Gate roads lie east of the city and are left out.
+ */
+export function structureFromRoads(roads: readonly RoadSegment[]): CityStructure {
+  const cells = roadCells({ roads: [...roads] }).filter((c) => c.kind !== "gate_road");
+  if (cells.length === 0) throw new RangeError("a city needs roads");
+  const cityCols = Math.max(...cells.map((c) => c.col)) + 1;
+  const cityRows = Math.max(...cells.map((c) => c.row)) + 1;
+  if ((cityCols - 1) % PITCH !== 0) throw new RangeError(`road grid of ${cityCols} columns is not a block grid`);
+  const byKey = new Map(cells.map((c) => [cellKey(c.col, c.row), c]));
+  const colLines = Array.from({ length: (cityCols - 1) / PITCH + 1 }, (_, i) => i * PITCH);
+  const rowLines: number[] = [];
+  const waterRows: number[] = [];
+  for (let row = 0; row < cityRows; row++) {
+    if (byKey.has(cellKey(1, row))) rowLines.push(row);
+    else if (byKey.get(cellKey(0, row))?.kind === "bridge") waterRows.push(row);
+  }
+  const blockRows: number[] = [];
+  let riverLine: number | null = null;
+  for (let i = 0; i + 1 < rowLines.length; i++) {
+    const gap = rowLines[i + 1]! - rowLines[i]!;
+    if (gap === PITCH) blockRows.push(rowLines[i]! + 1);
+    else if (gap === RIVER_WIDTH + 1 && riverLine === null) riverLine = blockRows.length;
+    else throw new RangeError(`row lines ${rowLines[i]} and ${rowLines[i + 1]} are neither a block nor the river apart`);
+  }
+  const water: Cell[] = [];
+  for (const row of waterRows) for (let col = 0; col < cityCols; col++) water.push({ col, row });
+  return {
+    blocks: colLines.length - 1,
+    riverLine,
+    cityCols,
+    cityRows,
+    colLines,
+    rowLines,
+    blockRows,
+    water,
+    roadCells: cells,
+    lots: lotsOf(colLines, blockRows, cityCols, cityRows),
+  };
+}
+
+export type GrowSide = "south" | "east";
+
+/**
+ * FR-015a: one more row (south) or column (east) of blocks, made only of new cells: every road and water cell
+ * already there keeps its place and kind. The new edge line is a highway, the lines that continue keep their kind,
+ * the river runs on east with a bridge on the new highway.
+ */
+export function growStructure(s: CityStructure, side: GrowSide): CityStructure {
+  const roads = new Map(s.roadCells.map((c) => [cellKey(c.col, c.row), c]));
+  const add = (col: number, row: number, kind: RoadKind) => {
+    const k = cellKey(col, row);
+    if (!roads.has(k)) roads.set(k, { col, row, kind });
+  };
+  const kindAt = (col: number, row: number) => roads.get(cellKey(col, row))!.kind;
+  const colLines = [...s.colLines];
+  const rowLines = [...s.rowLines];
+  const blockRows = [...s.blockRows];
+  const waterRows = [...new Set(s.water.map((c) => c.row))];
+  if (side === "south") {
+    const last = rowLines[rowLines.length - 1]!;
+    const edge = last + PITCH;
+    // a column line keeps its kind: read it on a row inside a block, where no row line crosses it
+    const inner = s.blockRows[0]!;
+    for (const col of colLines) for (let row = last + 1; row < edge; row++) add(col, row, kindAt(col, inner));
+    for (let col = 0; col < s.cityCols; col++) add(col, edge, "highway");
+    blockRows.push(last + 1);
+    rowLines.push(edge);
+  } else {
+    const last = colLines[colLines.length - 1]!;
+    const edge = last + PITCH;
+    for (const row of rowLines) for (let col = last + 1; col < edge; col++) add(col, row, kindAt(1, row));
+    for (let row = 0; row < s.cityRows; row++) add(edge, row, waterRows.includes(row) ? "bridge" : "highway");
+    colLines.push(edge);
+  }
+  const cityCols = colLines[colLines.length - 1]! + 1;
+  const cityRows = rowLines[rowLines.length - 1]! + 1;
+  const water: Cell[] = [];
+  for (const row of waterRows) for (let col = 0; col < cityCols; col++) water.push({ col, row });
+  return {
+    blocks: colLines.length - 1,
+    riverLine: s.riverLine,
+    cityCols,
+    cityRows,
+    colLines,
+    rowLines,
+    blockRows,
+    water,
+    roadCells: [...roads.values()],
+    lots: lotsOf(colLines, blockRows, cityCols, cityRows),
+  };
+}
+
+/** Blocks per side from the city width stored in the DB (a city that never grew). */
 export const blocksFromCols = (cityCols: number) => (cityCols - 1) / PITCH;
 
 /** Footprint inside a lot, pushed against the block edge. */

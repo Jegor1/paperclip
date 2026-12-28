@@ -15,7 +15,7 @@ const ACTIVE_STATUSES = ["active", "escalated"] as const;
 const MAX_CHAIN_DEPTH = 10;
 
 type ActionRow = typeof issueRecoveryActions.$inferSelect;
-type IssueRow = typeof issues.$inferSelect;
+type IssueRow = Omit<typeof issues.$inferSelect, "description"> & { description?: string | null };
 
 export type DeliberateWaitDeadlineOptions = {
   companyId?: string;

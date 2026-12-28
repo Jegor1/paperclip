@@ -42,7 +42,7 @@ function continuation(
     agent: { id: "agent", companyId: "company", status: "idle" },
     episode: legacyDispositionEpisode({ id: "run", continuationAttempt: input.continuationAttempt ?? 0 }),
     gates: { stopped: false, paused: false, budgetBlocked: false, pendingWait: false,
-      activeExecution: false, ownedLifecycle: false, conversation: false, agentInvokable: true },
+      activeExecution: false, ownedLifecycle: false, conversation: false, agentInvokable: true, wakeOnDemandEnabled: true },
     ...overrides,
   });
   // Compare the authority-bearing repair instruction and key as well as action.

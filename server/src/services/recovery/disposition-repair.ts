@@ -30,6 +30,17 @@ type DispositionRepairIssue = Pick<
   | "monitorNextCheckAt"
 >;
 
+export const dispositionRepairIssueFields = {
+  id: issues.id,
+  companyId: issues.companyId,
+  status: issues.status,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  executionPolicy: issues.executionPolicy,
+  executionState: issues.executionState,
+  monitorNextCheckAt: issues.monitorNextCheckAt,
+};
+
 export type DispositionRepairSourceState = {
   fingerprint: string;
   dependencyIssueIds: string[];
@@ -86,8 +97,9 @@ export async function collectDispositionRepairSourceState(
   const issue = input.issue;
   const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes] =
     await Promise.all([
-      // Use the same readiness rule as wake admission: only a done (and
-      // finalized) or cancelled (AGE-10241) blocker releases the dependent.
+      // Use the same readiness rule as wake admission: open blockers and done
+      // blockers awaiting workspace finalization remain durable waits. Only a
+      // done (and finalized) or cancelled (AGE-10241) blocker releases the dependent.
       listIssueDependencyReadinessMap(db, issue.companyId, [issue.id]).then(async (readiness) => {
         const unresolved = readiness.get(issue.id)?.unresolvedBlockerIssueIds ?? [];
         if (unresolved.length === 0) return [];

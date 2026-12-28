@@ -21,6 +21,7 @@ import { parseObject } from "../adapters/utils.js";
 import { logActivity } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
+import { isDeferredWakeLiveExecutionPath } from "./recovery/deferred-wake-liveness.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { TASK_WATCHDOG_ORIGIN_KIND } from "./task-watchdog-scope.js";
 
@@ -155,6 +156,11 @@ type TaskWatchdogPendingInteractionsByIssueId = Record<string, Array<{
 
 export type TaskWatchdogClassifierResult =
   | {
+    state: "incomplete";
+    reason: string;
+    includedIssueIds: string[];
+  }
+  | {
     state: "not_applicable";
     reason: string;
     includedIssueIds: string[];
@@ -193,6 +199,7 @@ export type TaskWatchdogClassifierResult =
 export type TaskWatchdogClassifierInput = {
   watchdog: TaskWatchdogClassifierConfig;
   issues: TaskWatchdogClassifierIssue[];
+  subtreeIncomplete?: boolean;
   activeRuns?: TaskWatchdogClassifierPath[];
   queuedWakeRequests?: TaskWatchdogClassifierPath[];
   blockers?: TaskWatchdogClassifierRelation[];
@@ -298,6 +305,23 @@ function pathIssueIds(paths: TaskWatchdogClassifierPath[] | undefined, companyId
       .filter((path) => path.companyId === companyId && typeof path.issueId === "string" && path.issueId.length > 0)
       .map((path) => path.issueId as string),
   );
+}
+
+// Deferred wakes count only while a holder run can still promote them or
+// while they are fresh (AGE-7073); queued wakes stay live as before.
+function liveWakeRequests(input: TaskWatchdogClassifierInput, issues: TaskWatchdogClassifierIssue[]) {
+  const issuesById = new Map(issues.map((issue) => [issue.id, issue]));
+  const now = toEpochMs(input.evaluatedAt) ?? Date.now();
+  return (input.queuedWakeRequests ?? []).filter((wake) => {
+    if (wake.status !== "deferred_issue_execution") return true;
+    const issue = wake.issueId ? issuesById.get(wake.issueId) : undefined;
+    return Boolean(issue) && isDeferredWakeLiveExecutionPath({
+      wake,
+      issue: issue!,
+      holderRuns: input.activeRuns ?? [],
+      now,
+    });
+  });
 }
 
 function waitingPathIds(
@@ -425,6 +449,15 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
     };
   }
 
+  // A partial scan cannot prove that every execution path has stopped.
+  if (input.subtreeIncomplete) {
+    return {
+      state: "incomplete",
+      reason: "Watched subtree scan is incomplete because it exceeds the traversal depth limit.",
+      includedIssueIds: [...issuesById.keys()],
+    };
+  }
+
   const childrenByParentId = new Map<string, TaskWatchdogClassifierIssue[]>();
   for (const issue of input.issues) {
     if (issue.companyId !== input.watchdog.companyId || !issue.parentId) continue;
@@ -453,7 +486,7 @@ export function classifyTaskWatchdogSubtree(input: TaskWatchdogClassifierInput):
   const includedIdSet = new Set(includedIds);
   const liveIssueIds = [
     ...pathIssueIds(input.activeRuns, input.watchdog.companyId),
-    ...pathIssueIds(input.queuedWakeRequests, input.watchdog.companyId),
+    ...pathIssueIds(liveWakeRequests(input, included), input.watchdog.companyId),
   ].filter((issueId) => includedIdSet.has(issueId));
   const uniqueLiveIssueIds = [...new Set(liveIssueIds)].sort();
   const stalledLeafIds = findStalledLeafIds(input, included);
@@ -736,6 +769,19 @@ function watchdogWakeContext(input: {
       watchedIssueIdentifier: input.sourceIssue.identifier,
       watchedIssueTitle: input.sourceIssue.title,
       stopFingerprint: input.classification.stopFingerprint,
+      // The wake normalizer only reads `taskWatchdog`, so board instructions
+      // must live here. A top-level copy is silently dropped and the mandate
+      // renders "No board-supplied watchdog instructions" instead.
+      customInstructions: input.watchdog.instructions,
+      // Same contract: the mandate's "Terminal / stopped leaves to verify"
+      // section reads `terminalLeafSummaries` here, keyed on `id`, not the
+      // top-level `stoppedLeaves` array keyed on `issueId`.
+      terminalLeafSummaries: input.classification.stoppedLeaves.map((leaf) => ({
+        id: leaf.issueId,
+        identifier: leaf.identifier,
+        title: leaf.title,
+        status: leaf.status,
+      })),
       pendingInteractions: input.classification.pendingInteractionsByIssueId,
       pendingApprovals: Object.fromEntries(Object.entries(input.classification.stopSnapshot.waitsByIssueId)
         .filter(([, waits]) => waits.pendingApprovalIds.length > 0)
@@ -958,20 +1004,35 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         assignee_user_id AS "assigneeUserId",
         origin_kind AS "originKind",
         updated_at AS "updatedAt",
-        created_at AS "createdAt"
+        created_at AS "createdAt",
+        EXISTS (
+          SELECT 1
+          FROM watched_issues boundary
+          JOIN issues child ON child.parent_id = boundary.id
+          WHERE boundary.depth = ${TASK_WATCHDOG_SUBTREE_MAX_DEPTH - 1}
+            AND child.company_id = ${companyId}
+            AND child.hidden_at IS NULL
+            AND child.harness_kind IS NULL
+            AND child.origin_kind <> ${TASK_WATCHDOG_ORIGIN_KIND}
+        ) AS "subtreeIncomplete"
       FROM watched_issues
     `);
 
-    return (Array.isArray(rows) ? rows : []) as TaskWatchdogClassifierIssue[];
+    const issueRows = (Array.isArray(rows) ? rows : []) as Array<
+      TaskWatchdogClassifierIssue & { subtreeIncomplete: boolean }
+    >;
+    return { issues: issueRows, incomplete: issueRows.some((row) => row.subtreeIncomplete) };
   }
 
   async function collectClassifierInput(companyId: string, watchdog: IssueWatchdogRow) {
-    const issueRows = await loadWatchdogSubtreeIssues(companyId, watchdog.issueId);
+    const subtree = await loadWatchdogSubtreeIssues(companyId, watchdog.issueId);
+    const issueRows = subtree.issues;
     const subtreeIssueIds = issueRows.map((issue) => issue.id);
-    if (subtreeIssueIds.length === 0) {
+    if (subtreeIssueIds.length === 0 || subtree.incomplete) {
       return {
         watchdog: summarizeIssueWatchdog(watchdog),
-        issues: [],
+        issues: issueRows,
+        subtreeIncomplete: subtree.incomplete,
         activeRuns: [],
         queuedWakeRequests: [],
         blockers: [],
@@ -1031,6 +1092,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           agentId: agentWakeupRequests.agentId,
           status: agentWakeupRequests.status,
           payload: agentWakeupRequests.payload,
+          createdAt: agentWakeupRequests.createdAt,
         })
         .from(agentWakeupRequests)
         .where(and(
@@ -1158,6 +1220,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         agentId: row.agentId,
         status: row.status,
         issueId: issueIdFromWakePayload(row.payload),
+        createdAt: row.createdAt,
       })),
       blockers: blockerRows,
       pendingInteractions: interactionRows,
@@ -1697,6 +1760,8 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       allowed: false as const,
       reason: classification.state === "stopped"
         ? "Task-watchdog review is stale because the watched subtree stop fingerprint changed; refresh the source state before mutating it."
+        : classification.state === "incomplete"
+        ? "Task-watchdog review cannot authorize mutations because the watched subtree scan is incomplete."
         : "Task-watchdog review is stale because the watched subtree now has a live, waiting, already-reviewed, or not-applicable path; refresh the source state before mutating it.",
       classification,
     };
@@ -1795,6 +1860,8 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         live: 0,
         pendingFirstRun: 0,
         alreadyReviewed: 0,
+        incomplete: 0,
+        incompleteIssueIds: [] as string[],
         skipped: 0,
         watchdogIssueIds: [] as string[],
       };
@@ -1814,6 +1881,9 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           result.pendingFirstRun += 1;
         } else if (evaluated.state === "already_reviewed") {
           result.alreadyReviewed += 1;
+        } else if (evaluated.state === "incomplete") {
+          result.incomplete += 1;
+          result.incompleteIssueIds.push(row.issueId);
         } else {
           result.skipped += 1;
         }
@@ -1831,6 +1901,8 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         checked: 0,
         triggered: 0,
         pendingFirstRun: 0,
+        incomplete: 0,
+        incompleteIssueIds: [] as string[],
         skipped: 0,
         watchdogIssueIds: [] as string[],
       };
@@ -1842,6 +1914,9 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           result.watchdogIssueIds.push(evaluated.watchdogIssueId);
         } else if (evaluated.state === "pending_first_run") {
           result.pendingFirstRun += 1;
+        } else if (evaluated.state === "incomplete") {
+          result.incomplete += 1;
+          result.incompleteIssueIds.push(row.issueId);
         } else if (
           evaluated.state === "watchdog_review_open" ||
           evaluated.state === "watchdog_live" ||

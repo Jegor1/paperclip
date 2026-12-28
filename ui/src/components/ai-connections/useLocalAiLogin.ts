@@ -11,6 +11,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [accountLabel, setAccountLabel] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
   const latestIntent = useRef(intent);
   const restartRequested = useRef(false);
@@ -28,6 +29,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   useEffect(() => {
     setAttempt(null);
     setError(null);
+    setAccountLabel(null);
     setStatus(null);
     setAuthorizationUrl(null);
     setCode(null);
@@ -60,6 +62,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
         setStatus(next.status);
         setAuthorizationUrl(next.authorizationUrl ?? null);
         setCode(next.code ?? null);
+        setAccountLabel(next.accountLabel ?? null);
         setError(next.error ?? (next.status === "expired" ? "This sign-in attempt expired. Start sign-in again." : null));
         // Stop polling a verified account. Focus rechecks after the provider
         // browser visit; sign-in never requires repeated Connect clicks.
@@ -86,16 +89,17 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
     command: attempt?.command,
     authorizationUrl,
     code,
+    accountLabel,
     status,
     preparing: active && !status && !error,
     error,
     retry: () => { restartRequested.current = true; cancelCurrent(); setGeneration((value) => value + 1); },
-    submitCode: async (browserCode: string) => {
-      if (!companyId || !attempt) throw new Error("Start sign-in before submitting a code.");
+    submitCallback: async (callbackUrl: string) => {
+      if (!companyId || !attempt) throw new Error("Start sign-in before submitting a callback URL.");
       try {
-        await aiConnectionsApi.submitLocalLoginCode(companyId, attempt.sessionId, browserCode);
+        await aiConnectionsApi.submitLocalLoginCallback(companyId, attempt.sessionId, callbackUrl);
       } catch (cause) {
-        setError("Could not submit the authorization code. Start sign-in again.");
+        setError("Could not complete the localhost callback. Start sign-in again.");
         throw cause;
       }
     },

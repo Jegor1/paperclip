@@ -1,5 +1,6 @@
+import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
+import { writeApprovalChange } from "./approval-work-notifications.js";
 import { approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses } from "../lib/approval-records.js";
-import { budgetService } from "./budgets.js";
 import { notifyHireApproved } from "./hire-hook.js";
 
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -55,19 +56,22 @@ export function approvalRecords(db: Db) {
     },
 
     create: (companyId: string, data: Omit<typeof approvals.$inferInsert, "companyId">) =>
-      db
+      writeApprovalChange(db, companyId, tx => tx
         .insert(approvals)
         .values({ ...data, companyId })
         .returning()
-        .then((rows) => rows[0]),
+        .then((rows) => rows[0])),
 
     // Cancel an open (pending/revision_requested) approval without a board
     // decision — e.g. when its paired agent is terminated during duplicate
     // cleanup. Idempotent: a no-op on already-resolved approvals.
     cancel: async (id: string, reason?: string | null) => {
       const now = new Date();
-      const updated = await db
-        .update(approvals)
+      const [existing] = await db.select({ companyId: approvals.companyId }).from(approvals).where(eq(approvals.id, id));
+      if (!existing) return null;
+      const updated = await writeApprovalChange(db, existing.companyId, async tx => {
+        await notifyToolReviewChange(tx, existing.companyId);
+        return tx.update(approvals)
         .set({
           status: "cancelled",
           decisionNote: reason ?? null,
@@ -77,6 +81,7 @@ export function approvalRecords(db: Db) {
         .where(and(eq(approvals.id, id), inArray(approvals.status, resolvableStatuses)))
         .returning()
         .then((rows) => rows[0] ?? null);
+      }, { approvalId: id });
       return updated;
     },
 
@@ -88,8 +93,9 @@ export function approvalRecords(db: Db) {
     // failed audit leaves the approval pending and a retry can withdraw it.
     withdraw: async (id: string, requestedByAgentId: string, reason: string, runId?: string | null) => {
       const publications: ActivityPublication[] = [];
-      const withdrawn = await db.transaction(async (tx) => {
-        const txDb = tx as unknown as Db;
+      const [existing] = await db.select({ companyId: approvals.companyId }).from(approvals).where(eq(approvals.id, id));
+      if (!existing) return null;
+      const withdrawn = await writeApprovalChange(db, existing.companyId, async (txDb) => {
         const now = new Date();
         const updated = await txDb
           .update(approvals)
@@ -122,7 +128,7 @@ export function approvalRecords(db: Db) {
           details: { type: updated.type, reason },
         }, publications);
         return updated;
-      });
+      }, { approvalId: id });
       publications.forEach(publishActivity);
       return withdrawn;
     },
@@ -137,7 +143,7 @@ export function approvalRecords(db: Db) {
       // Guarded on pending: a concurrent withdraw/resolve between the read and
       // this update must not be overwritten with a board decision.
       const now = new Date();
-      const updated = await db
+      const updated = await writeApprovalChange(db, existing.companyId, tx => tx
         .update(approvals)
         .set({
           status: "revision_requested",
@@ -148,7 +154,7 @@ export function approvalRecords(db: Db) {
         })
         .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
         .returning()
-        .then((rows) => rows[0] ?? null);
+        .then((rows) => rows[0] ?? null), { approvalId: id });
       if (!updated) {
         throw unprocessable("Only pending approvals can request revision");
       }
@@ -163,7 +169,7 @@ export function approvalRecords(db: Db) {
       }
 
       const now = new Date();
-      return db
+      return writeApprovalChange(db, existing.companyId, tx => tx
         .update(approvals)
         .set({
           status: "pending",
@@ -175,7 +181,7 @@ export function approvalRecords(db: Db) {
         })
         .where(eq(approvals.id, id))
         .returning()
-        .then((rows) => rows[0]);
+        .then((rows) => rows[0]), { approvalId: id });
     },
 
     listComments: async (approvalId: string) => {
@@ -242,7 +248,6 @@ export function approvalService(db: Db) {
     const result = await (status === "approved" ? lifecycle.approveHire : lifecycle.rejectHire)(target, userId, note);
     if (result?.hireApprovedAgentId && result.approval) {
       await reconcileApprovedBuiltInAgent(result.approval.companyId, result.approval.payload, db);
-      await budgetService(db).deliverPendingEnforcement(result.approval.companyId);
       void notifyHireApproved(db, { companyId: result.approval.companyId, agentId: result.hireApprovedAgentId,
         source: "approval", sourceId: result.approval.id, approvedAt: result.approval.decidedAt ?? new Date() }).catch(() => {});
     }

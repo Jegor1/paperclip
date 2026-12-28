@@ -6,6 +6,11 @@ import {
   stripSecretBearingUrlParts,
 } from "../middleware/redact-sensitive.js";
 
+it("redacts Slack manager grants and sealed OAuth handoffs", () => {
+  const result = redactSensitive({ managerToken: "manager-canary", refreshToken: "refresh-canary", sealed: { ct: "sealed-canary" }, handoff: { token: "handoff-canary" }, claim_id: "claim-canary" });
+  expect(JSON.stringify(result)).not.toContain("canary");
+});
+
 describe("redactSensitive", () => {
   it("redacts a plaintext password field on a sign-in body", () => {
     const body = {
@@ -44,6 +49,13 @@ describe("redactSensitive", () => {
     for (const value of Object.values(out)) {
       expect(value).toBe("[REDACTED]");
     }
+  });
+
+  it("redacts a full localhost OAuth callback from an error log body", () => {
+    const callbackUrl = "http://localhost:47123/callback?code=secret-code&state=secret-state";
+    const out = redactSensitive({ callbackUrl }) as Record<string, unknown>;
+    expect(out.callbackUrl).toBe("[REDACTED]");
+    expect(JSON.stringify(out)).not.toContain("secret-code");
   });
 
   it("drops provider credential envelopes and redacts provider keys outside them", () => {
@@ -231,4 +243,11 @@ describe("stripSecretBearingUrlParts", () => {
       ),
     ).toBe("/api/tools/oauth/callback");
   });
+});
+
+it("redacts Grok routine URL and key in setup failure logs", () => {
+  const payload = { webhookUrl: "https://bot.example/routine/url-canary", webhookKey: "key-canary" };
+  expect(JSON.stringify(redactSensitive(payload))).not.toContain("canary");
+  expect(collectSensitiveStringValues(payload)).toContain(payload.webhookUrl);
+  expect(collectSensitiveStringValues(payload)).toContain(payload.webhookKey);
 });

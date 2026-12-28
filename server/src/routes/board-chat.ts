@@ -405,6 +405,8 @@ export function boardChatRoutes(
     });
 
     // Feed the prompt to the CLI via stdin.
+    // The CLI may exit before reading stdin; an unhandled EPIPE would crash the server.
+    proc.stdin.on("error", () => {});
     proc.stdin.write(prompt);
     proc.stdin.end();
   });

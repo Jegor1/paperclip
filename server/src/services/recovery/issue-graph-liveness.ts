@@ -1,4 +1,5 @@
 import { getAgentWorkEligibility, isAgentInvokable } from "@paperclipai/shared";
+import { isDeferredWakeLiveExecutionPath } from "./deferred-wake-liveness.js";
 import { buildIssueGraphLivenessIncidentKey } from "./origins.js";
 
 export type IssueLivenessSeverity = "warning" | "critical";
@@ -71,6 +72,7 @@ export type IssueReviewPathFactKind =
   | "interaction"
   | "approval"
   | "monitor"
+  | "external_response"
   | "human_reviewer"
   | "active_run"
   | "queued_wake"
@@ -128,6 +130,7 @@ export interface IssueGraphLivenessInput {
   queuedWakeRequests?: IssueLivenessExecutionPathInput[];
   pendingInteractions?: IssueLivenessWaitingPathInput[];
   pendingApprovals?: IssueLivenessWaitingPathInput[];
+  externalResponseWaits?: IssueLivenessWaitingPathInput[];
   openRecoveryIssues?: IssueLivenessWaitingPathInput[];
   now?: Date | string;
 }
@@ -152,15 +155,25 @@ function isInvokableAgent(
   return Boolean(agent && isAgentInvokable({ agent, agents: [...agentsById.values()] }));
 }
 
+function isLiveWakeRequest(
+  issue: IssueLivenessIssueInput,
+  wake: IssueLivenessExecutionPathInput,
+  activeRuns: IssueLivenessExecutionPathInput[],
+  nowMs: number,
+) {
+  if (wake.companyId !== issue.companyId || wake.issueId !== issue.id) return false;
+  if (wake.status !== "deferred_issue_execution") return true;
+  return isDeferredWakeLiveExecutionPath({ wake, issue, holderRuns: activeRuns, now: nowMs });
+}
+
 function hasActiveExecutionPath(
-  companyId: string,
-  issueId: string,
+  issue: IssueLivenessIssueInput,
   activeRuns: IssueLivenessExecutionPathInput[],
   queuedWakeRequests: IssueLivenessExecutionPathInput[],
+  nowMs: number,
 ) {
-  return [...activeRuns, ...queuedWakeRequests].some(
-    (entry) => entry.companyId === companyId && entry.issueId === issueId,
-  );
+  return activeRuns.some((entry) => entry.companyId === issue.companyId && entry.issueId === issue.id) ||
+    queuedWakeRequests.some((entry) => isLiveWakeRequest(issue, entry, activeRuns, nowMs));
 }
 
 function hasWaitingPath(
@@ -286,11 +299,15 @@ export function classifyIssueReviewPaths(
     }
   };
   appendExecutionPaths(input.activeRuns ?? [], "active_run");
-  appendExecutionPaths(input.queuedWakeRequests ?? [], "queued_wake");
+  appendExecutionPaths(
+    (input.queuedWakeRequests ?? []).filter((entry) =>
+      isLiveWakeRequest(issue, entry, input.activeRuns ?? [], nowMs)),
+    "queued_wake",
+  );
 
   const appendWaitingPaths = (
     entries: IssueLivenessWaitingPathInput[],
-    kind: "interaction" | "approval" | "recovery",
+    kind: "interaction" | "approval" | "recovery" | "external_response",
   ) => {
     for (const entry of entries) {
       if (entry.companyId !== issue.companyId || entry.issueId !== issue.id) continue;
@@ -305,6 +322,7 @@ export function classifyIssueReviewPaths(
   };
   appendWaitingPaths(input.pendingInteractions ?? [], "interaction");
   appendWaitingPaths(input.pendingApprovals ?? [], "approval");
+  appendWaitingPaths(input.externalResponseWaits ?? [], "external_response");
   appendWaitingPaths(input.openRecoveryIssues ?? [], "recovery");
 
   return paths;
@@ -527,7 +545,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
   function hasExplicitWaitingPath(issue: IssueLivenessIssueInput) {
     return Boolean(issue.assigneeUserId) ||
       hasScheduledIssueMonitorPath(issue, nowMs) ||
-      hasActiveExecutionPath(issue.companyId, issue.id, activeRuns, queuedWakeRequests) ||
+      hasActiveExecutionPath(issue, activeRuns, queuedWakeRequests, nowMs) ||
       hasWaitingPath(issue.companyId, issue.id, pendingInteractions) ||
       hasWaitingPath(issue.companyId, issue.id, pendingApprovals) ||
       hasWaitingPath(issue.companyId, issue.id, openRecoveryIssues);
@@ -702,12 +720,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
       if (relation.companyId !== current.companyId || relation.companyId !== source.companyId) continue;
       const blocker = issuesById.get(relation.blockerIssueId);
       // AGE-10350: a cancelled blocker is resolved like a done one (AGE-10241).
-      if (
-        !blocker ||
-        blocker.companyId !== source.companyId ||
-        blocker.status === "done" ||
-        blocker.status === "cancelled"
-      ) continue;
+      if (!blocker || blocker.companyId !== source.companyId || blocker.status === "done" || blocker.status === "cancelled") continue;
       const path = [...dependencyPath, blocker];
 
       if (blocker.status === "blocked") {
@@ -727,12 +740,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     const hasUnresolvedBlockerEdge = (blockersByBlockedIssueId.get(issue.id) ?? []).some((relation) => {
       if (relation.companyId !== issue.companyId) return false;
       const blocker = issuesById.get(relation.blockerIssueId);
-      return Boolean(
-        blocker &&
-          blocker.companyId === issue.companyId &&
-          blocker.status !== "done" &&
-          blocker.status !== "cancelled",
-      );
+      return Boolean(blocker && blocker.companyId === issue.companyId && blocker.status !== "done" && blocker.status !== "cancelled");
     });
     const shouldInspectBlockedChain = issue.status === "blocked" || (
       issue.status !== "done" &&

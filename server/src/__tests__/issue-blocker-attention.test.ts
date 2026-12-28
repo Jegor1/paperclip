@@ -400,6 +400,17 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  it("treats a blocked issue with an unblockDescriptor and no blockers as a covered external wait", async () => {
+    const { companyId, agentId } = await createCompany("PBD");
+    const withId = await insertIssue({ companyId, identifier: "PBD-1", title: "Waiting external", status: "blocked", assigneeAgentId: agentId });
+    const withoutId = await insertIssue({ companyId, identifier: "PBD-2", title: "No way out", status: "blocked", assigneeAgentId: agentId });
+    await db.update(issues).set({ unblockDescriptor: { owner: { agentId }, action: "Wait for vendor reply" } }).where(eq(issues.id, withId));
+
+    const list = await svc.list(companyId, { status: "blocked" });
+    expect(list.find((i) => i.id === withId)?.blockerAttention).toMatchObject({ state: "covered", reason: "active_dependency" });
+    expect(list.find((i) => i.id === withoutId)?.blockerAttention).toMatchObject({ state: "needs_attention", reason: "attention_required" });
+  });
+
   it("keeps mixed blockers attention-required when any path lacks active work", async () => {
     const { companyId, agentId } = await createCompany("PBM");
     const parentId = await insertIssue({ companyId, identifier: "PBM-1", title: "Parent", status: "blocked" });
@@ -755,12 +766,60 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
 
     expect(parent?.blockerAttention).toMatchObject({
-      state: "needs_attention",
-      reason: "attention_required",
+      state: "stalled",
+      reason: "stalled_review",
       coveredBlockerCount: 0,
       stalledBlockerCount: 1,
-      attentionBlockerCount: 1,
+      attentionBlockerCount: 0,
       sampleStalledBlockerIdentifier: "PBQ-2",
+    });
+  });
+
+  it("treats open liveness escalation blockers as explicit waits without a live run", async () => {
+    const { companyId, agentId } = await createCompany("PBL");
+    const parentId = await insertIssue({ companyId, identifier: "PBL-1", title: "Parent", status: "blocked" });
+    const cancelledLeafId = await insertIssue({
+      companyId,
+      identifier: "PBL-2",
+      title: "Cancelled blocker",
+      status: "cancelled",
+      assigneeAgentId: agentId,
+    });
+    const incidentKey = [
+      "harness_liveness",
+      companyId,
+      parentId,
+      "blocked_by_cancelled_issue",
+      cancelledLeafId,
+    ].join(":");
+    const escalationId = await insertIssue({
+      companyId,
+      identifier: "PBL-3",
+      title: "Liveness escalation",
+      status: "todo",
+      assigneeAgentId: agentId,
+      originKind: "harness_liveness_escalation",
+      originId: incidentKey,
+      originFingerprint: [
+        "harness_liveness_leaf",
+        companyId,
+        "blocked_by_cancelled_issue",
+        cancelledLeafId,
+      ].join(":"),
+    });
+    await block({ companyId, blockerIssueId: cancelledLeafId, blockedIssueId: parentId });
+    await block({ companyId, blockerIssueId: escalationId, blockedIssueId: parentId });
+
+    const parent = (await svc.list(companyId, { status: "blocked,todo" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "stalled",
+      reason: "explicit_wait",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 0,
+      waitingBlockerCount: 1,
+      attentionBlockerCount: 0,
+      blockingTreeLive: false,
     });
   });
 
@@ -796,6 +855,9 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     // AGE-10350: a cancelled blocker is resolved, so it is never the leaf of a blocked-inbox finding.
     expect(parent?.blockedInboxAttention?.reason).not.toBe("blocked_by_cancelled_issue");
     expect(parent?.blockedInboxAttention?.leafIssue?.id).not.toBe(cancelledLeafId);
+    const openParent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+    expect(openParent?.blockerAttention?.unresolvedBlockerCount).toBe(0);
+    expect(openParent?.blockerAttention?.terminalBlockerIssueId).not.toBe(cancelledLeafId);
   });
 
   it("does not treat an expired scheduled retry as actively covered work", async () => {
@@ -987,6 +1049,62 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       reason: "invalid_review_participant",
       severity: "critical",
       action: { label: "Repair review participant" },
+    });
+  });
+
+  it("uses the deferred wake age from the database for blocked inbox liveness (AGE-7073)", async () => {
+    const { companyId, agentId } = await createCompany("BIW");
+    const freshParentId = await insertIssue({ companyId, identifier: "BIW-1", title: "Blocked by fresh wake", status: "blocked" });
+    const freshLeafId = await insertIssue({
+      companyId,
+      identifier: "BIW-2",
+      title: "Fresh deferred blocker",
+      status: "backlog",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: freshLeafId, blockedIssueId: freshParentId });
+    const staleParentId = await insertIssue({ companyId, identifier: "BIW-3", title: "Blocked by stale wake", status: "blocked" });
+    const staleLeafId = await insertIssue({
+      companyId,
+      identifier: "BIW-4",
+      title: "Stale deferred blocker",
+      status: "backlog",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: staleLeafId, blockedIssueId: staleParentId });
+    const now = Date.now();
+    await db.insert(agentWakeupRequests).values([
+      {
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_assigned",
+        payload: { issueId: freshLeafId },
+        status: "deferred_issue_execution",
+        requestedAt: new Date(now - 60_000),
+        createdAt: new Date(now - 60_000),
+      },
+      {
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_assigned",
+        payload: { issueId: staleLeafId },
+        status: "deferred_issue_execution",
+        requestedAt: new Date(now - 11 * 60_000),
+        createdAt: new Date(now - 11 * 60_000),
+      },
+    ]);
+
+    const rows = await svc.list(companyId, { attention: "blocked" });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    // AGE-7106: a deferred wake without a live holder never covers the
+    // chain, however recent it is, so the fresh orphan stays visible.
+    expect(byId.has(freshParentId)).toBe(true);
+    expect(byId.get(staleParentId)?.blockedInboxAttention).toMatchObject({
+      reason: "blocked_by_assigned_backlog_issue",
+      leafIssue: { id: staleLeafId },
     });
   });
 

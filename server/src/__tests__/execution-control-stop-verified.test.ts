@@ -102,4 +102,24 @@ describeDb("expired execution-control deadline with a local run (AGE-11875 H4)",
     const pending = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]));
     expect(pending.some((run) => run.agentId === agentId && run.id !== runId)).toBe(true);
   });
+
+  it("settleUnrecoverableExecutions keeps a todo task and queues a continuation when the local stop is verified", async () => {
+    const { companyId, agentId, issueId, runId } = await seed(await deadPid());
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), executionControlDeadlineAt: null,
+      errorCode: "process_lost" }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+    await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "board", ownerAgentId: null,
+      returnOwnerAgentId: agentId, cause: "execution_finalization_deadline_exceeded", fingerprint: `execution-control:${runId}`,
+      evidence: { runId, providerOwnership: "unverified" }, nextAction: "Inspect", wakePolicy: null, maxAttempts: 3,
+    });
+
+    await settleUnrecoverableExecutions(db);
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.status).toBe("todo");
+    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    const pending = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]));
+    expect(pending.some((run) => run.agentId === agentId && run.id !== runId)).toBe(true);
+  });
 });
