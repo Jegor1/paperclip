@@ -1,5 +1,6 @@
 import type { Request } from "express";
 import { unprocessable } from "../errors.js";
+import { agentHumanAssignmentError } from "./issue-agent-guards.js";
 
 /**
  * Jegor is outside the city (spec 001, FR-033): an agent can assign or mention a board user only for the
@@ -51,7 +52,12 @@ export function assertAgentAssignmentToUserAllowed(
 ) {
   if (req.actor.type !== "agent" || !input.assigneeUserId) return;
   if (typeof input.assigneeUserId === "string" && !isJegor(input.assigneeUserId, jegorUserIds())) return;
-  if (reservedMatterOf(input.description) === null) reject("assigning a task to a board user");
+  // Stessa regola del resto del server (AGE-11038 B): marcatore di materia riservata o «Impegno di Jegor»
+  // scritto da un agente autorizzato. Senza questo la PATCH rifiuterebbe ciò che develop già accetta.
+  const description = typeof input.description === "string" ? input.description : null;
+  if (agentHumanAssignmentError({ description, creatorAgentId: req.actor.agentId }) !== null) {
+    reject("assigning a task to a board user");
+  }
 }
 
 /** An agent mentioning a board user in a comment: allowed only if the comment or the task declares R1-R9. */

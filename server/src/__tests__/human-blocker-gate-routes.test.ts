@@ -322,4 +322,51 @@ describePostgres("human blocker gate (AGE-8347)", () => {
     const created = await db.select({ id: issues.id }).from(issues).where(eq(issues.title, "Agent child for Jegor"));
     expect(created).toHaveLength(0);
   });
+
+  // T044/T046 (FR-033): Jegor fuori dal mondo, provato sulle rotte e non solo sulla funzione.
+  it("agent: create assigned to the board user with a declared reserved matter R1-R9 is accepted", async () => {
+    const res = await request(agentApp()).post(`/api/companies/${companyId}/issues`).send({
+      title: "Per Jegor R3", status: "todo", assigneeUserId: boardUserId, description: "Materia riservata: R3\nCosa cambia per te.",
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body.assigneeUserId).toBe(boardUserId);
+  });
+
+  it("agent: create assigned to the board user with a bogus matter (R0, R10) is still refused", async () => {
+    for (const description of ["Materia riservata: R0", "Materia riservata: R10"]) {
+      const res = await request(agentApp()).post(`/api/companies/${companyId}/issues`).send({
+        title: `Per Jegor ${description.length}`, status: "todo", assigneeUserId: boardUserId, description,
+      });
+      expect(res.status, description).toBe(422);
+    }
+  });
+
+  it("agent: child assigned to the board user with a declared reserved matter is accepted", async () => {
+    const parentId = await seed({ title: "Agent own task R", assigneeAgentId: agentId, status: "in_progress" });
+    const res = await request(agentApp()).post(`/api/issues/${parentId}/children`).send({
+      title: "Child per Jegor R7", status: "todo", assigneeUserId: boardUserId, description: "Materia riservata: R7\nDecidi.",
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+  });
+
+  it("agent: PATCH assigning the board user is 422 without the matter and 200 with it", async () => {
+    const id = await seed({ title: "Agent own task P", assigneeAgentId: agentId, status: "in_progress" });
+    const refused = await request(agentApp()).patch(`/api/issues/${id}`).send({ assigneeAgentId: null, assigneeUserId: boardUserId });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.details?.code).toBe("clipcity_jegor_outside_world");
+    const accepted = await request(agentApp()).patch(`/api/issues/${id}`).send({
+      assigneeAgentId: null, assigneeUserId: boardUserId, description: "Materia riservata: R1\nFirma.",
+    });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+  });
+
+  it("agent: a comment mentioning the board user is 422 without the matter and 200 with it", async () => {
+    const id = await seed({ title: "Agent own task M", assigneeAgentId: agentId, status: "in_progress" });
+    const mention = `[@Jegor](user://${boardUserId})`;
+    const refused = await request(agentApp()).patch(`/api/issues/${id}`).send({ comment: `ciao ${mention}` });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.details?.code).toBe("clipcity_jegor_outside_world");
+    const accepted = await request(agentApp()).patch(`/api/issues/${id}`).send({ comment: `Materia riservata: R2\nciao ${mention}` });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+  });
 });
