@@ -226,6 +226,16 @@ async function loadAppModules() {
   ]);
 }
 
+// Chainable query stub: any builder method returns the chain, awaiting it yields [].
+function emptyQueryChain(): any {
+  const chain: any = new Proxy({}, {
+    get: (_t, prop) => prop === "then"
+      ? (res: any, rej: any) => Promise.resolve([]).then(res, rej)
+      : () => chain,
+  });
+  return chain;
+}
+
 async function createApp(transaction: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown> =
   async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any)) {
   const [{ errorHandler }, { issueRoutes }] = await loadAppModules();
@@ -244,7 +254,7 @@ async function createApp(transaction: (callback: (tx: Record<string, never>) => 
   });
   app.use("/api", issueRoutes({
     transaction,
-    select: () => ({ from: () => ({ where: async () => [] }) }),
+    select: () => emptyQueryChain(),
   } as any, {} as any));
   app.use(errorHandler);
   return app;
