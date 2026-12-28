@@ -14982,17 +14982,37 @@ export function issueRoutes(
           runToStopForReassignment.companyId === existing.companyId &&
           runToStopForReassignment.contextSnapshot?.issueId === existing.id;
         if (runToStopForReassignment && !isHumanSelfHandoff) {
-          const cancelled = await heartbeat.cancelRun(
-            runToStopForReassignment.id,
-            "Cancelled before issue reassignment",
-            {
-              errorCode: "issue_reassigned",
-              resultJson: { reassignmentStopConfirmed: true, issueMutationStopId },
-              eventMessage: "run cancelled before issue reassignment",
-              eventPayload: { issueId: existing.id },
-            },
-          );
-          if (!cancelled || cancelled.status !== "cancelled") {
+          let reassignmentStopPending = false;
+          const cancelled = await heartbeat
+            .cancelRun(
+              runToStopForReassignment.id,
+              "Cancelled before issue reassignment",
+              {
+                errorCode: "issue_reassigned",
+                resultJson: { reassignmentStopConfirmed: true, issueMutationStopId },
+                eventMessage: "run cancelled before issue reassignment",
+                eventPayload: { issueId: existing.id },
+              },
+            )
+            .catch((error: unknown) => {
+              // The Stop is already durably fenced (cancellation requested, adapter
+              // aborted) when the adapter is only slow to settle, e.g. workspace
+              // sync-back taking minutes. Do not hold the new assignee's wake
+              // behind it: reassignment releases the execution lock itself.
+              // Never for the actor's own run: its stop receipt must be confirmed.
+              const details = (error as { details?: { code?: unknown } } | null)?.details;
+              if (
+                details?.code === "adapter_stop_pending" &&
+                runToStopForReassignment.id !== actor.runId
+              ) {
+                reassignmentStopPending = true;
+                return null;
+              }
+              throw error;
+            });
+          if (reassignmentStopPending) {
+            interruptedRunId = runToStopForReassignment.id;
+          } else if (!cancelled || cancelled.status !== "cancelled") {
             throw conflict(
               "The active agent run could not be stopped before reassignment",
               {
@@ -15000,8 +15020,9 @@ export function issueRoutes(
                 runId: runToStopForReassignment.id,
               },
             );
+          } else {
+            interruptedRunId = cancelled.id;
           }
-          interruptedRunId = cancelled.id;
         }
       }
 
