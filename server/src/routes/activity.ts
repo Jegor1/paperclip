@@ -9,6 +9,7 @@ import { accessService, heartbeatService, issueService } from "../services/index
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
+import { issueHistorySnapshotService } from "../services/issue-history-snapshot.js";
 import { logActivity } from "../services/activity-log.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
@@ -126,6 +127,7 @@ export function activityRoutes(db: Db) {
   const heartbeat = heartbeatService(db);
   const issueSvc = issueService(db);
   const agentAudit = agentActionAuditService(db);
+  const issueHistory = issueHistorySnapshotService(db);
 
   async function hasAgentAuditPermission(req: import("express").Request, companyId: string) {
     if (req.actor.type !== "board") return false;
@@ -242,6 +244,27 @@ export function activityRoutes(db: Db) {
     };
     const result = await svc.list(filters);
     res.json(result);
+  });
+
+  router.get("/companies/:companyId/issues/history-snapshot", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    let allowed = false;
+    if (req.actor.type === "agent") {
+      allowed = req.actor.companyId === companyId && Boolean(req.actor.agentId)
+        && await access.hasPermission(companyId, "agent", req.actor.agentId!, "audit:view_issue_history");
+    } else if (req.actor.type === "board") {
+      allowed = await hasAgentAuditPermission(req, companyId)
+        || Boolean(req.actor.userId && await access.canUser(companyId, req.actor.userId, "audit:view_issue_history"));
+    }
+    if (!allowed) throw forbidden("Missing permission: audit:view_issue_history");
+    const parsed = z.object({
+      from: z.coerce.date(),
+      to: z.coerce.date(),
+      projectId: z.string().guid().optional(),
+    }).safeParse(req.query);
+    if (!parsed.success) throw badRequest("Invalid issue history query", parsed.error.issues);
+    res.json(await issueHistory.snapshot({ companyId, ...parsed.data }));
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
