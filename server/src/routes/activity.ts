@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { activityService, normalizeActivityLimit } from "../services/activity.js";
+import { activityService } from "../services/activity.js";
+import { historyWindowService } from "../services/history-window.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import {
   accessService,
@@ -113,9 +114,22 @@ const createActivitySchema = z.object({
 
 const companyActivityQuerySchema = z.object({
   agentId: z.preprocess((value) => (value === "" ? undefined : value), z.string().guid().optional()),
+  after: z.coerce.date().optional(),
+  before: z.coerce.date().optional(),
+  offset: z.coerce.number().int().min(0).max(10_000).optional(),
 });
 
 const agentActionAuditActorScopeSchema = z.enum(["agents", "all"]);
+
+const historyWindowQuerySchema = z.object({
+  from: z.coerce.date(),
+  to: z.coerce.date(),
+  projectId: z.string().uuid().optional(),
+  agentId: z.string().uuid().optional(),
+  routineId: z.string().uuid().optional(),
+  cursor: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
 
 const agentActionAuditQuerySchema = z.object({
   actorScope: agentActionAuditActorScopeSchema.default("agents"),
@@ -140,6 +154,7 @@ export function activityRoutes(db: Db) {
   const issueSvc = issueService(db);
   const agentAudit = agentActionAuditService(db);
   const issueHistory = issueHistorySnapshotService(db);
+  const historyWindow = historyWindowService(db);
 
   async function hasAgentAuditPermission(req: import("express").Request, companyId: string) {
     if (req.actor.type !== "board") return false;
@@ -265,10 +280,18 @@ export function activityRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyScopeReadAllowed(req, res, companyId))) return;
 
-    const parsedQuery = companyActivityQuerySchema.safeParse({ agentId: req.query.agentId });
+    const parsedQuery = companyActivityQuerySchema.safeParse({
+      agentId: req.query.agentId,
+      after: req.query.after,
+      before: req.query.before,
+      offset: req.query.offset,
+    });
     if (!parsedQuery.success) {
       throw badRequest("Invalid activity query", parsedQuery.error.issues);
     }
+
+    const { after, before, offset } = parsedQuery.data;
+    if (after && before && after >= before) throw badRequest("`after` must be before `before`");
 
     const entityType = req.query.entityType as string | undefined;
     const [readCondition, skillCondition] = await Promise.all([
@@ -281,6 +304,9 @@ export function activityRoutes(db: Db) {
       entityType,
       entityId: req.query.entityId as string | undefined,
       limit: normalizeActivityLimit(Number(req.query.limit)),
+      after,
+      before,
+      offset,
       readCondition,
       skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
@@ -314,6 +340,23 @@ export function activityRoutes(db: Db) {
     }).safeParse(req.query);
     if (!parsed.success) throw badRequest("Invalid issue history query", parsed.error.issues);
     res.json(await issueHistory.snapshot({ companyId, ...parsed.data }));
+  });
+
+  router.get("/companies/:companyId/history-window", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!(await assertCompanyScopeReadAllowed(req, res, companyId))) return;
+    const parsed = historyWindowQuerySchema.safeParse(req.query);
+    if (!parsed.success) throw badRequest("Invalid history window query", parsed.error.issues);
+    const { from, to } = parsed.data;
+    if (from >= to || to.getTime() - from.getTime() > 14 * 24 * 60 * 60 * 1000) {
+      throw badRequest("`from` must precede `to` by no more than 14 days");
+    }
+    res.json(await historyWindow.read({
+      companyId,
+      ...parsed.data,
+      issueReadCondition: await issueReadSqlCondition(db, req.actor),
+    }));
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
