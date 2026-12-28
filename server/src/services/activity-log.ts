@@ -198,7 +198,26 @@ export async function persistActivity(db: Db, input: LogActivityInput) {
     details: redactedDetails,
   };
   const pluginEventType = eventTypeForActivityAction(input.action);
-  const pluginEvent: PluginEvent | null = pluginEventType
+  const verificationApproved = input.action === "issue.verification_change_approved";
+  const pluginEvent: PluginEvent | null = verificationApproved
+    ? {
+        eventId: randomUUID(),
+        eventType: "activity.logged",
+        occurredAt: new Date().toISOString(),
+        actorId: input.actorId,
+        actorType: input.actorType,
+        entityId: input.entityId,
+        entityType: input.entityType,
+        companyId: input.companyId,
+        payload: {
+          action: input.action,
+          activityId: activity?.id ?? null,
+          entityId: input.entityId,
+          issueIdentifier: (redactedDetails as Record<string, unknown> | null)?.issueIdentifier ?? null,
+          details: redactedDetails,
+        },
+      }
+    : pluginEventType
     ? {
         eventId: randomUUID(),
         eventType: pluginEventType,
