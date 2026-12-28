@@ -19,7 +19,6 @@ type HistoryRow = {
   identifier: string | null;
   project_id: string | null;
   assignee_agent_id: string | null;
-  created_at: Date;
   status_at_from: string | null;
   status_at_to: string;
 };
@@ -67,7 +66,6 @@ export function historyWindowService(db: Db) {
       const result = await db.execute(sql`
         select ${issues.id} as id, ${issues.identifier} as identifier,
           ${issues.projectId} as project_id, ${issues.assigneeAgentId} as assignee_agent_id,
-          ${issues.createdAt} as created_at,
           case when ${issues.createdAt} < ${fromIso}::timestamptz
             then coalesce(edge_from.previous_status, ${issues.status}) else null end as status_at_from,
           coalesce(edge_to.previous_status, ${issues.status}) as status_at_to
@@ -299,7 +297,6 @@ export function historyWindowService(db: Db) {
           identifier: row.identifier,
           projectId: row.project_id,
           assigneeAgentId: row.assignee_agent_id,
-          createdAt: new Date(row.created_at).toISOString(),
           statusAtFrom: row.status_at_from,
           statusAtFromAt: fromIso,
           statusAtTo: row.status_at_to,
@@ -312,6 +309,7 @@ export function historyWindowService(db: Db) {
         heartbeatAtFrom,
         triggerChanges,
         triggersAtFrom,
+        matchedRoutineIds: routineIds,
         routineRuns: routineHistory.map((run) => ({
           id: run.id, routineId: run.routineId, triggerId: run.triggerId,
           source: run.source, at: run.at.toISOString(),
