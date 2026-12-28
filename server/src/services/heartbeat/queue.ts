@@ -378,6 +378,13 @@ function readNonEmptyString(value: unknown): string | null {
 /** Queue admission and dispatch share the service lifecycle callbacks and execution ownership. */
 const GLOBAL_QUEUE_STARVATION_MS = 15 * 60_000;
 const GLOBAL_PROMOTION_MAX_ROUNDS = 128;
+// AGE-10829/AGE-10833: every deferred claim exit records why the run is still
+// queued (throttled per reason), and a queued run older than the age limit is
+// cancelled with that reason instead of silently blocking the global queue.
+const CLAIM_DEFERRAL_KEY = "claimDeferral";
+const CLAIM_DEFERRAL_REFRESH_MS = 10 * 60_000;
+const QUEUED_RUN_AGE_LIMIT_MS = 2 * 60 * 60 * 1000;
+const QUEUED_RUN_AGE_LIMIT_ERROR_CODE = "queued_run_age_limit";
 
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
   const globalPromotion: { inFlight: Promise<void> | null; requested: boolean } = { inFlight: null, requested: false };
@@ -761,6 +768,36 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return Number(count ?? 0);
   }
 
+  // AGE-10829/AGE-10833: record why claimQueuedRun deferred this run, so no
+  // queued run is ever parked without a written reason. The stamp merges into
+  // runnerProfileJson, applies only while the run is still queued, and is
+  // throttled per reason so repeated resume passes do not rewrite it.
+  async function stampQueuedRunClaimDeferral(
+    run: typeof heartbeatRuns.$inferSelect,
+    reason: string,
+  ) {
+    const now = new Date();
+    const patch = JSON.stringify({
+      [CLAIM_DEFERRAL_KEY]: { version: 1, reason, at: now.toISOString() },
+    });
+    const recorded = sql`jsonb_extract_path(coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb), ${CLAIM_DEFERRAL_KEY})`;
+    await db
+      .update(heartbeatRuns)
+      .set({
+        runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${patch}::jsonb`,
+        updatedAt: now,
+      })
+      .where(and(
+        eq(heartbeatRuns.id, run.id),
+        eq(heartbeatRuns.status, "queued"),
+        or(
+          isNull(recorded),
+          ne(sql`${recorded} ->> 'reason'`, reason),
+          lt(sql`(${recorded} ->> 'at')::timestamptz`, new Date(now.getTime() - CLAIM_DEFERRAL_REFRESH_MS)),
+        ),
+      ));
+  }
+
   async function withChatControlRecoveryGate(
     run: typeof heartbeatRuns.$inferSelect,
     stage: "claim" | "dispatch",
@@ -808,6 +845,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
     }
     let terminal: typeof heartbeatRuns.$inferSelect | null = null;
+    // AGE-10829/AGE-10833: null returns at the claim stage are allowed only for
+    // lock contention; the reason is recorded on the run so the deferral is
+    // never silent (AGE-10833 point 2).
+    let gateDeferReason: string | null = null;
     try {
       const attempt = () => db.transaction(async (tx) => {
         terminal = null;
@@ -822,7 +863,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           )
           .for("update", { noWait: true })
           .limit(1);
-        if (!issue) return null;
+        if (!issue) {
+          gateDeferReason = "issue_execution_lock_contended";
+          return null;
+        }
         if (run.wakeupRequestId)
           await tx
             .select({ id: agentWakeupRequests.id })
@@ -903,7 +947,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(eq(heartbeatRuns.id, current.id));
           return onClear(tx as unknown as Db);
         }
-        if (proof.kind === "unresolved" && stage === "claim") return null;
+        if (proof.kind === "unresolved" && stage === "claim") {
+          // AGE-10829/AGE-10833 (Jegor #150): a genuinely unresolved proof
+          // (cycles, missing runs) defers at the claim stage, but never
+          // silently: record the reason on the run so it is visible and the
+          // age-limit sweep can settle it if it parks here past two hours.
+          gateDeferReason = "chat_control_recovery_proof_unresolved";
+          return null;
+        }
         const now = new Date();
         const stopped = proof.kind === "stopped";
         const code = stopped
@@ -986,6 +1037,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const result = stage === "dispatch"
         ? await retryChatControlAdmission(attempt)
         : await attempt();
+      if (stage === "claim" && result === null && !terminal && gateDeferReason) {
+        await stampQueuedRunClaimDeferral(run, gateDeferReason).catch((err) => {
+          logger.warn({ err, runId: run.id }, "failed to record claim deferral");
+        });
+      }
       if (terminal) {
         const settled = terminal as typeof heartbeatRuns.$inferSelect;
         publishLiveEvent({
@@ -1011,6 +1067,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // this attempt distinctly; it must not become a successful close.
         throw new ChatControlRecoveryUnresolvedError();
       }
+      // AGE-10829/AGE-10833: lock contention is the only sanctioned silent
+      // deferral at the claim stage; record the reason on the run.
+      gateDeferReason = "chat_wait_authorization_contention";
       return null;
     }
   }
@@ -1051,13 +1110,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (cancelled) await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: new Date(), error: cancelled.error });
         return null;
       }
-      if (!(await instanceSettings.getExperimental()).enableCases) return null;
+      if (!(await instanceSettings.getExperimental()).enableCases) {
+        // AGE-10829/AGE-10833: deferred exits record their reason on the run.
+        await stampQueuedRunClaimDeferral(run, "case_handoff_feature_disabled");
+        return null;
+      }
     }
     const caseIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
     if (caseIssueId) {
       const [pending] = await db.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, run.companyId), eq(caseHandoffs.issueId, caseIssueId),
         inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))).limit(1);
-      if (pending && (pending.wakeupRequestId !== run.wakeupRequestId || pending.state === "awaiting_release")) return null;
+      if (pending && (pending.wakeupRequestId !== run.wakeupRequestId || pending.state === "awaiting_release")) {
+        await stampQueuedRunClaimDeferral(run, "case_handoff_pending_release");
+        return null;
+      }
     }
     // Claim is the first execution boundary. startedAt survives same-run
     // retries; restart recovery may also enter executeRun already running.
@@ -1093,19 +1159,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
     // Keep accepted work in the durable queue until setup completes.
-    if (isAgentAwaitingSetup(agent)) return null;
+    if (isAgentAwaitingSetup(agent)) {
+      await stampQueuedRunClaimDeferral(run, "agent_awaiting_setup");
+      return null;
+    }
     const invokability = companyAgents
       ? evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents)
       : await getAgentInvokability(agent);
     if (!invokability.invokable) {
-      if (caseHandoffReceipt) return null;
+      if (caseHandoffReceipt) {
+        await stampQueuedRunClaimDeferral(run, "agent_not_invokable_case_handoff");
+        return null;
+      }
       await cancelRunInternal(
         run.id,
         `Cancelled because the agent is not invokable: ${invokability.reason}`,
       );
       return null;
     }
-    if (!run.startedAt && !await canStartNewExternalBotWork(agent)) return null;
+    if (!run.startedAt && !await canStartNewExternalBotWork(agent)) {
+      await stampQueuedRunClaimDeferral(run, "external_bot_work_capacity");
+      return null;
+    }
 
     const context = parseObject(run.contextSnapshot);
     const budgetBlock = await budgets.getInvocationBlock(
@@ -1117,7 +1192,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       },
     );
     if (budgetBlock) {
-      if (caseHandoffReceipt) return null;
+      if (caseHandoffReceipt) {
+        await stampQueuedRunClaimDeferral(run, "invocation_budget_block");
+        return null;
+      }
       await cancelRunInternal(run.id, budgetBlock.reason);
       return null;
     }
@@ -1153,7 +1231,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         ))
         .limit(1);
-      if (settlingOwner) return null;
+      if (settlingOwner) {
+        await stampQueuedRunClaimDeferral(run, "predecessor_run_settling");
+        return null;
+      }
     }
     if (issueId) {
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(
@@ -1349,7 +1430,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         issueId,
         stage: "claim",
       });
-    const queuedCommentClaim =
+    const queuedCommentClaim:
+      | { kind: "claimed"; run: typeof heartbeatRuns.$inferSelect }
+      | { kind: "cancelled"; run: typeof heartbeatRuns.$inferSelect }
+      | { kind: "stale"; run: null; deferReason?: string }
+      | null =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db
             .transaction(async (tx) => {
@@ -1358,7 +1443,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // claimed wake and return an explicit conflict; if discard wins,
               // this claim observes the cancelled queue and does no work.
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
-              if (issueClaim.blocked) return { kind: "stale" as const, run: null };
+              if (issueClaim.blocked)
+                return { kind: "stale" as const, run: null, deferReason: "issue_execution_claim_blocked" };
               const wake = await tx
                 .select()
                 .from(agentWakeupRequests)
@@ -1399,7 +1485,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (lockedRun.invocationSource === "automation") {
                 const admission = readChatControlRecoveryAdmission(lockedRun);
                 if (admission === "invalid")
-                  return { kind: "stale" as const, run: null };
+                  return { kind: "stale" as const, run: null, deferReason: "chat_control_recovery_admission_invalid" };
                 const proof = await readChatControlRecoveryStop(
                   tx as unknown as Db,
                   {
@@ -1411,7 +1497,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   true,
                 );
                 if (proof.kind === "unresolved")
-                  return { kind: "stale" as const, run: null };
+                  return { kind: "stale" as const, run: null, deferReason: "chat_control_recovery_proof_unresolved" };
                 if (proof.kind === "stopped") {
                   const error =
                     "Automatic continuation stopped by the committed chat conversation close. Send a fresh request in chat or on the Board.";
@@ -1499,7 +1585,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // live-comment discard gate below.
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, () => assertNoExternalOverlap(tx, run.companyId, run.agentId));
                 if (!(await acquireGlobalRunAdmission(tx as unknown as Db)).admitted)
-                  return { kind: "stale" as const, run: null };
+                  return { kind: "stale" as const, run: null, deferReason: "global_run_admission_busy" };
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 const [claimedRun] = await tx
                   .update(heartbeatRuns)
@@ -1597,7 +1683,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // Admit before the wake is marked claimed: a refusal leaves both
               // the wake and the run queued for the next promotion.
               if (!(await acquireGlobalRunAdmission(tx as unknown as Db)).admitted)
-                return { kind: "stale" as const, run: null };
+                return { kind: "stale" as const, run: null, deferReason: "global_run_admission_busy" };
               await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
               await tx
                 .update(agentWakeupRequests)
@@ -1639,10 +1725,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             })
             .catch((error) => {
               if (isExternalChatWaitAuthorizationContention(error))
-                return { kind: "stale" as const, run: null };
+                return { kind: "stale" as const, run: null, deferReason: "chat_wait_authorization_contention" };
               throw error;
             })
         : null;
+    // AGE-10829/AGE-10833: a deferred claim always writes its reason on the
+    // run (outside the transaction, to avoid holding the row locks).
+    if (queuedCommentClaim?.kind === "stale" && queuedCommentClaim.deferReason) {
+      await stampQueuedRunClaimDeferral(run, queuedCommentClaim.deferReason).catch((err) => {
+        logger.warn({ err, runId: run.id }, "failed to record claim deferral");
+      });
+    }
     if (queuedCommentClaim?.kind === "cancelled") {
       await appendRunEvent(queuedCommentClaim.run, {
         eventType: "lifecycle",
@@ -1677,6 +1770,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       void emitAgentTaskRun(db, queuedCommentClaim.run);
       return null;
     }
+    // AGE-10829/AGE-10833: reason recorded when the claim callback declines
+    // without changing the run state (contention or busy admission).
+    let claimDeferReason: string | null = null;
     const claimed = queuedCommentClaim
       ? queuedCommentClaim.run
       : await withChatControlRecoveryGate(run, "claim", async (tx) => {
@@ -1691,7 +1787,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (nativeReviewContext) {
             if (run.scheduledRetryReason === "native_provider_overloaded") {
               const predecessor = await lockIssueExecutionClaim(tx);
-              if (predecessor.blocked) return null;
+              if (predecessor.blocked) {
+                claimDeferReason = "native_review_predecessor_blocked";
+                return null;
+              }
             }
             return claimQueuedNativeReviewRun(tx, {
               run, claimedAt, claimValues,
@@ -1700,7 +1799,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           return tx.transaction(async (claimTx) => {
             const issueClaim = await lockIssueExecutionClaim(claimTx as unknown as Db);
-            if (issueClaim.blocked) return null;
+            if (issueClaim.blocked) {
+              claimDeferReason = "issue_execution_claim_blocked";
+              return null;
+            }
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
             )).for("update");
@@ -1709,7 +1811,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, () => assertNoExternalOverlap(claimTx, run.companyId, run.agentId));
-            if (!(await acquireGlobalRunAdmission(claimTx as unknown as Db)).admitted) return null;
+            if (!(await acquireGlobalRunAdmission(claimTx as unknown as Db)).admitted) {
+              claimDeferReason = "global_run_admission_busy";
+              return null;
+            }
             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
@@ -1718,7 +1823,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return claimedRun;
           });
         });
-    if (!claimed) return null;
+    if (!claimed) {
+      // AGE-10829/AGE-10833: a declined claim records its reason on the run.
+      if (claimDeferReason)
+        await stampQueuedRunClaimDeferral(run, claimDeferReason).catch((err) => {
+          logger.warn({ err, runId: run.id }, "failed to record claim deferral");
+        });
+      return null;
+    }
 
     publishLiveEvent({
       companyId: claimed.companyId,
@@ -1920,6 +2032,101 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return cancelled;
   }
 
+  // AGE-10829/AGE-10833 (point 3): continuous in-server check. A queued run
+  // older than the age limit never starts silently: cancel it with the last
+  // recorded deferral reason so the global queue cannot be blocked by a
+  // zombie continuation.
+  async function cancelQueuedRunForAgeLimit(
+    run: typeof heartbeatRuns.$inferSelect,
+    reason: string,
+  ) {
+    const now = new Date();
+    const cancelled = await setRunStatus(run.id, "cancelled", {
+      finishedAt: now,
+      error: reason,
+      errorCode: QUEUED_RUN_AGE_LIMIT_ERROR_CODE,
+      resultJson: {
+        ...parseObject(run.resultJson),
+        stopReason: QUEUED_RUN_AGE_LIMIT_ERROR_CODE,
+        effectiveTimeoutSec: 0,
+        timeoutConfigured: false,
+        timeoutSource: "queued_run_age_limit",
+        timeoutFired: false,
+      },
+    });
+    if (!cancelled) return null;
+    await setWakeupStatus(run.wakeupRequestId, "skipped", {
+      finishedAt: now,
+      error: reason,
+    });
+    const cancelledIssueId = readNonEmptyString(
+      parseObject(run.contextSnapshot).issueId,
+    );
+    if (cancelledIssueId) {
+      await db.transaction(async tx => {
+        await tx
+          .update(issues)
+          .set({
+            executionRunId: null,
+            executionAgentNameKey: null,
+            executionLockedAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(issues.companyId, run.companyId),
+              eq(issues.id, cancelledIssueId),
+              eq(issues.executionRunId, run.id),
+            ),
+          );
+      });
+    }
+    await appendRunEvent(cancelled, {
+      eventType: "lifecycle",
+      stream: "system",
+      level: "warn",
+      message: reason,
+      payload: {
+        errorCode: QUEUED_RUN_AGE_LIMIT_ERROR_CODE,
+      },
+    });
+    return cancelled;
+  }
+
+  // Cancels at most 50 overdue queued runs per pass; resumeQueuedRuns runs on
+  // every scheduler tick, so the backlog drains steadily.
+  async function sweepOverdueQueuedRuns() {
+    const cutoff = new Date(Date.now() - QUEUED_RUN_AGE_LIMIT_MS);
+    const overdue = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.status, "queued"),
+        lt(heartbeatRuns.createdAt, cutoff),
+      ))
+      .orderBy(asc(heartbeatRuns.createdAt))
+      .limit(50);
+    let cancelled = 0;
+    for (const run of overdue) {
+      const deferral = parseObject(
+        parseObject(run.runnerProfileJson)[CLAIM_DEFERRAL_KEY],
+      );
+      const recorded = readNonEmptyString(deferral.reason);
+      const reason = recorded
+        ? `Cancelled because the run stayed queued past the age limit; last recorded deferral: ${recorded}`
+        : "Cancelled because the run stayed queued past the age limit without a recorded deferral reason";
+      const result = await cancelQueuedRunForAgeLimit(run, reason);
+      if (result) {
+        cancelled += 1;
+        logger.info(
+          { runId: run.id, agentId: run.agentId, reason },
+          "cancelled overdue queued run",
+        );
+      }
+    }
+    return cancelled;
+  }
+
   const strandedQueueVisits = new Map<string, number>();
 
   async function resumeQueuedRuns() {
@@ -2048,6 +2255,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
 
     await resumeQueuedRunsAfterDrain();
+    // AGE-10829/AGE-10833 (point 3): continuous check — no queued run older
+    // than the age limit stays parked without a recorded reason.
+    await sweepOverdueQueuedRuns().catch((err) => {
+      logger.warn({ err }, "failed to sweep overdue queued runs");
+    });
   }
 
   // Release admission promptly without first scanning unrelated recovery work.
@@ -5376,6 +5588,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     releaseRunClaimedJustBeforeSuppression,
     claimQueuedRun,
     withChatControlRecoveryGate,
+    sweepOverdueQueuedRuns,
     trackWakeup,
     resumeQueuedRuns,
     resumeQueuedRunsAfterDrain,
