@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import express from "express";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
@@ -18,7 +21,9 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { parseVerifica } from "../services/issue-verification.js";
 import { issueService } from "../services/issues.js";
-import { createSqlVerificaWriter, setVerificaWriter, type VerificaWriter } from "../services/verifica-store.js";
+import { configureVerificaWriterFromEnv, setVerificaWriter, type VerificaWriter } from "../services/verifica-store.js";
+import { createSqlVerificaWriter } from "../services/verifica-sql-writer.js";
+import { createVerificaSocketServer } from "../services/verifica-socket.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -268,6 +273,29 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     expect(parseVerifica(await storedDescription(issue.id)).text).toBe(nuova);
     const revisioni = await db.execute(sql`select count(*)::int as n from verifica.revisioni where issue_id = ${issue.id} and campo = 'verifica'`);
     expect(revisioni[0]).toMatchObject({ n: 2 });
+  });
+
+  it("una decisione Verifica attraversa il socket Unix e aggiorna la tabella", async () => {
+    const { issue, board } = await seed();
+    const dir = mkdtempSync(join(tmpdir(), "verifica-socket-"));
+    const socket = join(dir, "crea-task.sock");
+    const daemon = createVerificaSocketServer(realWriter);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        daemon.once("error", reject);
+        daemon.listen(socket, resolve);
+      });
+      configureVerificaWriterFromEnv({ PAPERCLIP_CREA_TASK_SOCKET: socket });
+      const nuova = "- versione.php risponde 0.4.9 per macOS e Windows";
+      const { decisa, approvalStatus } = await approvalFlow(board, issue.id, nuova);
+      expect(decisa.status, JSON.stringify(decisa.body)).toBe(200);
+      expect(approvalStatus).toBe("approved");
+      expect((await storedRows(issue.id))[0]).toMatchObject({ testo: nuova, origine: "modifica-approvata" });
+    } finally {
+      setVerificaWriter(realWriter);
+      await new Promise<void>((resolve) => daemon.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   function failingWriter(overrides: Partial<VerificaWriter>): VerificaWriter {
