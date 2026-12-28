@@ -7240,6 +7240,23 @@ export function issueRoutes(
       return true;
     }
     if (activeRecoveryAction.ownerAgentId === actorAgentId) return true;
+    if (activeRecoveryAction.returnOwnerAgentId === actorAgentId) return true;
+    // AGE-11253: a board-parked repair must not freeze the task for the people who run it
+    // (return owner's managers, the unblocker agent): nobody on the board reads it.
+    if (activeRecoveryAction.ownerType === "board") {
+      if (
+        activeRecoveryAction.returnOwnerAgentId &&
+        (await hasActiveCheckoutManagementOverride(
+          actorAgentId,
+          issue.companyId,
+          activeRecoveryAction.returnOwnerAgentId,
+        ))
+      ) {
+        return true;
+      }
+      const actorAgent = await agentsSvc.getById(actorAgentId);
+      if (actorAgent?.companyId === issue.companyId && actorAgent.name === "Sbloccatore") return true;
+    }
     if (input.source === "issue_update" && issue.assigneeUserId == null &&
         input.reassignmentTargetAgentId && input.reassignmentTargetAgentId !== issue.assigneeAgentId) {
       const decision = await access.decide({ actor: req.actor, action: "tasks:break_delegation_cycle",
@@ -14455,6 +14472,8 @@ export function issueRoutes(
               existing.id,
             )
           : null;
+      // AGE-11253: recovery authority already vetted a status release of a board-parked repair.
+      let boardRecoveryReleaseAuthorized = false;
       if (recoveryRelevantSourceMutationRequested) {
         const delegatedReassignmentTarget = normalizedAssigneeAgentId !== undefined &&
           req.body.status === undefined && req.body.assigneeUserId === undefined &&
@@ -14467,6 +14486,14 @@ export function issueRoutes(
           activeRecoveryActionBeforeUpdate,
           { source: "issue_update", reassignmentTargetAgentId: delegatedReassignmentTarget },
         );
+        boardRecoveryReleaseAuthorized =
+          activeRecoveryActionBeforeUpdate?.ownerType === "board" &&
+          (activeRecoveryActionBeforeUpdate.kind === "deliberate_wait_without_target" ||
+            activeRecoveryActionBeforeUpdate.kind === "stranded_assigned_issue") &&
+          normalizedAssigneeAgentId === undefined &&
+          req.body.assigneeUserId === undefined &&
+          (req.body.status === "todo" || req.body.status === "in_review" ||
+            (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0));
         const recoveryRestrictedSourceMutationRequested =
           activeRecoveryActionBeforeUpdate != null &&
           (updateFields.status === "done" ||
@@ -14496,6 +14523,7 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
+        !boardRecoveryReleaseAuthorized &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing))
       ) {
         return;

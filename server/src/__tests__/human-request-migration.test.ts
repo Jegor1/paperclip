@@ -30,7 +30,7 @@ import {
 describe("classifyHistoricalHumanRequest", () => {
   const item = (description: string, title = "Da approvare · Progetto · cosa") => ({ title, description });
 
-  it("converts a single R1–R8 matter with lawful content", () => {
+  it("converts a single R1–R9 matter with lawful content", () => {
     expect(classifyHistoricalHumanRequest(item("Materia riservata: R2\n\nPosso cancellare il bucket vecchio?")))
       .toMatchObject({ decision: "convert", matter: "R2" });
   });
@@ -48,7 +48,7 @@ describe("classifyHistoricalHumanRequest", () => {
   it("marks conflicting or unknown cases as uncertain for the CTO", () => {
     for (const description of [
       "Materia riservata: R2\n\nMateria riservata: R4\n\nDue cose",
-      "Materia riservata: R9\n\nProposta",
+      "Materia riservata: R10\n\nProposta",
       "Impegno di Jegor\n\nChiamare il commercialista",
       "Materia riservata: R2\n\nEsegui il comando sul terminale per cancellare",
     ]) {
@@ -137,10 +137,10 @@ describePostgres("human request migration (AGE-8350)", () => {
     const w7 = await issue({ title: "Scelta", status: "blocked", assigneeAgentId: coder });
     const h7 = await issue({ title: "Libreria", description: "Quale libreria preferisci?", assigneeUserId: jegor });
     await block(h7.id, w7.id);
-    // Uncertain: R9 → CTO. Chain of two: agent ← agent ← human.
+    // Uncertain: R10 → CTO. Chain of two: agent ← agent ← human.
     const w8 = await issue({ title: "Mid", status: "blocked", assigneeAgentId: coder });
     const w9 = await issue({ title: "Top", status: "blocked", assigneeAgentId: coder2 });
-    const h8 = await issue({ title: "Proposta", description: "Materia riservata: R9\n\nNuova regola", assigneeUserId: jegor });
+    const h8 = await issue({ title: "Proposta", description: "Materia riservata: R10\n\nNuova regola", assigneeUserId: jegor });
     await block(h8.id, w8.id); await block(w8.id, w9.id);
     // Jegor's own task blocking nobody: untouched.
     const h10 = await issue({ title: "Nota personale", description: "Leggere report", assigneeUserId: jegor });
