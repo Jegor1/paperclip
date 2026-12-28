@@ -8,7 +8,7 @@ const base: LegacyContinuationInput = {
   issue: { id: "issue", companyId: "company", status: "in_progress", assigneeAgentId: "agent" },
   agent: { id: "agent", companyId: "company", status: "idle" },
   episode: { id: "source", attempt: 2, maxAttempts: 2 },
-  gates: { stopped: false, paused: false, budgetBlocked: false, pendingWait: false, activeExecution: false, ownedLifecycle: false, conversation: false, agentInvokable: true },
+  gates: { stopped: false, paused: false, budgetBlocked: false, pendingWait: false, activeExecution: false, ownedLifecycle: false, conversation: false, agentInvokable: true, wakeOnDemandEnabled: true },
 };
 const noise = [
   { label: "silent", context: {} },

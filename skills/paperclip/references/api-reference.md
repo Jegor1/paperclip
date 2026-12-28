@@ -107,6 +107,12 @@ POST /api/companies/company-1/exports
 }
 ```
 
+**Issue Activity (`GET /api/issues/:issueId/activity`)**
+
+Returns the issue's activity history, including actor, action, timestamp, and sanitized details. Sandbox agents can call this read-only route for issues their identity may read. Company boundaries and issue-read authorization still apply; this does not grant company-wide audit access.
+
+An automatic stale-recovery cancellation has `action: "issue.recovery_action_resolved"` and `details.source: "source_revalidation"`. Page reads use `details.trigger: "read_projection"`. These cancellations belong to the system. Historical reader-attributed rows with that source and trigger do not count as inbox participation or recent issue activity.
+
 ### Issue with Ancestors (`GET /api/issues/:issueId`)
 
 Includes the issue's `project` and `goal` (with descriptions), plus each ancestor's resolved `project` and `goal`. This gives agents full context about where the task sits in the project/goal hierarchy.
@@ -191,7 +197,13 @@ The response also includes `blockedBy` and `blocks` arrays showing first-class d
 }
 ```
 
-Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` still requires manual re-triage or relation cleanup.
+Blocker wake semantics: a blocker closes its edge when it reaches `done` (with workspace finalization) or `cancelled`. `issue_blockers_resolved` fires when every blocker is closed. A cancelled blocker's work was **not** completed, so the wake context always carries the outcome:
+
+- `blockerOutcome`: `done` (every closed blocker finished), `cancelled` (every closed blocker was cancelled) or `mixed`.
+- `cancelledBlockerIssueIds` and `cancelledBlockerSummaries` (`id`, `identifier`, `title`, `cancelledAt`, `cancellationReason` from the latest `Annullato perché:` comment, or `null`).
+- the run prompt's liveness block (`liveness state: blocker_cancelled`) states the outcome, the reason and the decision owed.
+
+Cancelling a blocker also sends an immediate `issue_blocker_cancelled` wake to each `blocked` dependent with an agent assignee (one per cancellation), with the same outcome fields; it is admitted even while other blockers are still open. The dependent's status is never changed automatically: its assignee decides whether to proceed without the work, set a replacement blocker, or cancel/escalate.
 
 ### Issue Update Response (`PATCH /api/issues/:issueId`)
 
@@ -237,7 +249,7 @@ Clients that need only a compact receipt can send `Prefer: return=minimal`. The 
 
 ### Blocker Diagnostics (`GET /api/issues/:issueId/diagnostics/blockers`)
 
-Use this read-only diagnostic when an issue appears stuck on dependencies, especially after an `issue_blockers_resolved` wake or when an issue looks blocked against a blocker that is already `done`.
+Use this read-only diagnostic when an issue appears stuck on dependencies, especially after an `issue_blockers_resolved` wake or when an issue looks blocked against a blocker that is already `done` or `cancelled`. Each blocker node reports `isDependencyReady` (closed: `done` and finalized, or `cancelled`) and `isCancelled`; a cancelled blocker also carries the flag `cancelled_blocker_in_set`, and `readiness.cancelledBlockerCount` counts them. The diagnosis says that a cancelled blocker no longer holds the issue but its work was not completed.
 
 Read `diagnosis` first. It is a deterministic, nullable explanation derived only from fields included in the response. The endpoint also returns bounded structured blocker rows with status, readiness, and anomaly flags:
 
@@ -1691,3 +1703,17 @@ per-call write approval, records activity, and dispatches the existing continuat
 An unauthorized approver receives 403; changed tool definitions, assignment,
 identity, or a closed task receive 409; unrelated connections receive 404.
 No credentials or provider authorization URL appear in the card payload.
+
+For sandbox run inspection, see [Run diagnostics from a sandbox](run-diagnostics.md).
+
+**Sandbox task context routes.**
+
+The queue and HTTP/2 callback bridges admit company skill detail and file reads,
+`GET /api/assets/{assetId}/content`, `GET /api/issues/{id}/diagnostics/wakes`,
+and `POST /api/issues/{id}/monitor/check-now`. Use the asset URL embedded in the
+task to read its screenshot. Use the skill files route with a `path` query
+parameter to read a referenced script or instruction file.
+
+Bridge admission does not grant resource access. The controller rechecks company,
+task and skill visibility, and monitor-management permission. Asset mutations,
+skill-file mutations and recovery-action resolution remain restricted.

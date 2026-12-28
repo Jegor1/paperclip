@@ -30,6 +30,17 @@ type DispositionRepairIssue = Pick<
   | "monitorNextCheckAt"
 >;
 
+export const dispositionRepairIssueFields = {
+  id: issues.id,
+  companyId: issues.companyId,
+  status: issues.status,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  executionPolicy: issues.executionPolicy,
+  executionState: issues.executionState,
+  monitorNextCheckAt: issues.monitorNextCheckAt,
+};
+
 export type DispositionRepairSourceState = {
   fingerprint: string;
   dependencyIssueIds: string[];
@@ -86,10 +97,9 @@ export async function collectDispositionRepairSourceState(
   const issue = input.issue;
   const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes] =
     await Promise.all([
-      // Use the same readiness rule as wake admission: only a done (and
-      // finalized) blocker releases the dependent. A cancelled blocker keeps
-      // admission closed, so recovery must see it as a durable wait too —
-      // otherwise it schedules a repair that admission rejects, every pass.
+      // Use the same readiness rule as wake admission: open blockers and done
+      // blockers awaiting workspace finalization remain durable waits.
+      // Cancelled blockers are terminal and do not hold the dependency open.
       listIssueDependencyReadinessMap(db, issue.companyId, [issue.id]).then(async (readiness) => {
         const unresolved = readiness.get(issue.id)?.unresolvedBlockerIssueIds ?? [];
         if (unresolved.length === 0) return [];

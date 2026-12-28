@@ -24,7 +24,6 @@ import { registerApprovalCommands } from "./commands/client/approval.js";
 import { registerActivityCommands } from "./commands/client/activity.js";
 import { registerDashboardCommands } from "./commands/client/dashboard.js";
 import { registerRoutineCommands } from "./commands/routines.js";
-import { registerPipelineCommands } from "./commands/pipelines.js";
 import { registerFeedbackCommands } from "./commands/client/feedback.js";
 import { registerSecretCommands } from "./commands/client/secrets.js";
 import { registerSkillsCommands } from "./commands/client/skills.js";
@@ -80,6 +79,7 @@ program
   .option("--ref <ref>", "Install a GitHub branch, tag, or commit SHA")
   .option("--repo <owner/name>", "Override the GitHub repository used with --ref")
   .option("-y, --yes", "Consent to git-ref code execution and supported shell PATH updates without prompting")
+  .option("--allow-older", "Allow a git ref that does not contain the installed commit (deliberate rollback only)")
   .action(installCommand);
 
 program
@@ -100,6 +100,7 @@ program
   .option("--json", "Print machine-readable output")
   .option("-y, --yes", "Confirm an explicit downgrade")
   .option("--no-backup", "Skip the pre-update database backup")
+  .option("--allow-older", "Allow a git update that does not contain the installed commit (deliberate rollback only)")
   .action(updateCommand);
 
 program.hook("preAction", async (_thisCommand, actionCommand) => {
@@ -258,7 +259,6 @@ registerManagedAgentCommands(program);
 registerAssetCommands(program);
 registerSkillCommands(program);
 registerRoutineCommands(program);
-registerPipelineCommands(program);
 registerFeedbackCommands(program);
 registerSecretCommands(program);
 registerSkillsCommands(program);

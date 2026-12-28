@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   createDb,
@@ -19,6 +20,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { activityService } from "../services/activity.ts";
+import { runModelSnapshot } from "../services/heartbeat/run-model-snapshot.ts";
 import { issueReadSqlCondition } from "../services/authorization.ts";
 import { issueService } from "../services/issues.ts";
 import { documentService } from "../services/documents.ts";
@@ -68,12 +70,41 @@ describeEmbeddedPostgres("activity service", () => {
     await db.delete(documents);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
     await db.delete(companies);
   });
 
   afterAll(async () => {
     await tempDb?.cleanup();
+  });
+
+  it("keeps distinct override and fallback models after the same agent is reconfigured", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Historical models", issuePrefix: `H${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Builder", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-original" } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Historical model task", status: "in_progress", priority: "medium", assigneeAgentId: agentId });
+    const common = { adapterType: "paperclip_runner", agentRole: "engineer", executionState: null, context: {} };
+    await db.insert(heartbeatRuns).values([
+      {
+        id: randomUUID(), companyId, agentId, issueId, scopeKind: "issue", status: "succeeded",
+        createdAt: new Date("2026-12-04T10:00:00Z"),
+        ...runModelSnapshot({ ...common, config: { provider: "codex", model: "gpt-override" }, nativeProvider: { kind: "codex", model: "gpt-override" } }),
+      },
+      {
+        id: randomUUID(), companyId, agentId, issueId, scopeKind: "issue", status: "succeeded",
+        createdAt: new Date("2026-12-04T11:00:00Z"),
+        ...runModelSnapshot({ ...common, config: { provider: "codex", model: "gpt-requested" }, nativeProvider: { kind: "codex", model: "gpt-compatible" } }),
+      },
+    ]);
+    await db.update(agents).set({ adapterType: "claude_local", adapterConfig: { model: "claude-later" } }).where(eq(agents.id, agentId));
+    const runs = await activityService(db).runsForIssue(companyId, issueId);
+    expect(runs.map(({ adapterType, provider, model, taskPhase }) => ({ adapterType, provider, model, taskPhase }))).toEqual([
+      { adapterType: "paperclip_runner", provider: "openai", model: "gpt-compatible", taskPhase: "development" },
+      { adapterType: "paperclip_runner", provider: "openai", model: "gpt-override", taskPhase: "development" },
+    ]);
   });
 
   it.each(["standard", "planning", "ask"] as const)("LCA-05 persists explicit %s mode across wording edits and uses it in ledger backfill", async (workMode) => {
@@ -204,6 +235,7 @@ describeEmbeddedPostgres("activity service", () => {
     const agentId = randomUUID();
     const issueId = randomUUID();
     const runId = randomUUID();
+    const wakeupRequestId = randomUUID();
 
     await db.insert(companies).values({
       id: companyId,
@@ -233,8 +265,12 @@ describeEmbeddedPostgres("activity service", () => {
       assigneeAgentId: agentId,
     });
 
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupRequestId, companyId, agentId, source: "issue", status: "claimed",
+    });
     await db.insert(heartbeatRuns).values({
       id: runId,
+      wakeupRequestId,
       companyId,
       agentId,
       scopeKind: "issue",
@@ -243,7 +279,7 @@ describeEmbeddedPostgres("activity service", () => {
       status: errorCode ? "failed" : "succeeded",
       errorCode,
       error: "provider-error".repeat(200),
-      contextSnapshot: { issueId },
+      contextSnapshot: { issueId, queuedCommentSourceWakeIds: ["coalesced-queue"] },
       usageJson: {
         inputTokens: 11,
         output_tokens: 7,
@@ -275,7 +311,9 @@ describeEmbeddedPostgres("activity service", () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({
       runId,
+      wakeupRequestId,
       agentId,
+      queuedCommentSourceWakeIds: ["coalesced-queue"],
       invocationSource: "assignment",
       contextIssueId: issueId,
       error: errorCode === "native_provider_model_rejected" ? "provider-error".repeat(200).slice(0, 2000) : null,

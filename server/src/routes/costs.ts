@@ -32,7 +32,7 @@ import {
   accessService,
 } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
-import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
+import { fetchCompanyQuotaHistory, fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { badRequest, forbidden } from "../errors.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -328,6 +328,15 @@ export function costRoutes(
     res.json(rows);
   });
 
+  // AGE-7560: seven-day subscription usage trend (Claude/Codex) from the ledger. Board-only, read-only.
+  router.get("/companies/:companyId/costs/subscription-trend", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoard(req);
+    assertCompanyAccess(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    res.json(await costs.subscriptionTrend(companyId));
+  });
+
   router.get("/companies/:companyId/costs/quota-windows", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -341,6 +350,14 @@ export function costRoutes(
     }
     const results = await fetchCompanyQuotaWindows(db, companyId, getActorInfo(req).actorId);
     res.json(results);
+  });
+
+  router.get("/companies/:companyId/costs/quota-history", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    res.json(await fetchCompanyQuotaHistory(db, companyId, getActorInfo(req).actorId));
   });
 
   router.get("/companies/:companyId/budgets/overview", async (req, res) => {

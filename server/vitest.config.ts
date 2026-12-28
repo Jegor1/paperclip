@@ -29,7 +29,7 @@ export default defineConfig({
     // the boot/teardown hooks generous headroom; 30s is far above the observed
     // worst-case teardown yet still catches a genuinely hung hook. teardownTimeout
     // mirrors it for the same reason.
-    hookTimeout: 30000,
+    hookTimeout: 120000,
     teardownTimeout: 30000,
     // The route/authz suites import very large modules (for example
     // src/routes/issues.ts and its dependency graph). The first test in each

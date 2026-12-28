@@ -53,6 +53,14 @@ function blockedAttentionLabel(blockerAttention: IssueBlockerAttention | null | 
     return `Blocked · ${count} reviews stalled with no clear next step`;
   }
 
+  if (blockerAttention.reason === "explicit_wait") {
+    const count = blockerAttention.waitingBlockerCount ?? 0;
+    const leaf = blockerAttention.sampleBlockerIdentifier;
+    if (count === 1 && leaf) return `Blocked · explicit wait (person, approval, interaction or recovery) on ${leaf}, no active run`;
+    if (count === 1) return "Blocked · explicit wait (person, approval, interaction or recovery), no active run";
+    return `Blocked · ${count} blockers on an explicit wait (person, approval, interaction or recovery), no active run`;
+  }
+
   if (blockerAttention.reason === "attention_required") {
     const count = blockerAttention.attentionBlockerCount || blockerAttention.unresolvedBlockerCount;
     const attentionCopy = `${count} ${count === 1 ? "blocker needs" : "blockers need"} attention`;
@@ -64,6 +72,12 @@ function blockedAttentionLabel(blockerAttention: IssueBlockerAttention | null | 
   }
 
   return "Blocked";
+}
+
+/** Shared accessible/tooltip copy, including waiting and covered-blocker states. */
+export function getStatusIconLabel(status: string, externalConversationState?: "active" | "waiting" | null, blockerAttention?: IssueBlockerAttention | null): string {
+  const displayStatus = status === "in_review" && externalConversationState === "waiting" ? "idle" : status;
+  return status === "blocked" ? blockedAttentionLabel(blockerAttention) : statusLabel(displayStatus);
 }
 
 /**
@@ -82,7 +96,7 @@ export function StatusIcon({ status, externalConversationState, blockerAttention
   const [open, setOpen] = useState(false);
   const displayStatus = status === "in_review" && externalConversationState === "waiting" ? "idle" : status;
   const isCoveredBlocked = status === "blocked" && blockerAttention?.state === "covered";
-  const ariaLabel = status === "blocked" ? blockedAttentionLabel(blockerAttention) : statusLabel(displayStatus);
+  const ariaLabel = getStatusIconLabel(status, externalConversationState, blockerAttention);
   const glyphStatus = isCoveredBlocked ? "in_queue" : displayStatus;
 
   const glyphIcon = (

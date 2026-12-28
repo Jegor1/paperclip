@@ -640,3 +640,20 @@ export function shouldHonorHotRestartIntentForProcess(
 ) {
   return !intent.drainRequired && intent.previousServerPid === pid;
 }
+
+/**
+ * AGE-7480: admission is closed from the moment a restart intent for THIS process is on disk
+ * (written before the stop signal) until the process exits, so no run can start in the window
+ * between the intent and the shutdown snapshot. Unreadable intents fail open: they cannot be
+ * attributed to this process, and the normal shutdown flag still closes admission at SIGTERM.
+ */
+export async function isHotRestartAdmissionClosed(
+  options: { homeDir?: string; pid?: number } = {},
+): Promise<boolean> {
+  try {
+    const intent = await readHotRestartIntent(options.homeDir);
+    return intent !== null && intent.previousServerPid === (options.pid ?? process.pid);
+  } catch {
+    return false;
+  }
+}

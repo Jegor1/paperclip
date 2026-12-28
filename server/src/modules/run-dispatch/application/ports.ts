@@ -1,4 +1,4 @@
-import type { GateDecision } from "../domain/policy.js";
+import type { GateDecision, OwnershipOutcome } from "../domain/policy.js";
 import type {
   CancelStaleQueuedRunOutcome,
   PromoteScheduledRetryOutcome,
@@ -28,6 +28,29 @@ export interface ScheduledRetryReader {
   listDueRetries(input: ListDueRetriesInput): Promise<DueRetryRun[]>;
 }
 
+/** The queued-run columns the ownership decision reads. */
+export type QueuedRunOwnershipSubject = {
+  id: string;
+  companyId: string;
+  agentId: string;
+  responsibleUserId: string | null;
+  runtimeMode: string | null;
+  resultJson: Record<string, unknown> | null;
+  contextSnapshot: Record<string, unknown> | null;
+  scheduledRetryReason: string | null;
+};
+
+export type DecideQueuedRunOwnershipInput = {
+  /** Wake admission's transaction; it already holds the issue lock. */
+  tx: unknown;
+  run: QueuedRunOwnershipSubject;
+};
+
+/** Ownership of a queued run that has not claimed the issue execution lock yet. */
+export interface QueuedRunOwnershipReader {
+  decideQueuedRunOwnershipInTx(input: DecideQueuedRunOwnershipInput): Promise<OwnershipOutcome>;
+}
+
 export type PromoteOrCancelDueRetryInput = {
   runId: string;
   companyId: string;
@@ -42,11 +65,15 @@ export type CancelStaleQueuedRunInput = {
 };
 
 export type DispatchResolvedInteractionInput<T> = CancelStaleQueuedRunInput & {
+  reservationId: string;
+  recoveryLeaseOwner?: string;
+  enforceContinuationOwnership?: boolean;
   dispatch: (markDispatchStarted: () => void) => Promise<T>;
 };
 
 export type DispatchResolvedInteractionOutcome<T> =
   | { dispatched: true; resultPromise: Promise<T> }
+  | { dispatched: false; admissionBlockReason: string }
   | { dispatched: false; cancellation: CancelStaleQueuedRunOutcome };
 
 /** Semantic database operations; persistence rows and transaction handles stay inside the adapter. */

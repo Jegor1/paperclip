@@ -1,0 +1,1 @@
+- [x] T1 test rossi · [x] T2 guard servizio e import · [x] T3 servizio migrazione e test · [x] T4 test monitor · [x] T5 comando · [ ] T6 PR verso develop, QA, rilascio, esecuzione `--apply` (Merge & Deploy)

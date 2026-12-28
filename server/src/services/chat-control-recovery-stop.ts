@@ -1,4 +1,5 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { runTaskContextColumn } from "./run-task-binding.js";
 import {
   agentWakeupRequests,
   chatActions,
@@ -183,7 +184,15 @@ export async function readChatControlRecoveryStop(
     if (seen.has(runId)) return { kind: "unresolved" };
     seen.add(runId);
     const [run] = await db
-      .select()
+      .select({
+        id: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
+        wakeupRequestId: heartbeatRuns.wakeupRequestId,
+        retryOfRunId: heartbeatRuns.retryOfRunId,
+        contextSnapshot: runTaskContextColumn,
+      })
       .from(heartbeatRuns)
       .where(
         and(
@@ -272,7 +281,9 @@ export async function readChatControlRecoveryStop(
             wake.reason ?? "",
           ));
       if (!automatic) return { kind: "clear" };
-      if (!id(run.retryOfRunId)) return { kind: "unresolved" };
+      // A system continuation with no retry_of is the root of its chain: there
+      // is no earlier run and no chat action to carry authority from.
+      if (!id(run.retryOfRunId)) return { kind: "clear" };
       runId = run.retryOfRunId;
       continue;
     }

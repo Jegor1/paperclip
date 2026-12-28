@@ -1,3 +1,4 @@
+import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import {
   agentRuntimeState,
   budgetPolicies,
   companies,
+  authUsers,
   companyMemberships,
   companySkills,
   costEvents,
@@ -93,7 +95,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-issue-liveness-");
     db = createDb(tempDb.connectionString);
-  }, 30_000);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
     // Dependency reconciliation heals missing wakes by enqueuing an
@@ -128,6 +130,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     await db.delete(companyMemberships);
     await db.delete(companySkills);
     await db.delete(companies);
+    await db.delete(authUsers);
   });
 
   afterAll(async () => {
@@ -244,6 +247,10 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       issuePrefix,
       requireBoardApprovalForNewAgents: false,
     });
+    // The responsible-user intersection requires both the account and its
+    // active membership; a membership pointing at a nonexistent user is denied.
+    await db.insert(authUsers).values({ id: ownerUserId, name: "Fixture owner", email: `${ownerUserId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({
       companyId,
       principalType: "user",
@@ -355,6 +362,8 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       defaultResponsibleUserId: "responsible-user",
       requireBoardApprovalForNewAgents: false,
     });
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
     await db.insert(agents).values({
       id: agentId,
       companyId,
@@ -431,11 +440,23 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       }),
     });
 
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    const summaries = comments.filter((comment) => comment.authorType === "agent");
+    expect(summaries).toHaveLength(2);
+    expect(summaries).toEqual(expect.arrayContaining(
+      [followUpRun!.id, recoveryWakes[0].runId].map((runId) => expect.objectContaining({
+        authorAgentId: agentId,
+        onBehalfOfUserId: "responsible-user",
+        createdByRunId: runId,
+        body: "Acknowledged liveness escalation.",
+      })),
+    ));
+    const notices = comments.filter((comment) => comment.authorType !== "agent");
     const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]);
     if (disposition === "monitor") {
       expect(issue).toMatchObject({ status: "in_review", assigneeAgentId: agentId, monitorNextCheckAt: expect.any(Date) });
       expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
-      expect(await db.select().from(issueComments)).toHaveLength(0);
+      expect(notices).toHaveLength(0);
       const attention = await issueService(db).listReviewAttention(companyId, [issue]);
       expect(attention.get(issueId)).toMatchObject({ state: "covered", paths: expect.arrayContaining([expect.objectContaining({ kind: "monitor" })]) });
       return;
@@ -447,7 +468,6 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       ownerType: "board", ownerAgentId: null, ownerUserId: null,
       returnOwnerAgentId: agentId, cause: "issue_review_path_lost", attemptCount: 1, maxAttempts: 1,
     });
-    const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     expect(notices).toHaveLength(1);
     expect(notices[0]).toMatchObject({ authorType: "system", presentation: expect.objectContaining({ title: "No follow-up scheduled" }) });
 
@@ -455,7 +475,8 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     // Replayed finalization must not duplicate the notice, action, or wake.
     expect(await escalateExhaustedIssueReviewPathRecovery(db, { run: recoveryRun, issueId })).toBeNull();
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
-    expect(await db.select().from(issueComments)).toHaveLength(1);
+    const replayComments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(replayComments.map((comment) => comment.id).sort()).toEqual(comments.map((comment) => comment.id).sort());
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.reason, "issue_review_path_lost"))).toHaveLength(1);
 
     const feed = await attentionService(db).list(companyId, { userId: "responsible-user" });
@@ -476,7 +497,9 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       const issueId = randomUUID();
       await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}` });
       await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", adapterType: "codex_local" });
-      await db.insert(issues).values({ id: issueId, companyId, title: "Async review", status: "in_review", assigneeAgentId: agentId });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Async review", status: "in_review", assigneeAgentId: agentId,
+        description: "## Verifica\n- The simulated review completes when the source issue reaches done.",
+      });
       const [run] = await db.insert(heartbeatRuns).values({
         companyId, agentId, status: "succeeded", issueId,
         createdAt: new Date(Date.now() - 60_000),
@@ -527,14 +550,43 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.review_path_recovery_exhausted"))).toHaveLength(1);
   });
 
+  it("wakes the assignee of a stalled in_review issue with no step owner after 3 hours (AGE-11063)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const staleId = randomUUID();
+    const freshId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}`, defaultResponsibleUserId: "responsible-user" });
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", status: "idle", adapterType: "codex_local" });
+    const old = new Date(Date.now() - 4 * 60 * 60 * 1000);
+    await db.insert(issues).values([
+      { id: staleId, companyId, title: "Stalled review", status: "in_review", assigneeAgentId: agentId, createdAt: old, updatedAt: old },
+      { id: freshId, companyId, title: "Fresh review", status: "in_review", assigneeAgentId: agentId },
+    ]);
+    const recovery = heartbeatService(db);
+    const result = await recovery.reconcileStrandedAssignedIssues();
+    await recovery.drainActiveRunExecutions();
+    expect(result.issueIds).toEqual([staleId]);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.reason, "issue_review_path_lost"));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].idempotencyKey).toContain(staleId);
+  });
+
   it.each(["restart", "transaction_failure", "due_monitor", "claimed_monitor", "expired_monitor", "exhausted_monitor", "disabled_monitor"] as const)("reconciles a committed review repair after %s with a one-connection pool", async (gap) => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
     const wakeId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Review Co", issuePrefix: `R${companyId.slice(0, 6)}`, defaultResponsibleUserId: "responsible-user" });
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", role: "engineer", adapterType: "codex_local", runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Repair finalized before restart", status: "in_review", assigneeAgentId: agentId, responsibleUserId: "responsible-user" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Repair finalized before restart", status: "in_review", assigneeAgentId: agentId, responsibleUserId: "responsible-user",
+      description: "## Verifica\n- The simulated review completes when the source issue reaches done.",
+    });
     await db.insert(agentWakeupRequests).values({
       id: wakeId, companyId, agentId, source: "automation", status: "completed",
       reason: "issue_review_path_lost", payload: { issueId, reviewPathRecoveryAttempt: 1 },
@@ -747,6 +799,27 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     return { ...fixture, action: action! };
   }
 
+  it.each(["active", "resolved"] as const)("does not enqueue a resolved dependency wake while a %s legacy action has an unknown outcome", async (status) => {
+    const { companyId, agentId, blockedIssueId, action } = await seedExecutionWait(status);
+    const heartbeat = heartbeatService(db);
+
+    const held = await heartbeat.reconcileResolvedDependencyWakes();
+    expect(held.healed).toBe(0);
+    expect(held.executionHoldSkipped).toBe(1);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
+
+    // Recording a settled outcome clears the no-replay hold. The same ready
+    // dependency state is then eligible for exactly one ordinary wake.
+    await db.update(issueRecoveryActions).set({ status: "resolved", evidence: {} }).where(eq(issueRecoveryActions.id, action.id));
+    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(1);
+    expect((await heartbeat.reconcileResolvedDependencyWakes()).healed).toBe(0);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.reason).toBe("issue_blockers_resolved");
+    expect(wakes[0]?.agentId).toBe(agentId);
+  });
+
   it.each(["active", "resolved"] as const)("keeps repeated wakes behind a %s execution hold run-free, then resumes once", async (status) => {
     const { companyId, agentId, blockedIssueId, action } = await seedExecutionWait(status);
     const heartbeat = heartbeatService(db);
@@ -764,7 +837,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     const waits = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     expect(waits).toHaveLength(1);
     expect(waits[0]).toMatchObject({
-      status: "skipped", runId: null, reason: "execution_reconciliation_required", coalescedCount: 8,
+      status: "skipped", runId: null, reason: "execution_reconciliation_required", coalescedCount: 5,
       payload: { issueId: blockedIssueId, executionWait: { recoveryActionId: action.id } },
     });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
@@ -1156,6 +1229,149 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(result.existingWakeSkipped).toBe(1);
   });
 
+  it("does not re-wake an assignee agent that opened the current blocked cycle itself", async () => {
+    const { companyId, agentId, blockedIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockedTransitionAt = new Date("2026-08-01T12:00:00.000Z");
+    await db
+      .update(issues)
+      .set({ blockedTransitionAt, updatedAt: blockedTransitionAt })
+      .where(eq(issues.id, blockedIssueId));
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: agentId,
+      agentId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: blockedIssueId,
+      details: { status: "blocked", changes: { status: { from: "in_progress", to: "blocked" } } },
+      createdAt: blockedTransitionAt,
+    });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+    expect(result.healed).toBe(0);
+    expect(result.selfBlockedSkipped).toBe(1);
+  });
+
+  it("heals a self-blocked issue after a later board edit in the same blocked cycle", async () => {
+    const { companyId, agentId, blockedIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockedTransitionAt = new Date("2026-08-01T12:00:00.000Z");
+    await db
+      .update(issues)
+      .set({ blockedTransitionAt, updatedAt: blockedTransitionAt })
+      .where(eq(issues.id, blockedIssueId));
+    await db.insert(activityLog).values([
+      {
+        companyId, actorType: "agent", actorId: agentId, agentId, action: "issue.updated",
+        entityType: "issue", entityId: blockedIssueId, details: { status: "blocked" }, createdAt: blockedTransitionAt,
+      },
+      {
+        companyId, actorType: "user", actorId: "board-user", action: "issue.updated",
+        entityType: "issue", entityId: blockedIssueId, details: { blockedByIssueIds: [] },
+        createdAt: new Date("2026-08-01T12:05:00.000Z"),
+      },
+    ]);
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+    expect(result.selfBlockedSkipped).toBe(0);
+    expect(result.healed).toBe(1);
+  });
+
+  it.each(["title", "monitorNotes"])("preserves an assignee block after an unrelated %s edit", async (field) => {
+    const { companyId, agentId, blockedIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockedTransitionAt = new Date("2026-08-01T12:00:00.000Z");
+    await db.update(issues).set({ blockedTransitionAt }).where(eq(issues.id, blockedIssueId));
+    await db.insert(activityLog).values([
+      { companyId, actorType: "agent", actorId: agentId, agentId, action: "issue.updated",
+        entityType: "issue", entityId: blockedIssueId, details: { status: "blocked" }, createdAt: blockedTransitionAt },
+      { companyId, actorType: "user", actorId: "board-user", action: "issue.updated",
+        entityType: "issue", entityId: blockedIssueId, details: { changes: { [field]: { from: "old", to: "new" } } },
+        createdAt: new Date("2026-08-01T12:05:00.000Z") },
+    ]);
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+    expect(result.healed).toBe(0);
+    expect(result.selfBlockedSkipped).toBe(1);
+  });
+
+  it.each([true, false])("checks the native blocked decision run owner (assignee: %s)", async (sameOwner) => {
+    const { companyId, agentId, blockedIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockedTransitionAt = new Date("2026-08-01T12:00:00.000Z");
+    await db.update(issues).set({ blockedTransitionAt }).where(eq(issues.id, blockedIssueId));
+    const otherAgentId = randomUUID();
+    if (!sameOwner) await db.insert(agents).values({ id: otherAgentId, companyId, name: "Other agent", role: "engineer", status: "idle", adapterType: "process" });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: sameOwner ? agentId : otherAgentId,
+      issueId: blockedIssueId, status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: blockedIssueId } }).returning();
+    await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "native-status-committer",
+      runId: run.id, action: "issue.updated", entityType: "issue", entityId: blockedIssueId,
+      details: { source: "native_status_decision", fromStatus: "in_progress", toStatus: "blocked" }, createdAt: blockedTransitionAt });
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+    expect(result.healed).toBe(sameOwner ? 0 : 1);
+    expect(result.selfBlockedSkipped).toBe(sameOwner ? 1 : 0);
+  });
+
+  it.each(["completion", "finalize"] as const)("heals a self-block after later blocker %s", async (event) => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId, executionWorkspaceId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: event === "finalize" ? "not_finalized" : "none" });
+    const blockedTransitionAt = new Date(Date.now() - 120_000);
+    const completedAt = new Date();
+    await db.update(issues).set({ blockedTransitionAt }).where(eq(issues.id, blockedIssueId));
+    await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId,
+      action: "issue.updated", entityType: "issue", entityId: blockedIssueId, details: { status: "blocked" }, createdAt: blockedTransitionAt });
+    if (event === "completion") await db.update(issues).set({ completedAt }).where(eq(issues.id, blockerIssueId));
+    else await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId, issueId: blockerIssueId,
+      phase: "workspace_finalize", status: "succeeded", startedAt: completedAt, finishedAt: completedAt });
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+    expect(result.healed).toBe(1);
+    expect(result.selfBlockedSkipped).toBe(0);
+  });
+
+  it.each(["dependent", "blocker", "unattributed"] as const)("attributes shared-workspace export to its %s issue", async (exporter) => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId, executionWorkspaceId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "finalized" });
+    const blockedTransitionAt = new Date(Date.now() - 30_000);
+    await db.update(issues).set({ blockedTransitionAt, executionWorkspaceId }).where(eq(issues.id, blockedIssueId));
+    await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId,
+      action: "issue.updated", entityType: "issue", entityId: blockedIssueId, details: { status: "blocked" }, createdAt: blockedTransitionAt });
+    await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId,
+      issueId: exporter === "dependent" ? blockedIssueId : exporter === "blocker" ? blockerIssueId : null, phase: "workspace_finalize",
+      status: "succeeded", startedAt: new Date(), finishedAt: new Date() });
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+    expect(result.healed).toBe(exporter === "blocker" ? 1 : 0);
+    expect(result.selfBlockedSkipped).toBe(exporter === "blocker" ? 0 : 1);
+  });
+
+  it("still heals when someone other than the assignee opened the blocked cycle", async () => {
+    const { companyId, agentId, blockedIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockedTransitionAt = new Date("2026-08-01T12:00:00.000Z");
+    await db
+      .update(issues)
+      .set({ blockedTransitionAt, updatedAt: blockedTransitionAt })
+      .where(eq(issues.id, blockedIssueId));
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: "board-user",
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: blockedIssueId,
+      details: { status: "blocked" },
+      createdAt: blockedTransitionAt,
+    });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+    expect(result.selfBlockedSkipped).toBe(0);
+    expect(result.healed).toBe(1);
+    void agentId;
+  });
+
   it("counts null dependency wake returns as deferred instead of enqueue failures", async () => {
     const { companyId, agentId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
@@ -1183,6 +1399,101 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(skippedWake).toMatchObject({
       status: "skipped",
       reason: "heartbeat.wakeOnDemand.disabled",
+    });
+  });
+
+
+  describe("reconcileReassignCancelledWakes (AGE-11256)", () => {
+    async function seedReassignCancelFixture(opts: {
+      runAgent?: "assignee" | "other";
+      finishedMinutesAgo?: number;
+      runStatus?: string;
+      errorCode?: string;
+    } = {}) {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const otherAgentId = randomUUID();
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      const issuePrefix = `Q${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+      await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix, defaultResponsibleUserId: "responsible-user", requireBoardApprovalForNewAgents: false });
+      await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+      await db.insert(agents).values([agentId, otherAgentId].map((id, i) => ({
+        id,
+        companyId,
+        name: i === 0 ? "Owner" : "Other",
+        role: "engineer",
+        status: "idle",
+        adapterType: "test_adapter",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+        permissions: {},
+      })));
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Reassign-cancelled task",
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId: agentId,
+        responsibleUserId: "responsible-user",
+        issueNumber: 1,
+        identifier: `${issuePrefix}-1`,
+      });
+      const finishedAt = new Date(Date.now() - (opts.finishedMinutesAgo ?? 10) * 60_000);
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId: opts.runAgent === "other" ? otherAgentId : agentId,
+        invocationSource: "automation",
+        status: opts.runStatus ?? "cancelled",
+        errorCode: opts.errorCode ?? "issue_reassigned",
+        contextSnapshot: { issueId },
+        createdAt: finishedAt,
+        startedAt: finishedAt,
+        finishedAt,
+      });
+      return { companyId, agentId, issueId, runId };
+    }
+
+    it("wakes the unchanged assignee once for a reassign-cancelled run", async () => {
+      const { companyId, agentId, issueId, runId } = await seedReassignCancelFixture();
+      const svc = heartbeatService(db);
+
+      const first = await svc.reconcileReassignCancelledWakes();
+      expect(first.healed).toBe(1);
+      expect(first.issueIds).toEqual([issueId]);
+
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]).toMatchObject({ reason: "issue_assigned", idempotencyKey: `reassign_cancel_wake:${runId}` });
+
+      const events = await db
+        .select({ entityId: activityLog.entityId })
+        .from(activityLog)
+        .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "issue.reassign_cancel_wake_emitted")));
+      expect(events).toEqual([{ entityId: issueId }]);
+
+      // A second pass must not pile up another wake for the same cancelled run.
+      await svc.reconcileReassignCancelledWakes();
+      const after = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+      expect(after).toHaveLength(1);
+    });
+
+    it("ignores a cancelled run that belongs to a previous assignee", async () => {
+      await seedReassignCancelFixture({ runAgent: "other" });
+      const result = await heartbeatService(db).reconcileReassignCancelledWakes();
+      expect(result.checked).toBe(0);
+      expect(result.healed).toBe(0);
+    });
+
+    it("ignores runs cancelled for other reasons or still inside the grace window", async () => {
+      await seedReassignCancelFixture({ errorCode: "cancelled" });
+      await seedReassignCancelFixture({ finishedMinutesAgo: 0 });
+      const result = await heartbeatService(db).reconcileReassignCancelledWakes();
+      expect(result.checked).toBe(0);
+      expect(result.healed).toBe(0);
     });
   });
 

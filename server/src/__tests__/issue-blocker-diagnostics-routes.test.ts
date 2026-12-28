@@ -248,6 +248,56 @@ describeEmbeddedPostgres("issue blocker diagnostics route", () => {
     });
   });
 
+  it("reports a cancelled-only blocker as closed but not completed, consistently with readiness (AGE-9022)", async () => {
+    const company = await seedCompany(db);
+    const agent = await seedAgent(db, company.id);
+    const project = await seedProject(db, company.id, "Core");
+    const root = await seedIssue(db, {
+      companyId: company.id,
+      projectId: project.id,
+      title: "Waiting root",
+      status: "blocked",
+      assigneeAgentId: agent.id,
+    });
+    const blocker = await seedIssue(db, {
+      companyId: company.id,
+      projectId: project.id,
+      title: "Abandoned blocker",
+      status: "cancelled",
+    });
+    await blockIssue(db, company.id, blocker.id, root.id);
+
+    const res = await request(createApp(db, boardActor(company)))
+      .get(`/api/issues/${root.id}/diagnostics/blockers`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.readiness).toMatchObject({
+      allBlockersDone: false,
+      isDependencyReady: true,
+      unresolvedBlockerCount: 0,
+      pendingFinalizeBlockerCount: 0,
+      cancelledBlockerCount: 1,
+    });
+    expect(res.body.blockers[0]).toMatchObject({
+      id: blocker.id,
+      status: "cancelled",
+      isUnresolved: false,
+      isDependencyReady: true,
+      isCancelled: true,
+      flags: ["cancelled_blocker_in_set"],
+    });
+    expect(res.body.diagnosis).toContain("are closed");
+    expect(res.body.diagnosis).toContain("its work was not completed");
+    expect(res.body.diagnosis).not.toContain("do not resolve");
+
+    const wakes = await request(createApp(db, boardActor(company)))
+      .get(`/api/issues/${root.id}/diagnostics/wakes`);
+    expect(wakes.status, JSON.stringify(wakes.body)).toBe(200);
+    const serialized = JSON.stringify(wakes.body);
+    expect(serialized).toContain("its work was not completed");
+    expect(serialized).not.toContain("cancelled blockers do not fire issue_blockers_resolved");
+  });
+
   it("returns null diagnosis for an unblocked issue with no blocker relations", async () => {
     const company = await seedCompany(db);
     const project = await seedProject(db, company.id, "Core");

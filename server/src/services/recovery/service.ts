@@ -1,34 +1,68 @@
+import { createHash } from "node:crypto";
+import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
+import { classifyIssueBlockerOutcome } from "../issue-blocker-outcome.js";
+import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
+import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
+import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
+import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
+import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
+import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
+import { boundRunIssueId } from "../run-task-binding.js";
+import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
+import { recoveryRunResultColumn } from "./run-result-read.js";
+import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
+import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
+import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
-import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
+import { pendingExternalConversationSettlement, settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import {
   DEFERRED_WAKE_HOLDER_RUN_STATUSES,
   isDeferredWakeLiveExecutionPath,
 } from "./deferred-wake-liveness.js";
-import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
+import {
+  ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS,
+  type OrphanDeferredPromotionOutcome,
+} from "./orphan-deferred-promotion.js";
+import {
+  decideIssueReviewPathRecovery,
+  isIssueReviewPathRecoveryRun,
+  isReviewPathRecoveryIdempotencyConflict,
+  ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+} from "./review-path-recovery.js";
+
+const STALLED_REVIEW_GRACE_MS = 3 * 60 * 60 * 1000;
+const STALLED_REVIEW_MAX_WAKES = 3;
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
-import { executionRetryAccounting } from "../execution-recovery-attempt.js";
+import { accountingForScheduledRetry, executionFailureRetryCount, executionRetryAccounting } from "../execution-recovery-attempt.js";
+import { providerQuotaBackoffMs } from "../provider-quota-backoff.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
   LEGACY_DISPOSITION_REPAIR_INSTRUCTION, type LegacyDispositionEpisode,
 } from "./legacy-continuation.js";
-import { hasLiveLegacyController } from "../legacy-controller-lease.js";
+import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController } from "../legacy-controller-lease.js";
+import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { isWaitingConversation, settleConversationTurn, deliverConversationComments } from "../agent-conversations.js";
+import { isWaitingConversation, settleConversationTurnForRun, deliverConversationComments } from "../agent-conversations.js";
 import {
   and,
   asc,
   desc,
   eq,
   gt,
+  getTableColumns,
   gte,
   inArray,
   isNotNull,
   isNull,
+  ne,
+  lte,
   not,
   notExists,
   notInArray,
@@ -56,6 +90,7 @@ import {
   approvals,
   activityLog,
   chatConversations,
+  caseHandoffs,
   companies,
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
@@ -66,11 +101,13 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  projects,
   nativeRunFinalizations,
   nativeRunResults,
   statusDecisions,
   routines,
   workAssessments,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -97,11 +134,16 @@ import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { budgetService } from "../budgets.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
+import { executionBlockerPredicate } from "../execution-blocker.js";
+import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../native-runtime/native-workspace-finalization-recovery-state.js";
 import {
   LEGACY_RECOVERY_CAUSE,
   legacyExecutionNeedsReconciliationWithEvidence,
+  legacyReconciliationRunFields,
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
+import { reconcileLegacyHoldWithAgent, RESTART_INTERRUPTION_CODES } from "../legacy-hold-agent-reconciliation.js";
+import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
@@ -117,6 +159,7 @@ import {
 } from "../issues.js";
 import {
   applyIssueMonitorPolicyTransition,
+  buildIssueMonitorTriggeredPatch,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
 } from "../issue-execution-policy.js";
@@ -149,9 +192,17 @@ import {
   isStrandedIssueRecoveryOriginKind,
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
+import {
+  escalateDeliberateWaitAction,
+  sweepDeliberateWaitDeadlines,
+  type DeliberateWaitDeadlineOptions,
+} from "./deliberate-wait-deadline.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { reconcileBacklogBlockerAlarms } from "./backlog-blocker-alarm.js";
+import { reconcileTerminalBlockerWakes } from "./terminal-blocker-wake.js";
 import {
   collectDispositionRepairSourceState,
+  dispositionRepairIssueFields,
   dispositionRepairDelayMs,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
 } from "./disposition-repair.js";
@@ -161,6 +212,9 @@ import {
   type RunOutputSilenceSummary,
   type WatchdogDecisionActor,
 } from "../../modules/active-run-watchdog/index.js";
+
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+type DbOrTransaction = Db | DbTransaction;
 
 const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
   "queued",
@@ -178,6 +232,8 @@ export const ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS = 15 * 60 * 1000;
 export const ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS = 30 * 60 * 1000;
 const STRANDED_ISSUE_RECOVERY_ORIGIN_KIND =
   RECOVERY_ORIGIN_KINDS.strandedIssueRecovery;
+export const STALE_REVIEW_WAIT_THRESHOLD_MS = 48 * 60 * 60 * 1000;
+const STALE_REVIEW_WAIT_FINGERPRINT_PREFIX = "stale_review_wait:";
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 
 // Process-local backoff for legacy disposition repairs that wake admission
@@ -256,6 +312,11 @@ type ResolvedDependencyWakeBackstopOptions = {
   source?: ResolvedDependencyWakeBackstopSource;
 };
 
+const recoveryRunFields = {
+  ...getTableColumns(heartbeatRuns),
+  resultJson: recoveryRunResultColumn,
+};
+
 type LatestIssueRun =
   | (Pick<
       typeof heartbeatRuns.$inferSelect,
@@ -270,6 +331,7 @@ type LatestIssueRun =
       | "createdAt"
     > & {
       resultJson?: unknown;
+      rowVersion?: string;
     })
   | null;
 type SuccessfulLatestIssueRun = NonNullable<LatestIssueRun> & {
@@ -426,6 +488,16 @@ function isProviderQuotaRecovery(latestRun: LatestIssueRun) {
   );
 }
 
+/**
+ * AGE-8990: only a structured provider_quota signal may release a no-replay
+ * hold. An adapter_failed run whose text merely mentions a rate limit may have
+ * stopped mid-turn after side effects, so its outcome stays uncertain.
+ */
+function isStructuredProviderQuotaRun(latestRun: LatestIssueRun) {
+  return latestRun?.errorCode === "provider_quota" ||
+    readRecoveryRunErrorFamily(latestRun) === "provider_quota";
+}
+
 function resolveStrandedRecoveryCause(
   latestRun: LatestIssueRun,
   explicitCause?: StrandedRecoveryCause,
@@ -525,9 +597,12 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
   "claude_transient_upstream",
   "provider_quota",
   "timeout",
+  // The host lost run ownership before dispatch; no provider work began.
+  CONTROLLER_LEASE_LOST_FAILURE_CODE,
 ]);
 
 const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
+  "project_access_denied",
   "native_provider_model_rejected",
   "provider_tool_definition_invalid",
   "adapter_engine_unavailable",
@@ -566,6 +641,7 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
 const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
+const PROVIDER_QUOTA_RESUMES_PER_AGENT_PER_PASS = 10;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 
 const PROVIDER_QUOTA_ERROR_RE =
@@ -872,7 +948,7 @@ function formatIssueLinksForComment(
 }
 
 function isStrandedIssueRecoveryIssue(
-  issue: Pick<typeof issues.$inferSelect, "originKind">,
+  issue: Pick<RecoveryIssue, "originKind">,
 ) {
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
 }
@@ -944,13 +1020,20 @@ function isRepeatedProductiveContinuationRecovery(
   );
 }
 
+type RecoveryIssue = Omit<typeof issues.$inferSelect, "description">;
+
+const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTableColumns(issues);
+
 export function recoveryService(
   db: Db,
   deps: {
     enqueueWakeup: RecoveryWakeup;
-    scheduleRecoveryRetry?: (
-      runId: string,
-    ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
+    scheduleRecoveryRetry?: (runId: string) => Promise<
+      | { outcome: "scheduled"; run: typeof heartbeatRuns.$inferSelect }
+      | { outcome: "retry_exhausted" }
+      | { outcome: "not_scheduled"; errorCode?: string }
+      | null
+    >;
     /** Settle retained explicit retry claims through the queue-first release policy. */
     settleExplicitContinuationRetry?: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
     /**
@@ -965,6 +1048,13 @@ export function recoveryService(
     ) => boolean;
     liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
+    beforeStaleReviewWaitCreate?: (issueId: string) => Promise<void>;
+    beforeStaleReviewWaitPersist?: (issueId: string) => Promise<void>;
+    /** Reuses an orphaned deferred wake of a `todo` assignee instead of dispatching a new one (AGE-7074). */
+    promoteOrphanDeferredWake?: (input: {
+      companyId: string;
+      issueId: string;
+    }) => Promise<OrphanDeferredPromotionOutcome>;
   },
 ) {
   const issuesSvc = issueService(db);
@@ -973,8 +1063,8 @@ export function recoveryService(
   const budgets = budgetService(db);
   let resolvedDependencyWakeBackstopCandidateCursor: string | null = null;
 
-  async function getAgent(agentId: string) {
-    return db
+  async function getAgent(agentId: string, database: DbOrTransaction = db) {
+    return database
       .select()
       .from(agents)
       .where(eq(agents.id, agentId))
@@ -998,9 +1088,10 @@ export function recoveryService(
         status: heartbeatRuns.status,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
+        contextSnapshot: recoveryRunContextColumn,
+        rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
-        resultJson: heartbeatRuns.resultJson,
+        resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
       })
@@ -1028,9 +1119,10 @@ export function recoveryService(
         status: heartbeatRuns.status,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
+        contextSnapshot: recoveryRunContextColumn,
+        rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
-        resultJson: heartbeatRuns.resultJson,
+        resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
       })
@@ -1240,6 +1332,66 @@ export function recoveryService(
       .then((rows) => rows[0] ?? null);
   }
 
+  async function wasBlockedByAssigneeAgent(
+    companyId: string,
+    issueId: string,
+    agentId: string,
+    blockedTransitionAt: Date | null,
+    blockerIssueIds: string[],
+  ) {
+    if (!blockedTransitionAt) return false;
+    const row = await db
+      .select({
+        actorType: activityLog.actorType,
+        actorId: activityLog.actorId,
+        agentId: activityLog.agentId,
+        runAgentId: heartbeatRuns.agentId,
+        details: activityLog.details,
+      })
+      .from(activityLog)
+      .leftJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.id, activityLog.runId),
+        eq(heartbeatRuns.companyId, companyId),
+        or(eq(heartbeatRuns.issueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+      ))
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, issueId),
+          eq(activityLog.action, "issue.updated"),
+          gte(activityLog.createdAt, new Date(blockedTransitionAt.getTime() - 5_000)),
+          sql`(
+            ${activityLog.details} ?| array['status', 'toStatus', 'assigneeAgentId', 'assigneeUserId', 'blockedByIssueIds']
+            or (${activityLog.details}->'changes') ?| array['status', 'assigneeAgentId', 'assigneeUserId', 'blockedByIssueIds']
+          )`,
+        ),
+      )
+      .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    const details = row?.details ?? {};
+    const selfBlocked = row?.actorType === "agent" && row.agentId === agentId && details.status === "blocked";
+    const nativeSelfBlocked = row?.actorType === "system" &&
+      row.actorId === "native-status-committer" && row.runAgentId === agentId &&
+      details.source === "native_status_decision" && details.toStatus === "blocked";
+    if (!selfBlocked && !nativeSelfBlocked) return false;
+    const newlyCompletedBlocker = await db.select({ id: issues.id }).from(issues).where(and(
+      eq(issues.companyId, companyId),
+      inArray(issues.id, blockerIssueIds),
+      gt(issues.completedAt, blockedTransitionAt),
+    )).limit(1);
+    if (newlyCompletedBlocker.length > 0) return false;
+    const newlyFinalizedBlocker = await db.select({ id: workspaceOperations.id }).from(workspaceOperations)
+      .innerJoin(issues, and(eq(issues.companyId, companyId), inArray(issues.id, blockerIssueIds),
+        eq(issues.executionWorkspaceId, workspaceOperations.executionWorkspaceId),
+        eq(workspaceOperations.issueId, issues.id)))
+      .where(and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.phase, "workspace_finalize"),
+        eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, blockedTransitionAt)))
+      .limit(1);
+    return newlyFinalizedBlocker.length === 0;
+  }
+
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
     return db
       .select({ id: issueThreadInteractions.id })
@@ -1266,11 +1418,11 @@ export function recoveryService(
    * Keep it separate from the broader monitor/delegated/legacy wait predicate.
    */
   async function hasCurrentNativePassiveWait(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     latestRun: LatestIssueRun,
   ): Promise<boolean> {
     if (
-      issue.status !== "in_progress" ||
+      !["in_progress", "in_review"].includes(issue.status) ||
       latestRun?.status !== "succeeded" ||
       latestRun.agentId !== issue.assigneeAgentId
     )
@@ -1323,7 +1475,7 @@ export function recoveryService(
           eq(statusDecisions.issueId, binding.issueId),
           eq(statusDecisions.runId, binding.runId),
           eq(statusDecisions.applicationState, "applied"),
-          eq(statusDecisions.toStatus, "in_progress"),
+          eq(statusDecisions.toStatus, issue.status),
           inArray(statusDecisions.reasonCode, [
             "board_response_waiting",
             "external_chat_response_waiting",
@@ -1336,7 +1488,7 @@ export function recoveryService(
           eq(issues.id, binding.issueId),
           eq(issues.companyId, binding.companyId),
           eq(issues.assigneeAgentId, binding.agentId),
-          eq(issues.status, "in_progress"),
+          eq(issues.status, issue.status),
           eq(issues.lastStatusDecisionId, statusDecisions.id),
           isNull(issues.hiddenAt),
           sql`coalesce(${issues.executionState}->>'status', '') <> 'pending'`,
@@ -1476,10 +1628,12 @@ export function recoveryService(
   }
 
   async function hasPersistedDurableWaitPath(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     latestRun: LatestIssueRun,
   ) {
     if (issue.monitorNextCheckAt) return true;
+    if (issue.status === "in_review" && latestRun?.status === "succeeded" &&
+      (await listExternalReviewWaits(db, issue.companyId, [issue.id])).length > 0) return true;
     if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&
       await hasCommittedNativePlanWait(db, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
     if (
@@ -1539,7 +1693,7 @@ export function recoveryService(
   }
 
   async function nativeBlockedUnblockAction(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     latestRun: LatestIssueRun,
     database: Db = db,
   ) {
@@ -1610,7 +1764,7 @@ export function recoveryService(
   }
 
   async function repairNativeBlockedWait(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     latestRun: NonNullable<LatestIssueRun>,
     candidate: NonNullable<
       Awaited<ReturnType<typeof nativeBlockedUnblockAction>>
@@ -1646,7 +1800,10 @@ export function recoveryService(
         return false;
 
       const source = await tx
-        .select()
+        .select({
+          ...getTableColumns(heartbeatRuns),
+          rowVersion: recoveryRunVersionColumn,
+        })
         .from(heartbeatRuns)
         .where(
           and(
@@ -1662,8 +1819,9 @@ export function recoveryService(
         source.id !== latestRun.id ||
         source.agentId !== current.assigneeAgentId ||
         source.status !== "succeeded" ||
-        JSON.stringify(source.contextSnapshot) !==
-          JSON.stringify(latestRun.contextSnapshot)
+        (latestRun.rowVersion !== undefined
+          ? source.rowVersion !== latestRun.rowVersion
+          : JSON.stringify(source.contextSnapshot) !== JSON.stringify(latestRun.contextSnapshot))
       )
         return false;
       const proof = await nativeBlockedUnblockAction(
@@ -1810,7 +1968,7 @@ export function recoveryService(
   }
 
   async function wasTodoHandedBackDuringOrAfterLatestRun(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     latestRun: LatestIssueRun,
   ) {
     if (issue.status !== "todo" || latestRun?.status !== "succeeded")
@@ -1931,9 +2089,10 @@ export function recoveryService(
         status: heartbeatRuns.status,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
+        contextSnapshot: recoveryRunContextColumn,
+        rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
-        resultJson: heartbeatRuns.resultJson,
+        resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
       })
@@ -1996,6 +2155,67 @@ export function recoveryService(
     return Boolean(comment || attachment);
   }
 
+  /**
+   * AGE-8990: a provider quota refusal is an availability wait. After repeated
+   * quota failures the legacy reconciliation rule also files a board hold,
+   * which then preempts the quota monitor forever. Release that hold to the
+   * system so the quota lane can schedule the next attempt with backoff.
+   * Holds that guard a workspace restore stay with the board.
+   */
+  async function releaseLegacyHoldForProviderQuota(input: {
+    companyId: string;
+    issueId: string;
+    runId: string;
+  }): Promise<number> {
+    const now = new Date();
+    const released = await db.update(issueRecoveryActions).set({
+      status: "resolved",
+      outcome: "handed_back",
+      ownerType: "system",
+      ownerAgentId: null,
+      ownerUserId: null,
+      wakePolicy: null,
+      monitorPolicy: null,
+      resolvedAt: now,
+      updatedAt: now,
+      resolutionNote: "Provider quota is an availability wait. Automatic retry with backoff resumes the task when the provider is available again.",
+      evidence: sql`(${issueRecoveryActions.evidence}
+        || jsonb_build_object('providerQuotaRelease', jsonb_build_object(
+          'runId', ${input.runId}::text,
+          'previousStatus', ${issueRecoveryActions.status},
+          'previousOwnerType', ${issueRecoveryActions.ownerType},
+          'releasedAt', ${now.toISOString()}::text)))
+        || case when ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+          then jsonb_build_object('automaticRecovery',
+            (${issueRecoveryActions.evidence}->'automaticRecovery') || '{"replay":"provider_quota_retry"}'::jsonb)
+          else '{}'::jsonb end`,
+    }).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId),
+      eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+      eq(issueRecoveryActions.fingerprint, `legacy-execution:${input.runId}`),
+      sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+        or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked')`,
+      sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' is null`,
+      sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null`,
+      sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
+    )).returning({ id: issueRecoveryActions.id });
+    for (const action of released) {
+      await logActivity(db, {
+        companyId: input.companyId,
+        actorType: "system",
+        actorId: "execution-recovery",
+        agentId: null,
+        runId: input.runId,
+        action: "issue.execution_recovery_released_for_provider_quota",
+        entityType: "issue",
+        entityId: input.issueId,
+        details: { recoveryActionId: action.id, sourceRunId: input.runId },
+      });
+    }
+    return released.length;
+  }
+
   async function enqueueStrandedIssueRecovery(input: {
     issueId: string;
     agentId: string;
@@ -2018,9 +2238,10 @@ export function recoveryService(
      */
     outcome?: { retryExhausted?: boolean };
   }) {
+    let interruptedFallbackAccounting: ReturnType<typeof executionRetryAccounting> | null = null;
     if (input.retryOfRunId) {
       const [predecessor] = await db
-        .select()
+        .select(legacyReconciliationRunFields)
         .from(heartbeatRuns)
         .where(
           and(
@@ -2047,18 +2268,31 @@ export function recoveryService(
         }
         if (deps.scheduleRecoveryRetry) {
           const retry = await deps.scheduleRecoveryRetry(predecessor.id);
-          if (retry) return retry;
+          if (retry?.outcome === "scheduled") return retry.run;
           // A spent budget is the one "no retry" the sweeper must not wait
           // out: nothing else will ever queue a successor for this run, so
           // it reports the exhaustion instead of leaving the issue with no
           // live path (2026-09-25: three deploy restarts in a row spent the
           // budget and the issue sat in_progress with no run, unescalated).
-          if (input.outcome && deps.transientRetryBudgetSpent?.(predecessor)) {
+          if (input.outcome && (retry?.outcome === "retry_exhausted" || deps.transientRetryBudgetSpent?.(predecessor))) {
             input.outcome.retryExhausted = true;
           }
+          if (
+            predecessor.status !== "interrupted" ||
+            input.reason !== "issue_continuation_needed" ||
+            deps.transientRetryBudgetSpent?.(predecessor) ||
+            retry?.outcome !== "not_scheduled" ||
+            retry.errorCode !== "issue_execution_lock_changed"
+          ) return null;
+          // A stopped process has no retry successor. Admit a fresh task turn
+          // through the ordinary wake path; never replay the old provider run.
+          // The reconciliation check above retains uncertain legacy outcomes.
+        } else if (predecessor.status !== "interrupted" || input.reason !== "issue_continuation_needed") {
           return null;
         }
-        return null;
+        interruptedFallbackAccounting = accountingForScheduledRetry(
+          predecessor, "transient_failure", executionFailureRetryCount(predecessor) + 1,
+        );
       }
     }
     if (
@@ -2106,6 +2340,7 @@ export function recoveryService(
           issueId: input.issueId,
           ...(input.retryOfRunId ? { retryOfRunId: input.retryOfRunId } : {}),
           ...(input.extraContext ?? {}),
+          ...(interruptedFallbackAccounting ? { executionRetryAccounting: interruptedFallbackAccounting } : {}),
         },
         "normal_model",
       ),
@@ -2120,6 +2355,7 @@ export function recoveryService(
           source: input.source,
           ...(input.retryOfRunId ? { retryOfRunId: input.retryOfRunId } : {}),
           ...(input.extraContext ?? {}),
+          ...(interruptedFallbackAccounting ? { executionRetryAccounting: interruptedFallbackAccounting } : {}),
         },
         "normal_model",
       ),
@@ -2141,7 +2377,7 @@ export function recoveryService(
   }
 
   async function enqueueInitialAssignedTodoDispatch(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     agentId: string,
   ) {
     return deps.enqueueWakeup(agentId, {
@@ -2174,47 +2410,16 @@ export function recoveryService(
   // contract is that nothing runs until the user types. Until a user-authored
   // comment exists on it, the issue is intentionally idle rather than stranded.
   async function isOnboardingFirstTaskAwaitingUser(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
   ) {
     if (issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND) return false;
-    const userComment = await db
-      .select({ id: issueComments.id })
-      .from(issueComments)
-      .where(
-        and(
-          eq(issueComments.companyId, issue.companyId),
-          eq(issueComments.issueId, issue.id),
-          or(
-            eq(issueComments.authorType, "user"),
-            and(
-              isNull(issueComments.authorType),
-              sql`${issueComments.authorUserId} is not null`,
-            ),
-          ),
-        ),
-      )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    if (userComment !== null) return false;
-    // Answering the seeded opening card ("interview me" / "I have a task in
-    // mind") is the user's first input too, even though it is not a comment.
-    const userResolvedInteraction = await db
-      .select({ id: issueThreadInteractions.id })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(issueThreadInteractions.companyId, issue.companyId),
-          eq(issueThreadInteractions.issueId, issue.id),
-          sql`${issueThreadInteractions.resolvedByUserId} is not null`,
-        ),
-      )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    return userResolvedInteraction === null;
+    const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
+      ${onboardingFirstTaskAwaitingUserSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
+    return result?.awaiting === true;
   }
 
   async function isInvocationBudgetBlocked(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     agentId: string,
   ) {
     const budgetBlock = await budgets.getInvocationBlock(
@@ -2355,8 +2560,228 @@ export function recoveryService(
     return { assigned, skipped, issueIds };
   }
 
-  async function getCompanyIssuePrefix(companyId: string) {
-    return db
+  // Human-owned waits and reviews with no participant never enter the normal
+  // assigned-agent sweep. Revisit persisted inactivity without taking the
+  // source issue away from its human owner or inventing a board-owned action.
+  async function reconcileStaleReviewWaits() {
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - STALE_REVIEW_WAIT_THRESHOLD_MS);
+    const candidates = await db.select().from(issues).where(and(
+      inArray(issues.status, ["todo", "in_progress", "in_review"]),
+      isNull(issues.hiddenAt),
+      isNull(issues.conversationAgentId),
+      not(eq(issues.originKind, STRANDED_ISSUE_RECOVERY_ORIGIN_KIND)),
+      or(isNotNull(issues.assigneeUserId), eq(issues.status, "in_review")),
+      lte(issues.updatedAt, cutoff),
+    ));
+    const result = { created: 0, skipped: 0, unroutable: 0, issueIds: [] as string[] };
+
+    for (const candidate of candidates) {
+      const [issue] = await db.select().from(issues).where(and(
+        eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.id),
+      ));
+      if (!issue || issue.status !== candidate.status || issue.updatedAt.getTime() > cutoff.getTime()) {
+        result.skipped += 1;
+        continue;
+      }
+      const executionState = issue.status === "in_review"
+        ? parseIssueExecutionState(issue.executionState)
+        : null;
+      const currentParticipant = executionState?.status === "pending"
+        ? executionState.currentParticipant
+        : null;
+      const kind = issue.assigneeUserId
+        ? "human_wait"
+        : issue.status === "in_review" && !currentParticipant
+          ? "review_without_participant"
+          : null;
+      if (!kind || issue.conversationAgentId || issue.originKind === STRANDED_ISSUE_RECOVERY_ORIGIN_KIND) {
+        result.skipped += 1;
+        continue;
+      }
+      if (await hasActiveExecutionPath(issue.companyId, issue.id) ||
+        await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)) {
+        result.skipped += 1;
+        continue;
+      }
+      const [comment, interaction, pendingInteraction, approval, pendingApproval, activeWake, activeRecoveryIssue] = await Promise.all([
+        db.select({ at: issueComments.updatedAt }).from(issueComments).where(and(
+          eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+          isNull(issueComments.deletedAt),
+        )).orderBy(desc(issueComments.updatedAt)).limit(1).then(rows => rows[0] ?? null),
+        db.select({ at: issueThreadInteractions.updatedAt })
+          .from(issueThreadInteractions).where(and(
+            eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+          )).orderBy(desc(issueThreadInteractions.updatedAt)).limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+          eq(issueThreadInteractions.status, "pending"),
+        )).limit(1).then(rows => rows[0] ?? null),
+        db.select({ at: approvals.updatedAt, status: approvals.status })
+          .from(issueApprovals).innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+          .where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id)))
+          .orderBy(desc(approvals.updatedAt)).limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: approvals.id }).from(issueApprovals)
+          .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+          .where(and(eq(issueApprovals.companyId, issue.companyId),
+            eq(issueApprovals.issueId, issue.id), eq(approvals.status, "pending")))
+          .limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, issue.companyId),
+          inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+          sql`coalesce(${agentWakeupRequests.payload} ->> 'issueId', ${agentWakeupRequests.payload} ->> 'taskId') = ${issue.id}`,
+        )).limit(1).then(rows => rows[0] ?? null),
+        db.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, issue.companyId), eq(issues.originKind, STRANDED_ISSUE_RECOVERY_ORIGIN_KIND),
+          eq(issues.originId, issue.id), isNull(issues.hiddenAt),
+          notInArray(issues.status, ["done", "cancelled"]),
+        )).limit(1).then(rows => rows[0] ?? null),
+      ]);
+      if (activeWake || activeRecoveryIssue ||
+        (kind === "review_without_participant" && (
+          pendingInteraction || pendingApproval ||
+          (issue.monitorNextCheckAt && issue.monitorNextCheckAt > now)
+        ))) {
+        result.skipped += 1;
+        continue;
+      }
+      const lastActivityAt = Math.max(
+        issue.updatedAt.getTime(), comment?.at.getTime() ?? 0,
+        interaction?.at.getTime() ?? 0, approval?.at.getTime() ?? 0,
+      );
+      if (lastActivityAt > cutoff.getTime()) {
+        result.skipped += 1;
+        continue;
+      }
+
+      const originFingerprint = `${STALE_REVIEW_WAIT_FINGERPRINT_PREFIX}${kind}:${issue.statusVersion}:${lastActivityAt}`;
+      const episodeKey = `${issue.companyId}:${issue.id}:${originFingerprint}`;
+      const existing = await db.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, issue.companyId), eq(issues.originKind, STRANDED_ISSUE_RECOVERY_ORIGIN_KIND),
+        eq(issues.originId, issue.id), eq(issues.originFingerprint, originFingerprint),
+      )).limit(1).then(rows => rows[0] ?? null);
+      if (existing) { result.skipped += 1; continue; }
+
+      const project = issue.projectId ? await db.select({ leadAgentId: projects.leadAgentId })
+        .from(projects).where(and(eq(projects.id, issue.projectId), eq(projects.companyId, issue.companyId)))
+        .limit(1).then(rows => rows[0] ?? null) : null;
+      const sourceAgentId = issue.assigneeAgentId ?? issue.createdByAgentId;
+      const sourceAgent = sourceAgentId ? await getAgent(sourceAgentId) : null;
+      const lead = sourceAgent?.reportsTo ? await getAgent(sourceAgent.reportsTo) : null;
+      const projectLead = project?.leadAgentId ? await getAgent(project.leadAgentId) : null;
+      const owner = lead?.companyId === issue.companyId && await isAgentInvokable(lead)
+        ? lead
+        : sourceAgent?.companyId === issue.companyId && await isAgentInvokable(sourceAgent)
+          ? sourceAgent
+          : projectLead?.companyId === issue.companyId && await isAgentInvokable(projectLead)
+            ? projectLead
+            : null;
+      if (!owner) { result.unroutable += 1; continue; }
+
+      // The stable UUID and create idempotency key guard concurrent sweeps and
+      // retain the same episode identity after the 48-hour key retention.
+      const hex = createHash("sha256").update(episodeKey).digest("hex");
+      const verificationId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+      const sourceLink = issueUiLink({ id: issue.id, identifier: issue.identifier }, await getCompanyIssuePrefix(issue.companyId));
+      let verification;
+      try {
+        await deps.beforeStaleReviewWaitCreate?.(issue.id);
+        verification = await db.transaction(async (tx) => {
+          // Match issueService.create's lock order before locking the source.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${issue.companyId}`}, 0))`);
+          // A source row lock also serializes inserts into its FK-backed input
+          // tables. Recheck the snapshot while holding it through creation.
+          const [current] = await tx.select().from(issues).where(and(
+            eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+          )).for("update");
+          if (!current || current.status !== issue.status ||
+            current.statusVersion !== issue.statusVersion ||
+            current.updatedAt.getTime() !== issue.updatedAt.getTime() ||
+            current.assigneeAgentId !== issue.assigneeAgentId ||
+            current.assigneeUserId !== issue.assigneeUserId ||
+            current.createdByAgentId !== issue.createdByAgentId ||
+            current.projectId !== issue.projectId ||
+            JSON.stringify(current.executionState) !== JSON.stringify(issue.executionState)) return null;
+          // Approval status can change without updating the issue. Lock every
+          // linked approval before checking pending status, so a resubmit or
+          // decision cannot commit between this check and verification creation.
+          await tx.execute(sql`
+            select ${approvals.id}
+            from ${issueApprovals}
+            inner join ${approvals} on ${issueApprovals.approvalId} = ${approvals.id}
+            where ${and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id))}
+            for no key update of ${approvals}
+          `);
+          const [newComment, newInteraction, pendingNow, newApproval, pendingApprovalNow] = await Promise.all([
+            tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+              isNull(issueComments.deletedAt), gt(issueComments.updatedAt, new Date(lastActivityAt)),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+              gt(issueThreadInteractions.updatedAt, new Date(lastActivityAt)),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+              eq(issueThreadInteractions.status, "pending"),
+            )).limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: approvals.id }).from(issueApprovals)
+              .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+              .where(and(eq(issueApprovals.companyId, issue.companyId),
+                eq(issueApprovals.issueId, issue.id), gt(approvals.updatedAt, new Date(lastActivityAt))))
+              .limit(1).then(rows => rows[0] ?? null),
+            tx.select({ id: approvals.id }).from(issueApprovals)
+              .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+              .where(and(eq(issueApprovals.companyId, issue.companyId),
+                eq(issueApprovals.issueId, issue.id), eq(approvals.status, "pending")))
+              .limit(1).then(rows => rows[0] ?? null),
+          ]);
+          if (newComment || newInteraction || newApproval ||
+            (kind === "review_without_participant" && (pendingNow || pendingApprovalNow))) return null;
+          await deps.beforeStaleReviewWaitPersist?.(issue.id);
+          return issuesSvc.create(issue.companyId, {
+            id: verificationId,
+            title: `Verify stale ${kind === "human_wait" ? "human wait" : "review"} for ${issue.identifier ?? issue.id}`,
+            description: [
+              `Paperclip found ${sourceLink} unchanged for at least 48 hours. Inspect the source and its real human inputs before choosing a disposition.`,
+              "Preserve the source assignment. Ask the human only for a step that actually requires that person; otherwise restore an agent-owned path.",
+              "", "## Verifica",
+              `- The state and waiting evidence of ${sourceLink} have been checked, with the result recorded on this task.`,
+              `- ${sourceLink} has an explicit next action, or a specific human input is requested on the source task.`,
+            ].join("\n"),
+            status: "todo", priority: "high", parentId: issue.id,
+            projectId: issue.projectId, goalId: issue.goalId,
+            assigneeAgentId: owner.id,
+            originKind: STRANDED_ISSUE_RECOVERY_ORIGIN_KIND,
+            originId: issue.id, originFingerprint,
+            idempotencyKey: `stale-review-wait:${episodeKey}`,
+            billingCode: issue.billingCode,
+          }, tx);
+        });
+      } catch (error) {
+        if (!isUniqueViolation(error)) throw error;
+        result.skipped += 1;
+        continue;
+      }
+      if (!verification) { result.skipped += 1; continue; }
+      await deps.enqueueWakeup(owner.id, {
+        source: "automation", triggerDetail: "system", reason: "stale_review_wait_verification",
+        idempotencyKey: `stale-review-wait-wake:${verificationId}`,
+        payload: withRecoveryContext({ issueId: verification.id, sourceIssueId: issue.id }, "status_only"),
+        requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: withRecoveryContext({
+          issueId: verification.id, taskId: verification.id, sourceIssueId: issue.id,
+          source: "issue.stale_review_wait_verification", wakeReason: "stale_review_wait_verification",
+        }, "status_only"),
+      });
+      result.created += 1;
+      result.issueIds.push(issue.id);
+    }
+    return result;
+  }
+
+  async function getCompanyIssuePrefix(companyId: string, database: DbOrTransaction = db) {
+    return database
       .select({ issuePrefix: companies.issuePrefix })
       .from(companies)
       .where(eq(companies.id, companyId))
@@ -2448,12 +2873,12 @@ export function recoveryService(
     }
   }
 
-  function isStrandedIssueRecoveryIssue(issue: typeof issues.$inferSelect) {
+  function isStrandedIssueRecoveryIssue(issue: RecoveryIssue) {
     return issue.originKind === STRANDED_ISSUE_RECOVERY_ORIGIN_KIND;
   }
 
   async function buildNestedStrandedRecoveryLine(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     prefix: string,
   ) {
     const sourceIssueId = readNonEmptyString(issue.originId);
@@ -2484,7 +2909,7 @@ export function recoveryService(
   }
 
   function resolveStrandedRecoveryRouting(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     latestRun: LatestIssueRun;
   }) {
     const originalAgentId =
@@ -2507,7 +2932,7 @@ export function recoveryService(
   }
 
   function strandedRecoveryActionFingerprint(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     recoveryCause: StrandedRecoveryCause;
     latestRun: LatestIssueRun;
   }) {
@@ -2553,7 +2978,7 @@ export function recoveryService(
   }
 
   function buildStrandedRecoveryActionEvidence(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     latestRun: LatestIssueRun;
     previousStatus: StrandedPreviousStatus;
     recoveryCause: StrandedRecoveryCause;
@@ -2588,12 +3013,12 @@ export function recoveryService(
   }
 
   async function ensureSourceScopedStrandedRecoveryAction(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     latestRun: LatestIssueRun;
     previousStatus: StrandedPreviousStatus;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
-  }) {
+  }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
       input.recoveryCause,
@@ -2604,7 +3029,8 @@ export function recoveryService(
     });
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const now = new Date();
-    const action = await recoveryActionsSvc.upsertSourceScoped({
+    const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
+    const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
       // A configuration-incomplete failure carries a per-identity fingerprint
@@ -2662,6 +3088,8 @@ export function recoveryService(
                       ? "Check the starting branch and repository access, then repair the task’s branch and retry the original assignee."
                       : readConfigurationIncompletePayload(input.latestRun)?.reason === "ai_connection_unavailable"
                       ? "Reconnect the selected AI account or choose an available connection, then continue the task."
+                      : readConfigurationIncompletePayload(input.latestRun)?.reason === RESTRICTED_WORKSPACE_SOURCE_REASON
+                      ? "Retry the task."
                       : readConfigurationIncompletePayload(input.latestRun)
                         ?.reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON
                       ? `Board operator: the sandbox provider plugin named in the run failure is not ready; ${sandboxProviderPluginRemedy(
@@ -2716,12 +3144,12 @@ export function recoveryService(
   }
 
   async function ensureProviderQuotaWaitRecoveryMonitor(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     latestRun: LatestIssueRun;
     actionId: string;
     agentId: string;
-  }) {
-    const existing = await db
+  }, database: DbOrTransaction = db) {
+    const existing = await database
       .select()
       .from(heartbeatRuns)
       .where(
@@ -2739,7 +3167,7 @@ export function recoveryService(
 
     const now = new Date();
     const retryAt = readProviderQuotaRetryAt(input.latestRun, now);
-    return db.transaction(async (tx) => {
+    return database.transaction(async (tx) => {
       const wakeup = await tx
         .insert(agentWakeupRequests)
         .values({
@@ -2816,7 +3244,7 @@ export function recoveryService(
   }
 
   function buildRecoveryIssueInPlaceEscalationComment(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     previousStatus: StrandedPreviousStatus;
     latestRun: LatestIssueRun;
     prefix: string;
@@ -2851,17 +3279,23 @@ export function recoveryService(
   }
 
   async function escalateStrandedRecoveryIssueInPlace(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     previousStatus: StrandedPreviousStatus;
     latestRun: LatestIssueRun;
+  }, transaction?: {
+    tx: DbTransaction;
+    publications: ActivityPublication[];
+    postCommitActions: IssuePostCommitAction[];
   }) {
-    const updated = await issuesSvc.update(input.issue.id, {
+    const database = transaction?.tx ?? db;
+    const mutationIssuesSvc = transaction ? issueService(database as Db) : issuesSvc;
+    const updated = await mutationIssuesSvc.update(input.issue.id, {
       status: "blocked",
-    });
+    }, database, transaction?.publications, transaction?.postCommitActions);
     if (!updated) return null;
 
-    const prefix = await getCompanyIssuePrefix(input.issue.companyId);
-    await issuesSvc.addComment(
+    const prefix = await getCompanyIssuePrefix(input.issue.companyId, database);
+    await mutationIssuesSvc.addComment(
       input.issue.id,
       buildRecoveryIssueInPlaceEscalationComment({
         issue: input.issue,
@@ -2907,9 +3341,10 @@ export function recoveryService(
           ],
         },
       },
+      database,
     );
 
-    await logActivity(db, {
+    await logActivity(database as Db, {
       companyId: input.issue.companyId,
       actorType: "system",
       actorId: "system",
@@ -2929,7 +3364,7 @@ export function recoveryService(
         originKind: input.issue.originKind,
         originId: input.issue.originId,
       },
-    });
+    }, transaction?.publications);
 
     return updated;
   }
@@ -2951,8 +3386,9 @@ export function recoveryService(
   async function existingUnresolvedBlockerIssues(
     companyId: string,
     issueId: string,
+    database: DbOrTransaction = db,
   ) {
-    return db
+    return database
       .select({ id: issueRelations.issueId, identifier: issues.identifier })
       .from(issueRelations)
       .innerJoin(
@@ -2975,13 +3411,14 @@ export function recoveryService(
   async function existingUnresolvedBlockerIssueIds(
     companyId: string,
     issueId: string,
+    database: DbOrTransaction = db,
   ) {
-    return existingUnresolvedBlockerIssues(companyId, issueId).then((rows) =>
+    return existingUnresolvedBlockerIssues(companyId, issueId, database).then((rows) =>
       rows.map((row) => row.id),
     );
   }
 
-  async function openChildIssues(issue: typeof issues.$inferSelect) {
+  async function openChildIssues(issue: RecoveryIssue) {
     return db
       .select({ id: issues.id, identifier: issues.identifier })
       .from(issues)
@@ -2995,10 +3432,13 @@ export function recoveryService(
       );
   }
 
-  async function healthyOpenChildIssues(issue: typeof issues.$inferSelect, sameWorkspaceOnly = false) {
+  async function healthyOpenChildIssues(
+    issue: Pick<RecoveryIssue, "id" | "companyId" | "projectWorkspaceId">,
+    sameWorkspaceOnly = false,
+  ) {
     if (sameWorkspaceOnly && !issue.projectWorkspaceId) return [];
     const childCandidates = await db
-      .select()
+      .select({ ...dispositionRepairIssueFields, identifier: issues.identifier })
       .from(issues)
       .where(
         and(
@@ -3024,8 +3464,39 @@ export function recoveryService(
     return openChildren;
   }
 
+  async function childrenNotBlockedBySource(
+    issue: Pick<RecoveryIssue, "id" | "companyId">,
+    children: Array<{ id: string; identifier: string | null }>,
+  ) {
+    if (children.length === 0) return children;
+    // A child waiting on the source can look healthy because that wait is
+    // durable. It cannot be used as the source's blocker: that reverses the
+    // existing dependency and closes a cycle (possibly through other issues).
+    const edges = await db
+      .select({ blockerId: issueRelations.issueId, blockedId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.type, "blocks")));
+    const adjacency = new Map<string, string[]>();
+    for (const edge of edges) {
+      const blocked = adjacency.get(edge.blockerId) ?? [];
+      blocked.push(edge.blockedId);
+      adjacency.set(edge.blockerId, blocked);
+    }
+    const blockedBySource = new Set([issue.id]);
+    const pending = [issue.id];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      for (const blockedId of adjacency.get(current) ?? []) {
+        if (blockedBySource.has(blockedId)) continue;
+        blockedBySource.add(blockedId);
+        pending.push(blockedId);
+      }
+    }
+    return children.filter((child) => !blockedBySource.has(child.id));
+  }
+
   async function resolveContinuationWaitingOnReview(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
   ) {
     const [existingBlockers, openChildren] = await Promise.all([
       existingUnresolvedBlockerIssues(issue.companyId, issue.id),
@@ -3126,7 +3597,7 @@ export function recoveryService(
   }
 
   async function resolveDispositionRepairActionAsCovered(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     reason: string,
   ) {
     const active = await recoveryActionsSvc.getActiveForIssue(
@@ -3160,7 +3631,7 @@ export function recoveryService(
   }
 
   async function ensureDispositionRepairAction(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     latestRun: LatestIssueRun;
     fingerprint: string;
     attemptCount: number;
@@ -3238,7 +3709,7 @@ export function recoveryService(
   }
 
   async function scheduleDispositionRepairAttempt(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     latestRun: LatestIssueRun;
     action: Awaited<ReturnType<typeof ensureDispositionRepairAction>>;
     fingerprint: string;
@@ -3523,9 +3994,58 @@ export function recoveryService(
     return Boolean(run || wake);
   }
 
+  // AGE-7180: owner, internal deadline and reportsTo escalation for
+  // deliberate_wait_without_target actions (see specs/age-7180-*).
+  function deliberateWaitDeadlineOptions(companyId?: string): DeliberateWaitDeadlineOptions {
+    return {
+      companyId,
+      fallbackAgentId: readNonEmptyString(process.env.PAPERCLIP_RECOVERY_FALLBACK_AGENT_ID),
+      isAgentInvokable: async (agentId) => {
+        const agent = await getAgent(agentId);
+        return Boolean(agent && (await isAgentInvokable(agent)));
+      },
+      hasLiveTarget: async (issue) => {
+        const state = await collectDispositionRepairSourceState(db, { issue });
+        if (state.hasDurableWaitingPath) return true;
+        const running = await db
+          .select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.status, "running"),
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+            ),
+          )
+          .limit(1);
+        return running.length > 0;
+      },
+      wakeOwner: async (agentId, { issue, action, level }) => {
+        await deps.enqueueWakeup(agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_deliberate_wait_escalated",
+          idempotencyKey: `deliberate_wait_escalation:${action.id}:${level}`,
+          payload: { issueId: issue.id, recoveryActionId: action.id },
+          requestedByActorType: "system",
+          requestedByActorId: null,
+          contextSnapshot: {
+            issueId: issue.id,
+            taskId: issue.id,
+            wakeReason: "issue_deliberate_wait_escalated",
+            recoveryActionId: action.id,
+          },
+        });
+      },
+    };
+  }
+
   async function reconcileActiveRecoveryActions() {
     const rows = await db
-      .select({ action: issueRecoveryActions, issue: issues })
+      .select({
+        action: issueRecoveryActions,
+        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
+      })
       .from(issueRecoveryActions)
       .innerJoin(
         issues,
@@ -3544,17 +4064,18 @@ export function recoveryService(
       issueIds: [] as string[],
     };
     for (const { action, issue } of rows) {
-      const wakePolicy = parseObject(action.wakePolicy);
-      const wakePolicyType = readNonEmptyString(wakePolicy.type);
-      if (
-        wakePolicyType !== "bounded_recovery_owner" &&
-        wakePolicyType !== "bounded_owner_disposition_repair" &&
-        action.ownerType !== "board"
-      ) {
+      if (await hasUnverifiedNativeWorkspaceFinalizationOwner(db, action)) {
+        result.skipped += 1;
         continue;
       }
-
       if (issue.status === "done" || issue.status === "cancelled") {
+        const systemRecoveryState = readNonEmptyString(
+          parseObject(parseObject(action.evidence).systemRecovery).state,
+        );
+        if (systemRecoveryState && ["scheduled", "running", "awaiting_evidence"].includes(systemRecoveryState)) {
+          result.skipped += 1;
+          continue;
+        }
         const resolved = await recoveryActionsSvc.resolveActiveForIssue({
           companyId: action.companyId,
           sourceIssueId: action.sourceIssueId,
@@ -3567,6 +4088,16 @@ export function recoveryService(
           result.resolved += 1;
           result.issueIds.push(issue.id);
         }
+        continue;
+      }
+
+      const wakePolicy = parseObject(action.wakePolicy);
+      const wakePolicyType = readNonEmptyString(wakePolicy.type);
+      if (
+        wakePolicyType !== "bounded_recovery_owner" &&
+        wakePolicyType !== "bounded_owner_disposition_repair" &&
+        action.ownerType !== "board"
+      ) {
         continue;
       }
 
@@ -3588,14 +4119,15 @@ export function recoveryService(
           healthyOpenChildIssues(issue),
           sourceHasNewPathOutsideRecoveryAction(action),
         ]);
+      const eligibleChildren = await childrenNotBlockedBySource(issue, healthyChildren);
       const durablePathRestored =
         action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
       if (
         durablePathRestored ||
-        healthyChildren.length > 0 ||
+        eligibleChildren.length > 0 ||
         hasNewSourcePath
       ) {
-        if (healthyChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
+        if (eligibleChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
           const blockerIds = await existingUnresolvedBlockerIssueIds(
             issue.companyId,
             issue.id,
@@ -3606,13 +4138,13 @@ export function recoveryService(
               blockedByIssueIds: [
                 ...new Set([
                   ...blockerIds,
-                  ...healthyChildren.map((child) => child.id),
+                  ...eligibleChildren.map((child) => child.id),
                 ]),
               ],
             });
           } catch (err) {
-            // A child that the source already blocks would close a cycle.
-            // One bad pair must not abort startup recovery for every issue.
+            // An existing or concurrent dependency can make this child cyclic.
+            // Keep the issue guard and skip the pair without aborting startup recovery.
             logger.warn(
               { err, issueId: issue.id, actionId: action.id },
               "recovery: cannot block source on its children, skipping",
@@ -3629,7 +4161,7 @@ export function recoveryService(
           outcome: "restored",
           resolutionNote: durablePathRestored
             ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
-            : healthyChildren.length > 0
+            : eligibleChildren.length > 0
               ? "durable_path_restored:healthy_child"
               : "new_source_execution_path",
         });
@@ -3682,11 +4214,15 @@ export function recoveryService(
       // longer schedules another agent-owned wake for them.
       result.skipped += 1;
     }
+    const deadlines = await sweepDeliberateWaitDeadlines(db, deliberateWaitDeadlineOptions());
+    result.escalated += deadlines.escalated;
+    result.resolved += deadlines.covered + deadlines.resolved;
+    result.issueIds.push(...deadlines.issueIds);
     return result;
   }
 
   async function escalateDispositionRepair(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     latestRun: LatestIssueRun;
     fingerprint: string;
     attemptCount: number;
@@ -3737,6 +4273,21 @@ export function recoveryService(
         ),
       );
 
+    // AGE-7180: never leave the action on the board without an owner or a
+    // deadline. Move it to the owner's reportsTo (or the configured fallback).
+    const parked = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, action.id))
+      .then((rows) => rows[0] ?? null);
+    const routed = parked
+      ? await escalateDeliberateWaitAction(
+          db,
+          { action: parked, issue: input.issue, reason: input.terminalReason },
+          deliberateWaitDeadlineOptions(input.issue.companyId),
+        )
+      : false;
+
     const updated = await issuesSvc.update(input.issue.id, {
       status: "blocked",
     });
@@ -3748,11 +4299,13 @@ export function recoveryService(
     await issuesSvc.addComment(
       input.issue.id,
       [
-        "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.",
+        "Paperclip could not complete the bounded original-owner disposition repair without a durable source-state change.",
         "",
         `- Attempts: ${input.attemptCount}/${input.legacyEpisode?.maxAttempts ?? DISPOSITION_REPAIR_MAX_ATTEMPTS}`,
         `- Terminal reason: \`${input.terminalReason}\``,
-        "- Recovery owner: board",
+        routed
+          ? "- Recovery owner: the previous owner's manager (internal deadline set)"
+          : "- Recovery owner: board",
         "- Source ownership: unchanged; reassignment requires an explicit decision or a policy-defined serious failure.",
         "",
         "Next action: repair the liveness disposition or request an explicit source-owner decision.",
@@ -3831,15 +4384,15 @@ export function recoveryService(
   }
 
   async function decidePersistedLegacyContinuation(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     runId: string,
     state: Awaited<ReturnType<typeof collectDispositionRepairSourceState>>,
     episode: LegacyDispositionEpisode,
     dispatchRunId?: string,
   ) {
-    const [run] = await db.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, issue.companyId),
-    )).limit(1);
+    const source = await readLegacyDispositionSource(db, { companyId: issue.companyId, issueId: issue.id, runId });
+    if (source.kind === "skip") return source.decision;
+    const run = source.run;
     if (!run) return { kind: "skip" as const, reason: "missing_run" };
     const context = parseObject(run.contextSnapshot);
     if ((readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId)) !== issue.id) {
@@ -3870,13 +4423,14 @@ export function recoveryService(
           isPluginManagedIssueLifecycle(issue) || routine.length > 0 || workspaceChildren.length > 0 ||
           Boolean(goal[0]?.status && goal[0].status !== "complete") || Boolean(active && !ownsRepair),
         conversation: Boolean(issue.conversationAgentId) || isWaitingConversation(issue),
-        agentInvokable: Boolean(agent && await isAgentInvokable(agent) && isHeartbeatWakeOnDemandEnabled(agent)),
+        agentInvokable: Boolean(agent && await isAgentInvokable(agent)),
+        wakeOnDemandEnabled: Boolean(agent && isHeartbeatWakeOnDemandEnabled(agent)),
       },
     });
   }
 
   async function legacyRepairDispatchBlock(runId: string): Promise<string | null> {
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
+    const [run] = await db.select(recoveryRunFields).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
     const context = parseObject(run?.contextSnapshot);
     if (!run || !parseObject(context.legacyDispositionEpisode).id) return null;
     if (!["queued", "running", "scheduled_retry"].includes(run.status)) return "repair_not_active";
@@ -3886,7 +4440,7 @@ export function recoveryService(
     const sourceId = readNonEmptyString(context.dispositionRepairSourceRunId) ?? readNonEmptyString(context.retryOfRunId);
     const issueId = readNonEmptyString(context.issueId);
     if (!sourceId || !issueId || episode.attempt < 1 || episode.attempt > episode.maxAttempts) return "invalid_repair_binding";
-    const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, sourceId), eq(heartbeatRuns.companyId, run.companyId))).limit(1);
+    const [source] = await db.select(recoveryRunFields).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, sourceId), eq(heartbeatRuns.companyId, run.companyId))).limit(1);
     if (!source || source.agentId !== run.agentId || legacyDispositionEpisode(source).id !== episode.id) return "invalid_repair_source";
     const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).limit(1);
     if (!issue) return "missing_issue";
@@ -3898,7 +4452,9 @@ export function recoveryService(
   }
 
   async function reconcileLegacyContinuation(runId: string) {
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
+    const [run] = await db.select(recoveryRunFields).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, runId), not(eq(heartbeatRuns.runtimeMode, "native")), eq(heartbeatRuns.status, "succeeded"),
+    )).limit(1);
     if (!run || run.runtimeMode === "native" || run.status !== "succeeded") return "skipped" as const;
     const context = parseObject(run.contextSnapshot);
     const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
@@ -3909,7 +4465,7 @@ export function recoveryService(
   }
 
   async function reconcileDispositionRepair(
-    issue: typeof issues.$inferSelect,
+    issue: Pick<RecoveryIssue, "id" | "companyId">,
     latestRun: LatestIssueRun,
     options: { historicalAttemptCount?: number; legacyEpisode?: LegacyDispositionEpisode } = {},
   ): Promise<"queued" | "escalated" | "covered" | "skipped"> {
@@ -3923,6 +4479,21 @@ export function recoveryService(
       .then((rows) => rows[0] ?? null);
     if (!current || current.status === "done" || current.status === "cancelled")
       return "skipped";
+
+    // A board escalation belongs to the run that exhausted its repair episode.
+    // A later admitted run can reopen the same issue (for example after a
+    // blocker is resolved). If that run succeeds without a disposition, the
+    // old board action must not suppress the new episode forever.
+    if (current.status === "in_progress" && latestRun?.status === "succeeded" &&
+      latestRun.agentId === current.assigneeAgentId) {
+      const active = await recoveryActionsSvc.getActiveForIssue(current.companyId, current.id);
+      const escalatedRunId = readNonEmptyString(parseObject(active?.evidence).latestRunId);
+      if (active?.kind === "deliberate_wait_without_target" && active.ownerType === "board" &&
+        escalatedRunId && escalatedRunId !== latestRun.id &&
+        latestRun.createdAt > active.updatedAt) {
+        await resolveDispositionRepairActionAsCovered(current, `new_successful_run:${latestRun.id}`);
+      }
+    }
 
     const episode = options.legacyEpisode ?? (
       parseObject(parseObject(latestRun?.contextSnapshot).legacyDispositionEpisode).id && latestRun
@@ -3941,6 +4512,7 @@ export function recoveryService(
     const state = await collectDispositionRepairSourceState(db, {
       issue: current,
     });
+    let legacyWakeDisabled = false;
     if (episode) {
       if (!latestRun) return "skipped";
       const decision = await decidePersistedLegacyContinuation(current, latestRun.id, state, episode);
@@ -3953,12 +4525,15 @@ export function recoveryService(
             `durable_path_restored:${state.durablePathReason ?? "unknown"}`,
           );
         }
-        return "skipped";
+        if (decision.reason !== "wake_disabled") return "skipped";
+        legacyWakeDisabled = true;
+        // The successful provider work is already complete. With no on-demand
+        // wake, this open task needs a durable board path, not another run.
       }
       state.fingerprint = legacyDispositionFingerprint(current.companyId, current.id, latestRun.agentId, episode.id);
       // Admission rejected this same episode moments ago: do not create and
       // cancel another repair row every recovery pass while nothing changed.
-      if (isLegacyRepairAdmissionCoolingDown(current.id, state.fingerprint)) return "skipped";
+      if (decision.kind !== "skip" && isLegacyRepairAdmissionCoolingDown(current.id, state.fingerprint)) return "skipped";
     }
     if (state.hasActiveExecutionPath) return "skipped";
     if (state.hasDurableWaitingPath) {
@@ -4015,7 +4590,7 @@ export function recoveryService(
       persistedAttempt,
       historicalAttempt,
     );
-    if (episode && (!ownerInvokable || budgetBlocked)) return "skipped";
+    if (episode && (budgetBlocked || (!ownerInvokable && !legacyWakeDisabled))) return "skipped";
     if (!ownerInvokable || budgetBlocked) {
       const escalated = await escalateDispositionRepair({
         issue: current,
@@ -4070,20 +4645,76 @@ export function recoveryService(
   }
 
   async function escalateStrandedAssignedIssue(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     previousStatus: StrandedPreviousStatus;
     latestRun: LatestIssueRun;
     comment?: string;
     notice?: StrandedRecoveryNoticeSeed | null;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
+    /** The caller already blocked the issue under its own lock; only record and notify. */
+    alreadyBlocked?: typeof issues.$inferSelect;
   }) {
+    const publications: ActivityPublication[] = [];
+    const postCommitActions: IssuePostCommitAction[] = [];
+    const updated = await db.transaction(async (tx) => {
+      // Recovery observes candidates before asynchronous policy checks. Serialize
+      // its effects with operator decisions; a stale observation grants no new
+      // authority to block, assign, or create a recovery action for this task.
+      const observed = input.alreadyBlocked ?? input.issue;
+      const current = await tx.select().from(issues).where(and(
+        eq(issues.companyId, input.issue.companyId),
+        eq(issues.id, input.issue.id),
+      )).for("update").limit(1).then((rows) => rows[0] ?? null);
+      if (!current || current.hiddenAt
+        || current.status !== observed.status
+        || ["done", "cancelled"].includes(current.status)
+        || current.statusVersion !== observed.statusVersion
+        || current.lastStatusDecisionId !== observed.lastStatusDecisionId
+        || current.assigneeAgentId !== observed.assigneeAgentId
+        || current.assigneeUserId !== observed.assigneeUserId
+        || current.executionRunId !== observed.executionRunId
+        || current.checkoutRunId !== observed.checkoutRunId
+        || current.executionAgentNameKey !== observed.executionAgentNameKey
+        || current.updatedAt.getTime() !== observed.updatedAt.getTime()) {
+        return null;
+      }
+
+      // Acceptance holds the same issue lock before writing its successor.
+      // An awaiting-release handoff need not change the issue's version or
+      // owner, and generic recovery must not cancel that durable successor.
+      // Terminal intent has no successor; ordinary task recovery still owns it.
+      const pendingHandoff = await tx.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
+        eq(caseHandoffs.companyId, current.companyId),
+        eq(caseHandoffs.issueId, current.id),
+        eq(caseHandoffs.destinationKind, "agent"),
+        inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]),
+      )).limit(1).then((rows) => rows[0] ?? null);
+      if (pendingHandoff) return null;
+
+      return applyStrandedAssignedIssueEscalation(input, tx, publications, postCommitActions);
+    });
+    if (updated) {
+      for (const publication of publications) publishActivity(publication);
+      await executeIssuePostCommitActions(db, postCommitActions);
+    }
+    return updated;
+  }
+
+  async function applyStrandedAssignedIssueEscalation(
+    input: Parameters<typeof escalateStrandedAssignedIssue>[0],
+    tx: DbTransaction,
+    publications: ActivityPublication[],
+    postCommitActions: IssuePostCommitAction[],
+  ) {
+    // Bind implicit settings and policy reads to the held connection as well.
+    const transactionIssuesSvc = issueService(tx as unknown as Db);
     if (isStrandedIssueRecoveryIssue(input.issue)) {
       return escalateStrandedRecoveryIssueInPlace({
         issue: input.issue,
         previousStatus: input.previousStatus,
         latestRun: input.latestRun,
-      });
+      }, { tx, publications, postCommitActions });
     }
 
     const recoveryCause = resolveStrandedRecoveryCause(
@@ -4096,7 +4727,7 @@ export function recoveryService(
       latestRun: input.latestRun,
       recoveryCause,
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
-    });
+    }, tx);
     const isProviderQuotaWait =
       recoveryCause === "provider_quota" &&
       !recoveryAction.ownerAgentId &&
@@ -4107,16 +4738,18 @@ export function recoveryService(
         latestRun: input.latestRun,
         actionId: recoveryAction.id,
         agentId: recoveryAction.returnOwnerAgentId,
-      });
+      }, tx);
     }
     const blockerIds = await existingUnresolvedBlockerIssueIds(
       input.issue.companyId,
       input.issue.id,
+      tx,
     );
-    const updated = await issuesSvc.update(input.issue.id, {
+    const updated = input.alreadyBlocked ?? await transactionIssuesSvc.update(input.issue.id, {
       status: "blocked",
       blockedByIssueIds: blockerIds,
-    });
+      companyGuard: input.issue.companyId,
+    }, tx, publications, postCommitActions);
     if (!updated) return null;
     if (isProviderQuotaWait) return updated;
     const sourceAssigneePreserved =
@@ -4124,10 +4757,10 @@ export function recoveryService(
       updated.assigneeUserId === input.issue.assigneeUserId;
 
     const recoveryOwner = recoveryAction.ownerAgentId
-      ? await getAgent(recoveryAction.ownerAgentId)
+      ? await getAgent(recoveryAction.ownerAgentId, tx)
       : null;
     const sourceAssignee = input.issue.assigneeAgentId
-      ? await getAgent(input.issue.assigneeAgentId)
+      ? await getAgent(input.issue.assigneeAgentId, tx)
       : null;
     let notice: SuccessfulRunHandoffNotice | null = null;
     if (
@@ -4135,7 +4768,7 @@ export function recoveryService(
       input.successfulRunHandoffEvidence
     ) {
       const [sourceRun] = input.successfulRunHandoffEvidence.sourceRunId
-        ? await db
+        ? await tx
             .select({
               id: heartbeatRuns.id,
               status: heartbeatRuns.status,
@@ -4202,7 +4835,7 @@ export function recoveryService(
     if (shouldPostEscalationComment) {
       const escalationCommentMarker = `Recovery action: \`${recoveryAction.id}\``;
 
-      const hasEscalationComment = await db
+      const hasEscalationComment = await tx
         .select({
           id: issueComments.id,
           body: issueComments.body,
@@ -4233,7 +4866,7 @@ export function recoveryService(
 
       if (!hasEscalationComment) {
         if (notice) {
-          await issuesSvc.addComment(
+          await transactionIssuesSvc.addComment(
             input.issue.id,
             notice.body,
             {},
@@ -4242,9 +4875,10 @@ export function recoveryService(
               presentation: notice.presentation,
               metadata: notice.metadata,
             },
+            tx,
           );
         } else {
-          await issuesSvc.addComment(
+          await transactionIssuesSvc.addComment(
             input.issue.id,
             escalationNotice.body,
             {},
@@ -4253,12 +4887,13 @@ export function recoveryService(
               presentation: escalationNotice.presentation,
               metadata: escalationNotice.metadata,
             },
+            tx,
           );
         }
       }
     }
 
-    await logActivity(db, {
+    await logActivity(tx as unknown as Db, {
       companyId: input.issue.companyId,
       actorType: "system",
       actorId: "system",
@@ -4307,7 +4942,7 @@ export function recoveryService(
         sourceAssigneePreserved,
         blockerIssueIds: blockerIds,
       },
-    });
+    }, publications);
 
     if (!sourceAssigneePreserved) {
       logger.error(
@@ -4326,6 +4961,7 @@ export function recoveryService(
   }
 
   async function persistAdapterFailureRecoveryClassification(
+    issue: Pick<typeof issues.$inferSelect, "id" | "companyId">,
     latestRun: NonNullable<LatestIssueRun>,
     classification: NonNullable<AdapterFailureRecoveryClassification>,
   ): Promise<NonNullable<LatestIssueRun>> {
@@ -4337,17 +4973,20 @@ export function recoveryService(
     const classificationMetadata = withAdapterFailureRecoveryClassification(
       { ...latestRun, resultJson: {} }, classification,
     ).resultJson;
-    const [updated] = await db
-      .update(heartbeatRuns)
-      .set({
-        errorCode: classifiedRun.errorCode,
-        // Classification owns retry metadata, not workspace repair receipts
-        // that may have committed after this run was selected.
-        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(classificationMetadata)}::jsonb`,
-        updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, latestRun.id))
-      .returning({ resultJson: heartbeatRuns.resultJson, errorCode: heartbeatRuns.errorCode });
+    const [updated] = await db.transaction(async tx => {
+      await notifyChatRunMilestones(tx, { companyId: issue.companyId, issueId: issue.id });
+      return tx
+        .update(heartbeatRuns)
+        .set({
+          errorCode: classifiedRun.errorCode,
+          // Classification owns retry metadata, not workspace repair receipts
+          // that may have committed after this run was selected.
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(classificationMetadata)}::jsonb`,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(heartbeatRuns.id, latestRun.id), eq(heartbeatRuns.companyId, issue.companyId)))
+        .returning({ resultJson: heartbeatRuns.resultJson, errorCode: heartbeatRuns.errorCode });
+    });
 
     return updated ? { ...classifiedRun, ...updated } : classifiedRun;
   }
@@ -4380,7 +5019,7 @@ export function recoveryService(
   }
 
   async function scheduleProviderQuotaRecoveryMonitor(input: {
-    issue: typeof issues.$inferSelect;
+    issue: RecoveryIssue;
     latestRun: NonNullable<LatestIssueRun>;
     classification: Extract<
       NonNullable<AdapterFailureRecoveryClassification>,
@@ -4462,8 +5101,197 @@ export function recoveryService(
     return updated;
   }
 
+  /**
+   * AGE-8770: a task whose last run failed on provider quota resumes once the
+   * quota is back: the stated reset (or the quota backoff after the failure)
+   * has passed, or the same agent completed a run that started after the
+   * failure. The wake is keyed to the failed run, so a repeated sweep never
+   * queues a second one. A newer quota failure of the same agent makes every
+   * other task of that agent wait for its backoff, and one pass resumes at most
+   * PROVIDER_QUOTA_RESUMES_PER_AGENT_PER_PASS tasks per agent.
+   */
+  async function resumeProviderQuotaIssueIfAvailable(input: {
+    issue: RecoveryIssue;
+    latestRun: NonNullable<LatestIssueRun>;
+    agentId: string;
+    now: Date;
+    resumesThisPass: Map<string, number>;
+  }): Promise<{ kind: "resumed" } | { kind: "queued" } | { kind: "waiting"; resetAt: Date | null; stated: boolean }> {
+    const { issue, latestRun, agentId, now } = input;
+    const wakeKey = `provider_quota_resume:${issue.id}:${latestRun.id}`;
+    if (await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) return { kind: "queued" };
+    const [failed] = await db
+      .select({ finishedAt: heartbeatRuns.finishedAt, createdAt: heartbeatRuns.createdAt })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id)));
+    const failedAt = failed?.finishedAt ?? failed?.createdAt ?? null;
+    if (!failedAt) return { kind: "waiting", resetAt: null, stated: false };
+
+    const leadingQuotaFailures = (rows: Array<{ status: string; errorCode: string | null; error: string | null }>) => {
+      let count = 0;
+      for (const run of rows) {
+        if (["queued", "running", "scheduled_retry"].includes(run.status)) continue;
+        const isQuota = run.errorCode === "provider_quota" ||
+          (run.errorCode === "adapter_failed" && PROVIDER_QUOTA_ERROR_RE.test(run.error ?? ""));
+        if (!isQuota || run.status === "succeeded") break;
+        count += 1;
+      }
+      return count;
+    };
+    const runColumns = { status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, finishedAt: heartbeatRuns.finishedAt };
+    const issueRuns = await db
+      .select(runColumns)
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.agentId, agentId),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+      ))
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+      .limit(10);
+
+    const resultJson = parseObject(latestRun.resultJson);
+    const statedReset = [resultJson.providerQuotaRetryNotBefore, resultJson.retryNotBefore, resultJson.transientRetryNotBefore]
+      .map((value) => (typeof value === "string" ? new Date(value) : null))
+      .find((value) => value && !Number.isNaN(value.getTime())) ??
+      parseProviderQuotaClockReset(
+        [latestRun.error ?? "", JSON.stringify(resultJson)].join("\n"),
+        failedAt,
+      );
+    const stated = Boolean(statedReset && statedReset.getTime() > failedAt.getTime());
+    const resetAt = stated
+      ? statedReset!
+      : new Date(failedAt.getTime() + providerQuotaBackoffMs(leadingQuotaFailures(issueRuns)));
+
+    // A newer quota failure of this agent (any task) means the quota is still
+    // out: wait for that failure's backoff instead of probing with every task.
+    const agentRuns = await db
+      .select(runColumns)
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.agentId, agentId),
+        isNotNull(heartbeatRuns.finishedAt),
+      ))
+      .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id))
+      .limit(10);
+    const newest = agentRuns[0];
+    if (
+      newest?.finishedAt &&
+      newest.finishedAt.getTime() > failedAt.getTime() &&
+      leadingQuotaFailures(agentRuns) > 0
+    ) {
+      const agentReset = new Date(newest.finishedAt.getTime() + providerQuotaBackoffMs(leadingQuotaFailures(agentRuns)));
+      if (agentReset.getTime() > now.getTime()) {
+        return { kind: "waiting", resetAt: agentReset.getTime() > resetAt.getTime() ? agentReset : resetAt, stated: false };
+      }
+    }
+
+    const [provenBySuccess] = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.agentId, agentId),
+        eq(heartbeatRuns.status, "succeeded"),
+        gt(heartbeatRuns.startedAt, failedAt),
+      ))
+      .limit(1);
+    const available = resetAt.getTime() <= now.getTime() || Boolean(provenBySuccess);
+    if (!available) return { kind: "waiting", resetAt, stated };
+
+    // Canary: one resume in flight per agent while its quota is only presumed
+    // back (reset time passed). After a successful run that started post-failure
+    // the provider is proven, and up to the per-pass cap may be in flight.
+    const [inFlight] = await db.execute<{ n: number }>(sql`select (
+      (select count(*) from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = ${issue.companyId} and ${agentWakeupRequests.agentId} = ${agentId}
+          and ${agentWakeupRequests.idempotencyKey} like 'provider_quota_resume:%'
+          and (${agentWakeupRequests.status} in ('queued', 'claimed', 'deferred_issue_execution')
+            or (${agentWakeupRequests.status} <> 'skipped'
+              and ${agentWakeupRequests.createdAt} > ${new Date(now.getTime() - providerQuotaBackoffMs(99)).toISOString()}::timestamptz)))
+      + (select count(*) from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${issue.companyId} and ${heartbeatRuns.agentId} = ${agentId}
+          and ${heartbeatRuns.status} in ('queued', 'running')
+          and ${heartbeatRuns.contextSnapshot} ->> 'source' = 'issue.provider_quota_resume')
+    )::int as n`);
+    // Unproven: any resume of this agent within the last backoff window counts,
+    // so a canary that finished without a success does not open the gate.
+    const providerProven = Boolean(provenBySuccess);
+    const limit = providerProven ? PROVIDER_QUOTA_RESUMES_PER_AGENT_PER_PASS : 1;
+    if (Number(inFlight?.n ?? 0) + (input.resumesThisPass.get(agentId) ?? 0) >= limit) return { kind: "queued" };
+    const [existingWake] = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId),
+        eq(agentWakeupRequests.idempotencyKey, wakeKey),
+        or(
+          inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+          isNotNull(agentWakeupRequests.runId),
+        ),
+      ))
+      .limit(1);
+    if (existingWake) return { kind: "queued" };
+
+    // Consume the pending quota monitor first, conditionally: if it changed or
+    // already fired, another path owns this task and no wake is queued.
+    const pendingMonitor = parseObject(parseObject(issue.executionPolicy).monitor);
+    if (
+      issue.monitorNextCheckAt &&
+      readNonEmptyString(pendingMonitor.serviceName) === PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
+      readNonEmptyString(pendingMonitor.externalRef) === latestRun.id
+    ) {
+      const consumed = await db
+        .update(issues)
+        .set({
+          ...buildIssueMonitorTriggeredPatch({
+            issue,
+            policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
+            triggeredAt: now,
+          }),
+          updatedAt: now,
+        })
+        .where(and(
+          eq(issues.companyId, issue.companyId),
+          eq(issues.id, issue.id),
+          eq(issues.monitorNextCheckAt, issue.monitorNextCheckAt),
+          sql`${issues.executionPolicy} -> 'monitor' ->> 'externalRef' = ${latestRun.id}`,
+        ))
+        .returning({ id: issues.id });
+      if (consumed.length === 0) return { kind: "queued" };
+    }
+
+    const wake = await deps.enqueueWakeup(agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "provider_quota_recovery",
+      idempotencyKey: wakeKey,
+      payload: withRecoveryContext(
+        { issueId: issue.id, retryOfRunId: latestRun.id, retryReason: "provider_quota_recovery" },
+        "normal_model",
+      ),
+      requestedByActorType: "system",
+      requestedByActorId: null,
+      contextSnapshot: withRecoveryContext(
+        {
+          issueId: issue.id,
+          taskId: issue.id,
+          wakeReason: "provider_quota_recovery",
+          retryReason: "provider_quota_recovery",
+          source: "issue.provider_quota_resume",
+          retryOfRunId: latestRun.id,
+        },
+        "normal_model",
+      ),
+    });
+    if (!wake) return { kind: "waiting", resetAt: null, stated: false };
+    input.resumesThisPass.set(agentId, (input.resumesThisPass.get(agentId) ?? 0) + 1);
+    return { kind: "resumed" };
+  }
+
   function getAdapterFailureRecoveryTargetAgentId(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
   ) {
     if (issue.status !== "in_review") return issue.assigneeAgentId;
 
@@ -4478,7 +5306,7 @@ export function recoveryService(
   }
 
   function hasPendingProviderQuotaRecoveryMonitor(
-    issue: typeof issues.$inferSelect,
+    issue: RecoveryIssue,
     latestRun: LatestIssueRun,
     now: Date,
   ) {
@@ -4496,11 +5324,63 @@ export function recoveryService(
     );
   }
 
+  async function wakeStalledReviewWithoutOwner(
+    issue: { id: string; companyId: string; assigneeAgentId: string | null; updatedAt: Date | null },
+    latestRun: { id: string } | null,
+  ) {
+    const agentId = issue.assigneeAgentId;
+    if (!agentId || !issue.updatedAt) return false;
+    if (Date.now() - new Date(issue.updatedAt).getTime() < STALLED_REVIEW_GRACE_MS) return false;
+    const attention = (await issuesSvc.listReviewAttention(issue.companyId, [issue as any])).get(issue.id);
+    if (!attention || attention.state !== "stalled") return false;
+
+    const priorWakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId),
+        sql`${agentWakeupRequests.idempotencyKey} like ${`${ISSUE_REVIEW_PATH_LOST_WAKE_REASON}:${issue.id}:%`}`,
+        notInArray(agentWakeupRequests.status, ["skipped"]),
+      ));
+    if (priorWakes.length >= STALLED_REVIEW_MAX_WAKES) return false;
+
+    const decision = decideIssueReviewPathRecovery({
+      issueId: issue.id,
+      sourceRunId: latestRun?.id ?? null,
+      assigneeAgentId: agentId,
+      contextSnapshot: {
+        source: "recovery.stalled_review_sweep",
+        reviewPathConsumedRef: `stalled-review:${issue.id}:${priorWakes.length + 1}`,
+      },
+      reviewAttention: attention,
+      existingWake: false,
+    });
+    if (decision.kind !== "enqueue") return false;
+    const queued = await deps
+      .enqueueWakeup(agentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+        idempotencyKey: decision.idempotencyKey,
+        payload: decision.payload,
+        contextSnapshot: decision.contextSnapshot,
+        requestedByActorType: "system",
+        requestedByActorId: "recovery",
+      })
+      .catch((error: unknown) => {
+        if (isReviewPathRecoveryIdempotencyConflict(error)) return null;
+        throw error;
+      });
+    return Boolean(queued);
+  }
+
   async function reconcileStrandedAssignedIssues(opts?: {
     issueCreatedAtGte?: Date | null;
+    skipExternalConversationSettlement?: boolean;
+    issueIds?: string[];
   }) {
     const candidates = await db
-      .select()
+      .select(recoveryIssueFields)
       .from(issues)
       .where(
         and(
@@ -4513,19 +5393,31 @@ export function recoveryService(
           opts?.issueCreatedAtGte
             ? gte(issues.createdAt, opts.issueCreatedAtGte)
             : undefined,
+          opts?.issueIds ? inArray(issues.id, opts.issueIds) : undefined,
           isNull(issues.hiddenAt),
           not(unadmittedChatWakeupCondition(issues.id, issues.companyId)),
+          notExists(db.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
+            eq(caseHandoffs.companyId, issues.companyId),
+            eq(caseHandoffs.issueId, issues.id),
+            eq(caseHandoffs.destinationKind, "agent"),
+            inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]),
+          ))),
         ),
-      );
+      )
+      // Oldest stalled work first, so capped quota resumes serve it before newer tasks.
+      .orderBy(asc(issues.updatedAt), asc(issues.id));
 
     const result = {
       assignmentDispatched: 0,
+      orphanDeferredPromoted: 0,
       dispatchRequeued: 0,
       continuationRequeued: 0,
       dispositionRepairRequeued: 0,
       productiveContinuationObserved: 0,
       successfulContinuationObserved: 0,
       orphanBlockersAssigned: 0,
+      reviewWaitVerificationsCreated: 0,
+      reviewWaitsUnroutable: 0,
       successfulRunHandoffEscalated: 0,
       successfulRunHandoffRetried: 0,
       reviewParticipantRequeued: 0,
@@ -4536,7 +5428,12 @@ export function recoveryService(
       operatorCancelExempted: 0,
       onboardingFirstTaskExempted: 0,
       skipped: 0,
+      skippedByReason: {} as Record<string, number>,
       issueIds: [] as string[],
+    };
+    const recordSkip = (reason: string, count = 1) => {
+      result.skipped += count;
+      result.skippedByReason[reason] = (result.skippedByReason[reason] ?? 0) + count;
     };
 
     const candidateIssueIds = candidates.map((issue) => issue.id);
@@ -4563,507 +5460,173 @@ export function recoveryService(
       }
     }
 
+    const quotaResumesThisPass = new Map<string, number>();
     for (const issue of candidates) {
-      if (issue.originKind === "chat_channel") {
-        await settleSlackConversation(db, issue.companyId, issue.id);
-        const [current] = await db.select({ externalConversationState: externalConversationStateSql() })
-          .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
-        if (current?.externalConversationState === "waiting") { result.skipped += 1; continue; }
-      }
-      if (issue.conversationAgentId) {
-        const lastRun = await getLatestIssueRun(issue.companyId, issue.id);
-        if (lastRun?.status === "succeeded") {
-          if (await settleConversationTurn(db, (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, lastRun.id)))[0]!)) {
-            const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
-            if (current) Object.assign(issue, current);
+      // AGE-10245: one candidate that throws (e.g. a 422 from a stale execution
+      // workspace) must not abort the pass for every candidate after it.
+      try {
+        if (issue.originKind === "chat_channel") {
+          if (opts?.skipExternalConversationSettlement) {
+
+
+            if (await pendingExternalConversationSettlement(db, issue.companyId, issue.id)) {
+              recordSkip("external_conversation_settlement_pending");
+              continue;
+            }
+          } else {
+            await settleSlackConversation(db, issue.companyId, issue.id);
+          }
+          const [current] = await db.select({ externalConversationState: externalConversationStateSql() })
+            .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+          if (current?.externalConversationState === "waiting") { recordSkip("external_conversation_waiting"); continue; }
+        }
+        if (issue.conversationAgentId) {
+          const lastRun = await getLatestIssueRun(issue.companyId, issue.id);
+          if (lastRun?.status === "succeeded") {
+            if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id)) {
+              const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
+              if (current) Object.assign(issue, current);
+            }
+          }
+          if (!(await instanceSettingsService(db).getExperimental()).enableAgentChat) { recordSkip("agent_chat_disabled"); continue; }
+          {
+            if (await deliverConversationComments(db, issue, deps.enqueueWakeup) === "deferred") {
+              recordSkip("conversation_delivery_deferred");
+              continue;
+            }
           }
         }
-        if (!(await instanceSettingsService(db).getExperimental()).enableAgentChat) { result.skipped += 1; continue; }
-        {
-          await deliverConversationComments(db, issue, deps.enqueueWakeup);
-        }
-      }
-      if (isWaitingConversation(issue)) { result.skipped += 1; continue; }
-      const executionState = issue.status === "in_review"
-        ? parseIssueExecutionState(issue.executionState)
-        : null;
-      const pendingExecutionState = executionState?.status === "pending" ? executionState : null;
-      const currentParticipant = pendingExecutionState
-        ? pendingExecutionState.currentParticipant
-        : null;
-      const participantAgentId =
-        currentParticipant?.type === "agent"
-          ? currentParticipant.agentId
+        if (isWaitingConversation(issue)) { recordSkip("conversation_waiting"); continue; }
+        const executionState = issue.status === "in_review"
+          ? parseIssueExecutionState(issue.executionState)
           : null;
-      const agentId =
-        issue.status === "in_review" && participantAgentId
-          ? participantAgentId
-          : issue.assigneeAgentId;
-      if (!agentId) {
-        result.skipped += 1;
-        continue;
-      }
-
-      // An unfinished durable session goal owns its continuation lifecycle.
-      // A paused goal waits for explicit resume; an active goal is handled by
-      // dedicated goal recovery. Generic stranded-work recovery would race
-      // either authority and can replace the provider session owning the goal.
-      if (
-        unfinishedGoalBindings.has(`${issue.companyId}:${issue.id}:${agentId}`)
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-
-      let latestRun = await getLatestIssueRun(issue.companyId, issue.id);
-      // Terminal run/wake rows survive a restart even if finalization never
-      // reached the escalation transaction. Retry that idempotent disposition
-      // before the participant-only review branch can skip pathless reviews.
-      if (issue.status === "in_review" && latestRun
-        && isTerminalIssueRun(latestRun)
-        && isIssueReviewPathRecoveryRun(latestRun.contextSnapshot)) {
-        const [repairRun] = await db.select().from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id),
-        ));
-        if (repairRun && await escalateExhaustedIssueReviewPathRecovery(db, { run: repairRun, issueId: issue.id })) {
-          result.escalated += 1;
-          result.issueIds.push(issue.id);
+        const pendingExecutionState = executionState?.status === "pending" ? executionState : null;
+        const currentParticipant = pendingExecutionState
+          ? pendingExecutionState.currentParticipant
+          : null;
+        const participantAgentId =
+          currentParticipant?.type === "agent"
+            ? currentParticipant.agentId
+            : null;
+        const agentId =
+          issue.status === "in_review" && participantAgentId
+            ? participantAgentId
+            : issue.assigneeAgentId;
+        if (!agentId) {
+          recordSkip("assignee_missing");
           continue;
         }
-      }
-      // A native chat can finish between the earlier settlement read and this
-      // fresh run read, before its response is materialized. Its trusted
-      // finalizer owns that settlement; generic productive-work recovery must
-      // not invent another conversation turn during the publication window.
-      if (
-        issue.conversationAgentId &&
-        latestRun?.status === "succeeded" &&
-        parseObject(latestRun.resultJson).finalizationReasonCode === "conversation_turn_finished"
-      ) {
-        result.skipped += 1;
-        continue;
-      }
 
-      if (latestRun?.status === "succeeded" && issue.status !== "in_review") {
-        const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
-        if (source?.runtimeMode !== "native") {
-          const outcome = await reconcileLegacyContinuation(latestRun.id);
-          if (outcome === "queued") {
-            result.continuationRequeued += 1;
-            result.dispositionRepairRequeued += 1;
-            result.issueIds.push(issue.id);
-          } else if (outcome === "escalated") {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else result.skipped += 1;
-          continue;
-        }
-      }
-
-      const agent = await getAgent(agentId);
-      if (agent?.companyId === issue.companyId && isAgentAwaitingSetup(agent)) {
-        result.skipped += 1;
-        continue;
-      }
-      const agentInvokable =
-        agent && agent.companyId === issue.companyId
-          ? await isAgentInvokable(agent)
-          : false;
-      if (
-        agent?.status === "paused" &&
-        agent.companyId === issue.companyId &&
-        (await hasCurrentNativePassiveWait(issue, latestRun))
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-      if (issue.status !== "in_review" && !agentInvokable) {
-        const classification = classifyContinuationFailure(latestRun);
+        // An unfinished durable session goal owns its continuation lifecycle.
+        // A paused goal waits for explicit resume; an active goal is handled by
+        // dedicated goal recovery. Generic stranded-work recovery would race
+        // either authority and can replace the provider session owning the goal.
         if (
-          classification.kind === "deliberate_wait_without_target" ||
-          readDispositionRepairAttempt(latestRun)
+          unfinishedGoalBindings.has(`${issue.companyId}:${issue.id}:${agentId}`)
         ) {
-          const outcome = await reconcileDispositionRepair(issue, latestRun);
-          if (outcome === "escalated") {
+          recordSkip("session_goal_owns_task");
+          continue;
+        }
+
+        let latestRun = await getLatestIssueRun(issue.companyId, issue.id);
+        // Terminal run/wake rows survive a restart even if finalization never
+        // reached the escalation transaction. Retry that idempotent disposition
+        // before the participant-only review branch can skip pathless reviews.
+        if (issue.status === "in_review" && latestRun
+          && isTerminalIssueRun(latestRun)
+          && isIssueReviewPathRecoveryRun(latestRun.contextSnapshot)) {
+          const [repairRun] = await db.select().from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id),
+          ));
+          if (repairRun && await escalateExhaustedIssueReviewPathRecovery(db, { run: repairRun, issueId: issue.id })) {
             result.escalated += 1;
             result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-        } else {
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: issue.status as StrandedPreviousStatus,
-            latestRun,
-            comment:
-              "Paperclip cannot safely continue automatic recovery because the original assignee is not invokable. " +
-              "The source assignment is unchanged and the board must choose the next action.",
-          });
-          if (updated) {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
+            continue;
           }
         }
-        continue;
-      }
-
-      if (
-        await hasActiveExecutionPath(
-          issue.companyId,
-          issue.id,
-          issue.status === "in_review" ? agentId : null,
-        )
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-
-      if (await hasPendingWakeInteraction(issue.companyId, issue.id)) {
-        result.skipped += 1;
-        continue;
-      }
-
-      // A board-owned recovery action is already the durable, human-owned
-      // continuation path. Generic stranded-work recovery must not race that
-      // authority by launching another provider turn (most importantly after
-      // bounded native-session recovery has reached terminal exhaustion).
-      const activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
-        issue.companyId,
-        issue.id,
-      );
-      if (activeRecoveryAction?.ownerType === "board") {
-        result.skipped += 1;
-        continue;
-      }
-
-      if (
-        await isAutomaticRecoverySuppressedByPauseHold(
-          db,
-          issue.companyId,
-          issue.id,
-          treeControlSvc,
-        )
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-
-      const participantLatestRunForRecovery =
-        issue.status === "in_review" && participantAgentId
-          ? await getLatestIssueRunForAgent(
-              issue.companyId,
-              issue.id,
-              participantAgentId,
-            )
-          : null;
-      const executionRecoverySource =
-        issue.status === "in_review"
-          ? participantLatestRunForRecovery
-          : latestRun;
-      if (
-        executionRecoverySource?.agentId === agentId &&
-        (
-          await readChatControlRecoveryStop(db, {
+        // A native chat can finish between the earlier settlement read and this
+        // fresh run read, before its response is materialized. Its trusted
+        // finalizer owns that settlement; generic productive-work recovery must
+        // not invent another conversation turn during the publication window.
+        if (
+          issue.conversationAgentId &&
+          latestRun?.status === "succeeded" &&
+          parseObject(latestRun.resultJson).finalizationReasonCode === "conversation_turn_finished"
+        ) {
+          recordSkip("conversation_turn_finished");
+          continue;
+        }
+        // An active reconciliation hold owns the next step (AGE-8750). Any wake
+        // or retry this sweep queued would be cancelled at dispatch with
+        // execution_reconciliation_required, then retried as a transient
+        // failure, in a loop. Deferred wakes and comments stay saved and are
+        // delivered once the hold clears. The read is skipped for issues whose
+        // latest run succeeded and are not todo: no lane below retries those.
+        // AGE-8770: the legacy hold of the latest run itself is the one blocker the
+        // assigned, invokable agent may take over below. If that does not happen,
+        // the issue stays held exactly as before (skip right after the takeover).
+        // AGE-8990: a structured provider quota refusal is an availability wait.
+        // A legacy board hold filed for it would preempt the quota resume lane
+        // forever, so it is released to the system before the hold check.
+        if (
+          issue.status !== "in_review" &&
+          latestRun &&
+          latestRun.agentId === agentId &&
+          isUnsuccessfulTerminalIssueRun(latestRun) &&
+          isStructuredProviderQuotaRun(latestRun)
+        ) {
+          await releaseLegacyHoldForProviderQuota({
             companyId: issue.companyId,
             issueId: issue.id,
-            agentId,
-            sourceRunId: executionRecoverySource.id,
-          })
-        ).kind !== "clear"
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-      if (isOperatorCancelledRun(executionRecoverySource, agentId)) {
-        result.operatorCancelExempted += 1;
-        continue;
-      }
-      if (
-        executionRecoverySource &&
-        executionRecoverySource.agentId === agentId &&
-        ["failed", "timed_out", "interrupted", "cancelled"].includes(
-          executionRecoverySource.status,
-        )
-      ) {
-        const [source] = await db
-          .select()
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, issue.companyId),
-              eq(heartbeatRuns.id, executionRecoverySource.id),
-            ),
-          );
-        if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
-          // AGE-7221: escalation counts only a hold this pass persisted. A hold
-          // already settled for this run is left alone: rewriting the run would
-          // re-notify its status without creating a path, and the uncertain
-          // provider outcome must never be replayed from here.
-          const existingHold = await hasLegacyExecutionHold(issue.companyId, issue.id, source.id);
-          if (existingHold) {
-            if (existingHold.status !== "resolved") {
-              result.skipped += 1;
+            runId: latestRun.id,
+          });
+        }
+        let heldByOwnLegacyHold = false;
+        if (issue.status === "todo" || (latestRun && latestRun.status !== "succeeded")) {
+          const blocker = await getExecutionBlocker(db, issue.companyId, issue.id);
+          if (blocker) {
+            // Only a restart-interrupted run may be taken over; any other held run
+            // (e.g. a succeeded run with a workspace-restore hold) stays skipped.
+            const blockerAgent = latestRun?.agentId === agentId && blocker.recoveryActionId &&
+              latestRun.status === "interrupted" && RESTART_INTERRUPTION_CODES.includes(String(latestRun.errorCode))
+              ? await getAgent(agentId)
+              : null;
+            const [ownHold] = latestRun && blocker.recoveryActionId && blockerAgent?.companyId === issue.companyId
+              ? await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+                  eq(issueRecoveryActions.companyId, issue.companyId),
+                  eq(issueRecoveryActions.id, blocker.recoveryActionId),
+                  eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
+                  eq(issueRecoveryActions.fingerprint, `legacy-execution:${latestRun.id}`),
+                )).limit(1)
+              : [];
+            if (!ownHold || !(await isAgentInvokable(blockerAgent!))) {
+              recordSkip("legacy_hold_not_reconcilable");
               continue;
             }
-            // Historical hold, issue still in_progress with no live path:
-            // hand it to the owner as a durable deduplicated action. No replay.
-            const handed = await escalateStrandedAssignedIssue({
-              issue,
-              previousStatus: issue.status as StrandedPreviousStatus,
-              latestRun,
-              comment:
-                "A previous recovery hold for this stopped run is already resolved, but no continuation path is alive. " +
-                "Paperclip does not replay the provider work; the owner must choose the next action.",
-            });
-            if (handed) {
-              result.escalated += 1;
-              result.issueIds.push(issue.id);
-            } else {
-              result.skipped += 1;
-            }
-            continue;
-          }
-          const terminalized = await terminalizeLegacyExecution({
-            db,
-            run: source,
-            status: source.status,
-            fromStatuses: [source.status],
-          });
-          if (
-            terminalized &&
-            (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id)) !== null
-          ) {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-      }
-      if (await isInvocationBudgetBlocked(issue, agentId)) {
-        const classification = classifyContinuationFailure(latestRun);
-        if (
-          classification.kind === "deliberate_wait_without_target" ||
-          readDispositionRepairAttempt(latestRun)
-        ) {
-          const outcome = await reconcileDispositionRepair(issue, latestRun);
-          if (outcome === "escalated") {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-        } else {
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: issue.status as StrandedPreviousStatus,
-            latestRun,
-            recoveryCause:
-              issue.status === "in_review"
-                ? EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON
-                : undefined,
-            comment:
-              "Paperclip cannot safely continue automatic recovery because the original recovery target is over budget. " +
-              "The source assignment is unchanged and the board must choose the next action.",
-          });
-          if (updated) {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
+            heldByOwnLegacyHold = true;
           }
         }
-        continue;
-      }
-      const nativeUnblockAction = await nativeBlockedUnblockAction(
-        issue,
-        latestRun,
-      );
-      if (nativeUnblockAction) {
-        // Older native finalizers left current-track blockers in_progress.
-        // A successful provider turn is not permission to discard its pending
-        // Board request and recover the original task title as a new objective.
-        const updated =
-          latestRun &&
-          (await repairNativeBlockedWait(
-            issue,
-            latestRun,
-            nativeUnblockAction,
-          ));
-        if (updated) {
-          result.escalated += 1;
-          result.issueIds.push(issue.id);
-        } else {
-          result.skipped += 1;
-        }
-        continue;
-      }
-      if (
-        latestRun?.status === "succeeded" &&
-        (await hasPersistedDurableWaitPath(issue, latestRun))
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-      const recoveryNow = new Date();
-      const providerQuotaMonitorRun =
-        issue.status === "in_review"
-          ? participantLatestRunForRecovery
-          : latestRun;
-      if (
-        hasPendingProviderQuotaRecoveryMonitor(
-          issue,
-          providerQuotaMonitorRun,
-          recoveryNow,
-        )
-      ) {
-        result.skipped += 1;
-        continue;
-      }
-      if (
-        isStrandedIssueRecoveryIssue(issue) &&
-        isUnsuccessfulTerminalIssueRun(latestRun)
-      ) {
-        const updated = await escalateStrandedRecoveryIssueInPlace({
-          issue,
-          previousStatus: issue.status as StrandedPreviousStatus,
-          latestRun,
-        });
-        if (updated) {
-          result.escalated += 1;
-          result.issueIds.push(issue.id);
-        } else {
-          result.skipped += 1;
-        }
-        continue;
-      }
 
-      const adapterFailureClassification =
-        issue.status !== "in_review" &&
-        latestRun &&
-        isUnsuccessfulTerminalIssueRun(latestRun)
-          ? classifyAdapterFailureForRecovery(latestRun, recoveryNow)
+        // A non-invokable owner can never run the legacy continuation; the
+        // repair would skip silently forever. Fall through to the board
+        // escalation below (assignment unchanged, no wake).
+        const legacyOwner = latestRun?.status === "succeeded" && issue.status !== "in_review"
+          ? await getAgent(agentId)
           : null;
-      if (latestRun && adapterFailureClassification) {
-        const targetAgentId = getAdapterFailureRecoveryTargetAgentId(issue);
-        if (!targetAgentId || latestRun.agentId !== targetAgentId) {
-          result.skipped += 1;
-          continue;
-        }
-
-        if (adapterFailureClassification.kind === "provider_quota") {
-          const monitored = await scheduleProviderQuotaRecoveryMonitor({
-            issue,
-            latestRun,
-            classification: adapterFailureClassification,
-          });
-          if (monitored) {
-            latestRun = await persistAdapterFailureRecoveryClassification(
-              latestRun,
-              adapterFailureClassification,
-            );
-            result.providerQuotaMonitored += 1;
-            result.issueIds.push(issue.id);
-            continue;
-          }
-          result.skipped += 1;
-          continue;
-        } else {
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: issue.status as StrandedPreviousStatus,
-            latestRun,
-            recoveryCause: "configuration_incomplete",
-            comment:
-              "Paperclip classified the latest adapter failure as `configuration_incomplete`. " +
-              "Moving the issue to `blocked` with the configuration fix recorded instead of creating a recovery takeover.",
-          });
-          if (updated) {
-            latestRun = await persistAdapterFailureRecoveryClassification(
-              latestRun,
-              adapterFailureClassification,
-            );
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-      }
-
-      const acceptedContinuationInteraction =
-        await getLatestAcceptedContinuationInteraction(
-          issue.companyId,
-          issue.id,
+        const legacyOwnerUninvokable = Boolean(
+          legacyOwner &&
+          legacyOwner.companyId === issue.companyId &&
+          !isAgentAwaitingSetup(legacyOwner) &&
+          legacyOwner.status !== "paused" &&
+          !(await isAgentInvokable(legacyOwner)) &&
+          !(await hasPendingWakeInteraction(issue.companyId, issue.id)) &&
+          (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id))?.ownerType !== "board" &&
+          !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)),
         );
-      const acceptedInteractionResolvedAt = acceptedContinuationInteraction
-        ? (acceptedContinuationInteraction.resolvedAt ??
-          acceptedContinuationInteraction.updatedAt)
-        : null;
-      if (
-        acceptedContinuationInteraction &&
-        acceptedInteractionResolvedAt &&
-        !pendingExecutionState
-      ) {
-        const legacyReviewParkAttempts =
-          await summarizeRecentContinuationRetries(
-            issue.companyId,
-            issue.id,
-            agentId,
-            CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE,
-            acceptedInteractionResolvedAt,
-          );
-        const successfulRunSinceResolution = await hasSuccessfulIssueRunSince(
-          issue.companyId,
-          issue.id,
-          agentId,
-          acceptedInteractionResolvedAt,
-          acceptedContinuationInteraction.id,
-        );
-
-        if (!successfulRunSinceResolution) {
-          if (!agentInvokable) {
-            result.skipped += 1;
-            continue;
-          }
-
-          if (await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) {
-            result.skipped += 1;
-            continue;
-          }
-
-          if (await isInvocationBudgetBlocked(issue, agentId)) {
-            result.skipped += 1;
-            continue;
-          }
-
-          const latestPostResolutionRun = await getLatestIssueRunSince(
-            issue.companyId,
-            issue.id,
-            agentId,
-            acceptedInteractionResolvedAt,
-          );
-          if (
-            classifyContinuationFailure(latestPostResolutionRun).kind ===
-            "deliberate_wait_without_target"
-          ) {
-            const resolved = await resolveContinuationWaitingOnReview(issue);
-            if (resolved) {
-              result.waitingOnReviewResolved += 1;
-              result.issueIds.push(issue.id);
-              continue;
-            }
-            const outcome = await reconcileDispositionRepair(
-              issue,
-              latestPostResolutionRun,
-              {
-                historicalAttemptCount: legacyReviewParkAttempts.consecutive,
-              },
-            );
+        if (latestRun?.status === "succeeded" && issue.status !== "in_review" && !legacyOwnerUninvokable) {
+          const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
+          if (source?.runtimeMode !== "native") {
+            const outcome = await reconcileLegacyContinuation(latestRun.id);
             if (outcome === "queued") {
               result.continuationRequeued += 1;
               result.dispositionRepairRequeued += 1;
@@ -5071,84 +5634,723 @@ export function recoveryService(
             } else if (outcome === "escalated") {
               result.escalated += 1;
               result.issueIds.push(issue.id);
-            } else {
-              result.skipped += 1;
-            }
+            } else recordSkip("conversation_repair_not_applied");
             continue;
           }
-          const { consecutive } = legacyReviewParkAttempts;
-          if (
-            consecutive >= INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS &&
-            latestPostResolutionRun
-          ) {
-            const resolved = await resolveContinuationWaitingOnReview(issue);
-            if (resolved) {
-              result.waitingOnReviewResolved += 1;
-              result.issueIds.push(issue.id);
-              continue;
-            }
+        }
 
+        const agent = await getAgent(agentId);
+        if (agent?.companyId === issue.companyId && isAgentAwaitingSetup(agent)) {
+          recordSkip("agent_awaiting_setup");
+          continue;
+        }
+        const agentInvokable =
+          agent && agent.companyId === issue.companyId
+            ? await isAgentInvokable(agent)
+            : false;
+        if (
+          agent?.status === "paused" &&
+          agent.companyId === issue.companyId &&
+          (await hasCurrentNativePassiveWait(issue, latestRun))
+        ) {
+          recordSkip("native_passive_wait");
+          continue;
+        }
+        // A person paused this agent (or stopped its run) on purpose. Escalating its
+        // assigned work to `blocked` while the pause lasts fights that decision and
+        // strands the issue after resume; leave it for the resumed agent.
+        if (
+          agent?.status === "paused" &&
+          agent.companyId === issue.companyId &&
+          latestRun?.agentId === agentId &&
+          latestRun.status === "cancelled" &&
+          (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
+        ) {
+          recordSkip("operator_or_agent_paused");
+          continue;
+        }
+        // AGE-8770: a quota-stalled task of a paused agent stays as it is; the
+        // pause is the operator's decision and quota recovery resumes it later.
+        if (
+          issue.status !== "in_review" &&
+          agent?.status === "paused" &&
+          agent.companyId === issue.companyId &&
+          latestRun?.agentId === agentId &&
+          isUnsuccessfulTerminalIssueRun(latestRun) &&
+          classifyAdapterFailureForRecovery(latestRun, new Date())?.kind === "provider_quota"
+        ) {
+          recordSkip("provider_quota_agent_paused");
+          continue;
+        }
+        if (issue.status !== "in_review" && !agentInvokable) {
+          if (
+            latestRun?.agentId === agentId &&
+            (await readChatControlRecoveryStop(db, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              agentId,
+              sourceRunId: latestRun.id,
+            })).kind !== "clear"
+          ) {
+            recordSkip("chat_control_stop");
+            continue;
+          }
+          if (isOperatorCancelledRun(latestRun, agentId)) {
+            result.operatorCancelExempted += 1;
+            continue;
+          }
+          const classification = classifyContinuationFailure(latestRun);
+          if (
+            classification.kind === "deliberate_wait_without_target" ||
+            readDispositionRepairAttempt(latestRun)
+          ) {
+            const outcome = await reconcileDispositionRepair(issue, latestRun);
+            if (outcome === "escalated") {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+          } else {
             const updated = await escalateStrandedAssignedIssue({
               issue,
               previousStatus: issue.status as StrandedPreviousStatus,
-              latestRun: latestPostResolutionRun,
+              latestRun,
               comment:
-                `Paperclip stopped requeueing accepted interaction \`${acceptedContinuationInteraction.id}\` after ` +
-                `${consecutive} consecutive continuation wakes were cancelled while waiting on review. ` +
-                "Moving the issue to `blocked` so the missing execution path is visible for intervention.",
+                "Paperclip cannot safely continue automatic recovery because the original assignee is not invokable. " +
+                "The source assignment is unchanged and the board must choose the next action.",
             });
             if (updated) {
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
+            }
+          }
+          continue;
+        }
+
+        if (
+          await hasActiveExecutionPath(
+            issue.companyId,
+            issue.id,
+            issue.status === "in_review" ? agentId : null,
+          )
+        ) {
+          recordSkip("live_execution_path");
+          continue;
+        }
+
+        if (await hasPendingWakeInteraction(issue.companyId, issue.id)) {
+          recordSkip("pending_interaction");
+          continue;
+        }
+
+        // A board-owned recovery action is already the durable, human-owned
+        // continuation path. Generic stranded-work recovery must not race that
+        // authority by launching another provider turn (most importantly after
+        // bounded native-session recovery has reached terminal exhaustion).
+        const activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
+          issue.companyId,
+          issue.id,
+        );
+        // The one board action the agent may take over is the legacy hold of the run itself.
+        const isOwnLegacyHold =
+          activeRecoveryAction?.cause === LEGACY_RECOVERY_CAUSE &&
+          latestRun != null &&
+          activeRecoveryAction.fingerprint === `legacy-execution:${latestRun.id}`;
+        if (activeRecoveryAction?.ownerType === "board" && !isOwnLegacyHold) {
+          recordSkip("board_recovery_action");
+          continue;
+        }
+
+        // AGE-8770: an interrupted legacy run is reconciled by its assigned agent,
+        // not parked until the board does it. The agent verifies recorded work and
+        // continues in a fresh turn; the hold is closed here so later passes do not
+        // wake again. Bounded per run chain; beyond it the board hold/escalation below applies.
+        if (
+          issue.status !== "in_review" &&
+          latestRun?.agentId === agentId &&
+          ["failed", "timed_out", "interrupted", "cancelled"].includes(latestRun.status) &&
+          !isOperatorCancelledRun(latestRun, agentId) &&
+          (
+            await readChatControlRecoveryStop(db, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              agentId,
+              sourceRunId: latestRun.id,
+            })
+          ).kind === "clear" &&
+          !(await isInvocationBudgetBlocked(issue, agentId)) &&
+          !(await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc))
+        ) {
+          const reconciliation = await reconcileLegacyHoldWithAgent(db, {
+            companyId: issue.companyId,
+            issueId: issue.id,
+            agentId,
+            sourceRunId: latestRun.id,
+            deliver: (actionId) => deliverReconciledExecutions(
+              db, deps.enqueueWakeup as unknown as Parameters<typeof deliverReconciledExecutions>[1], { actionId }),
+          });
+          if (reconciliation === "reconciled") {
+            result.continuationRequeued += 1;
+            result.issueIds.push(issue.id);
+            continue;
+          }
+          if (reconciliation === "already_reconciled") {
+            recordSkip("legacy_hold_already_reconciled");
+            continue;
+          }
+        }
+        if (activeRecoveryAction?.ownerType === "board" || heldByOwnLegacyHold) {
+          recordSkip("board_recovery_action");
+          continue;
+        }
+
+        if (
+          await isAutomaticRecoverySuppressedByPauseHold(
+            db,
+            issue.companyId,
+            issue.id,
+            treeControlSvc,
+          )
+        ) {
+          recordSkip("blocked_dependency");
+          continue;
+        }
+
+        const participantLatestRunForRecovery =
+          issue.status === "in_review" && participantAgentId
+            ? await getLatestIssueRunForAgent(
+                issue.companyId,
+                issue.id,
+                participantAgentId,
+              )
+            : null;
+        const executionRecoverySource =
+          issue.status === "in_review"
+            ? participantLatestRunForRecovery
+            : latestRun;
+        if (
+          executionRecoverySource?.agentId === agentId &&
+          (
+            await readChatControlRecoveryStop(db, {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              agentId,
+              sourceRunId: executionRecoverySource.id,
+            })
+          ).kind !== "clear"
+        ) {
+          recordSkip("chat_control_stop");
+          continue;
+        }
+        if (isOperatorCancelledRun(executionRecoverySource, agentId)) {
+          result.operatorCancelExempted += 1;
+          continue;
+        }
+        if (
+          executionRecoverySource &&
+          executionRecoverySource.agentId === agentId &&
+          ["failed", "timed_out", "interrupted", "cancelled"].includes(
+            executionRecoverySource.status,
+          )
+        ) {
+          const [source] = await db
+            .select(legacyReconciliationRunFields)
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, issue.companyId),
+                eq(heartbeatRuns.id, executionRecoverySource.id),
+              ),
+            );
+          // AGE-8990: a structured quota refusal is handled by the quota lane below.
+          const quotaWait = issue.status !== "in_review" &&
+            source?.id === latestRun?.id &&
+            isStructuredProviderQuotaRun(latestRun);
+          if (source && !quotaWait && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
+            // AGE-7221: escalation counts only a hold this pass persisted. A hold
+            // already settled for this run is left alone: rewriting the run would
+            // re-notify its status without creating a path, and the uncertain
+            // provider outcome must never be replayed from here.
+            const existingHold = await hasLegacyExecutionHold(issue.companyId, issue.id, source.id);
+            if (existingHold) {
+              if (existingHold.status !== "resolved") {
+                recordSkip("legacy_execution_hold");
+                continue;
+              }
+              // Historical hold, issue still in_progress with no live path:
+              // hand it to the owner as a durable deduplicated action. No replay.
+              const handed = await escalateStrandedAssignedIssue({
+                issue,
+                previousStatus: issue.status as StrandedPreviousStatus,
+                latestRun,
+                comment:
+                  "A previous recovery hold for this stopped run is already resolved, but no continuation path is alive. " +
+                  "Paperclip does not replay the provider work; the owner must choose the next action.",
+              });
+              if (handed) {
+                result.escalated += 1;
+                result.issueIds.push(issue.id);
+              } else {
+                recordSkip("legacy_execution_hold");
+              }
+              continue;
+            }
+            const terminalized = await terminalizeLegacyExecution({
+              db,
+              run: source,
+              status: source.status,
+              fromStatuses: [source.status],
+            });
+            if (
+              terminalized &&
+              (await hasLegacyExecutionHold(issue.companyId, issue.id, source.id)) !== null
+            ) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("legacy_hold_write_not_applied");
+            }
+            continue;
+          }
+        }
+        if (await isInvocationBudgetBlocked(issue, agentId)) {
+          const classification = classifyContinuationFailure(latestRun);
+          if (
+            classification.kind === "deliberate_wait_without_target" ||
+            readDispositionRepairAttempt(latestRun)
+          ) {
+            const outcome = await reconcileDispositionRepair(issue, latestRun);
+            if (outcome === "escalated") {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+          } else {
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: issue.status as StrandedPreviousStatus,
+              latestRun,
+              recoveryCause:
+                issue.status === "in_review"
+                  ? EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON
+                  : undefined,
+              comment:
+                "Paperclip cannot safely continue automatic recovery because the original recovery target is over budget. " +
+                "The source assignment is unchanged and the board must choose the next action.",
+            });
+            if (updated) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+          }
+          continue;
+        }
+        const nativeUnblockAction = await nativeBlockedUnblockAction(
+          issue,
+          latestRun,
+        );
+        if (nativeUnblockAction) {
+          // Older native finalizers left current-track blockers in_progress.
+          // A successful provider turn is not permission to discard its pending
+          // Board request and recover the original task title as a new objective.
+          const updated =
+            latestRun &&
+            (await repairNativeBlockedWait(
+              issue,
+              latestRun,
+              nativeUnblockAction,
+            ));
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            recordSkip("recovery_write_not_applied");
+          }
+          continue;
+        }
+        if (
+          latestRun?.status === "succeeded" &&
+          (await hasPersistedDurableWaitPath(issue, latestRun))
+        ) {
+          recordSkip("durable_wait_path");
+          continue;
+        }
+        const recoveryNow = new Date();
+        const providerQuotaMonitorRun =
+          issue.status === "in_review"
+            ? participantLatestRunForRecovery
+            : latestRun;
+        if (
+          hasPendingProviderQuotaRecoveryMonitor(
+            issue,
+            providerQuotaMonitorRun,
+            recoveryNow,
+          )
+        ) {
+          // AGE-8770: a pending monitor must not hold back a task whose provider
+          // is already available again (shortcut), nor wait out a stale hour.
+          if (
+            issue.status !== "in_review" &&
+            latestRun &&
+            latestRun.agentId === agentId &&
+            isUnsuccessfulTerminalIssueRun(latestRun) &&
+            classifyAdapterFailureForRecovery(latestRun, recoveryNow)?.kind === "provider_quota"
+          ) {
+            const shortcut = await resumeProviderQuotaIssueIfAvailable({
+              issue,
+              latestRun,
+              agentId,
+              now: recoveryNow,
+              resumesThisPass: quotaResumesThisPass,
+            });
+            if (shortcut.kind === "resumed") {
+              result.continuationRequeued += 1;
+              result.issueIds.push(issue.id);
+              continue;
+            }
+          }
+          recordSkip("provider_quota_monitor_active");
+          continue;
+        }
+        if (
+          isStrandedIssueRecoveryIssue(issue) &&
+          isUnsuccessfulTerminalIssueRun(latestRun)
+        ) {
+          const updated = await escalateStrandedRecoveryIssueInPlace({
+            issue,
+            previousStatus: issue.status as StrandedPreviousStatus,
+            latestRun,
+          });
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            recordSkip("recovery_write_not_applied");
+          }
+          continue;
+        }
+
+        const adapterFailureClassification =
+          issue.status !== "in_review" &&
+          latestRun &&
+          isUnsuccessfulTerminalIssueRun(latestRun)
+            ? classifyAdapterFailureForRecovery(latestRun, recoveryNow)
+            : null;
+        if (latestRun && adapterFailureClassification) {
+          const targetAgentId = getAdapterFailureRecoveryTargetAgentId(issue);
+          if (!targetAgentId || latestRun.agentId !== targetAgentId) {
+            recordSkip("adapter_failure_target_changed");
+            continue;
+          }
+
+          if (adapterFailureClassification.kind === "provider_quota") {
+            // AGE-8770: once the provider is available again the task resumes
+            // here; while the quota is exhausted it only waits on the monitor.
+            const resumed = await resumeProviderQuotaIssueIfAvailable({
+              issue,
+              latestRun,
+              agentId,
+              now: recoveryNow,
+              resumesThisPass: quotaResumesThisPass,
+            });
+            if (resumed.kind === "resumed") {
+              result.continuationRequeued += 1;
+              result.issueIds.push(issue.id);
+              continue;
+            }
+            if (resumed.kind === "queued") {
+              recordSkip("provider_quota_resume_queued");
+              continue;
+            }
+            const monitored = await scheduleProviderQuotaRecoveryMonitor({
+              issue,
+              latestRun,
+              classification:
+                resumed.resetAt && resumed.resetAt.getTime() > recoveryNow.getTime()
+                  ? { ...adapterFailureClassification, retryAt: resumed.resetAt, parsedResetTime: resumed.stated }
+                  : adapterFailureClassification,
+            });
+            if (monitored) {
+              latestRun = await persistAdapterFailureRecoveryClassification(
+                issue,
+                latestRun,
+                adapterFailureClassification,
+              );
+              result.providerQuotaMonitored += 1;
+              result.issueIds.push(issue.id);
+              continue;
+            }
+            recordSkip("provider_quota_monitor_not_scheduled");
+            continue;
+          } else {
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: issue.status as StrandedPreviousStatus,
+              latestRun,
+              recoveryCause: "configuration_incomplete",
+              comment:
+                "Paperclip classified the latest adapter failure as `configuration_incomplete`. " +
+                "Moving the issue to `blocked` with the configuration fix recorded instead of creating a recovery takeover.",
+            });
+            if (updated) {
+              latestRun = await persistAdapterFailureRecoveryClassification(
+                issue,
+                latestRun,
+                adapterFailureClassification,
+              );
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+            continue;
+          }
+        }
+
+        const acceptedContinuationInteraction =
+          await getLatestAcceptedContinuationInteraction(
+            issue.companyId,
+            issue.id,
+          );
+        const acceptedInteractionResolvedAt = acceptedContinuationInteraction
+          ? (acceptedContinuationInteraction.resolvedAt ??
+            acceptedContinuationInteraction.updatedAt)
+          : null;
+        if (
+          acceptedContinuationInteraction &&
+          acceptedInteractionResolvedAt &&
+          !pendingExecutionState
+        ) {
+          const legacyReviewParkAttempts =
+            await summarizeRecentContinuationRetries(
+              issue.companyId,
+              issue.id,
+              agentId,
+              CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE,
+              acceptedInteractionResolvedAt,
+            );
+          const successfulRunSinceResolution = await hasSuccessfulIssueRunSince(
+            issue.companyId,
+            issue.id,
+            agentId,
+            acceptedInteractionResolvedAt,
+            acceptedContinuationInteraction.id,
+          );
+
+          if (!successfulRunSinceResolution) {
+            if (!agentInvokable) {
+              recordSkip("agent_not_invokable");
+              continue;
+            }
+
+            if (await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) {
+              recordSkip("queued_wake_exists");
+              continue;
+            }
+
+            if (await isInvocationBudgetBlocked(issue, agentId)) {
+              recordSkip("invocation_budget_blocked");
+              continue;
+            }
+
+            const latestPostResolutionRun = await getLatestIssueRunSince(
+              issue.companyId,
+              issue.id,
+              agentId,
+              acceptedInteractionResolvedAt,
+            );
+            if (
+              classifyContinuationFailure(latestPostResolutionRun).kind ===
+              "deliberate_wait_without_target"
+            ) {
+              const resolved = await resolveContinuationWaitingOnReview(issue);
+              if (resolved) {
+                result.waitingOnReviewResolved += 1;
+                result.issueIds.push(issue.id);
+                continue;
+              }
+              const outcome = await reconcileDispositionRepair(
+                issue,
+                latestPostResolutionRun,
+                {
+                  historicalAttemptCount: legacyReviewParkAttempts.consecutive,
+                },
+              );
+              if (outcome === "queued") {
+                result.continuationRequeued += 1;
+                result.dispositionRepairRequeued += 1;
+                result.issueIds.push(issue.id);
+              } else if (outcome === "escalated") {
+                result.escalated += 1;
+                result.issueIds.push(issue.id);
+              } else {
+                recordSkip("recovery_write_not_applied");
+              }
+              continue;
+            }
+            const { consecutive } = legacyReviewParkAttempts;
+            if (
+              consecutive >= INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS &&
+              latestPostResolutionRun
+            ) {
+              const resolved = await resolveContinuationWaitingOnReview(issue);
+              if (resolved) {
+                result.waitingOnReviewResolved += 1;
+                result.issueIds.push(issue.id);
+                continue;
+              }
+
+              const updated = await escalateStrandedAssignedIssue({
+                issue,
+                previousStatus: issue.status as StrandedPreviousStatus,
+                latestRun: latestPostResolutionRun,
+                comment:
+                  `Paperclip stopped requeueing accepted interaction \`${acceptedContinuationInteraction.id}\` after ` +
+                  `${consecutive} consecutive continuation wakes were cancelled while waiting on review. ` +
+                  "Moving the issue to `blocked` so the missing execution path is visible for intervention.",
+              });
+              if (updated) {
+                result.escalated += 1;
+                result.issueIds.push(issue.id);
+              } else {
+                recordSkip("recovery_write_not_applied");
+              }
+              continue;
+            }
+
+            const queued = await enqueueStrandedIssueRecovery({
+              issueId: issue.id,
+              agentId,
+              reason: "issue_continuation_needed",
+              retryReason: "issue_continuation_needed",
+              source: "issue.interaction_continuation_recovery",
+              retryOfRunId:
+                latestPostResolutionRun?.id ??
+                acceptedContinuationInteraction.sourceRunId ??
+                latestRun?.id ??
+                null,
+              extraContext: {
+                mutation: "interaction",
+                interactionId: acceptedContinuationInteraction.id,
+                interactionKind: acceptedContinuationInteraction.kind,
+                interactionStatus: acceptedContinuationInteraction.status,
+                interactionContinuationPolicy:
+                  acceptedContinuationInteraction.continuationPolicy,
+                interactionResolvedAt:
+                  acceptedInteractionResolvedAt.toISOString(),
+              },
+            });
+            if (queued) {
+              result.continuationRequeued += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("wake_not_admitted");
+            }
+            continue;
+          }
+        }
+
+        if (issue.status === "in_review") {
+          if (!participantAgentId || !pendingExecutionState) {
+            // In review with an agent assignee and nobody owning the next step:
+            // after the grace period wake the assignee (bounded attempts). The
+            // exhausted-path escalation then hands it to the board.
+            if (agentInvokable && await wakeStalledReviewWithoutOwner(issue, latestRun)) {
+              result.reviewParticipantRequeued += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("review_participant_missing");
+            }
+            continue;
+          }
+          const participantLatestRun = participantLatestRunForRecovery;
+
+          if (
+            !participantLatestRun ||
+            !isTerminalIssueRun(participantLatestRun)
+          ) {
+            if (!agentInvokable) {
+              const updated = await escalateStrandedAssignedIssue({
+                issue,
+                previousStatus: "in_review",
+                latestRun: participantLatestRun,
+                notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+                recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+              });
+              if (updated) {
+                result.escalated += 1;
+                result.issueIds.push(issue.id);
+              } else {
+                recordSkip("recovery_write_not_applied");
+              }
+            } else {
+              recordSkip("review_run_not_terminal");
             }
             continue;
           }
 
-          const queued = await enqueueStrandedIssueRecovery({
-            issueId: issue.id,
-            agentId,
-            reason: "issue_continuation_needed",
-            retryReason: "issue_continuation_needed",
-            source: "issue.interaction_continuation_recovery",
-            retryOfRunId:
-              latestPostResolutionRun?.id ??
-              acceptedContinuationInteraction.sourceRunId ??
-              latestRun?.id ??
-              null,
-            extraContext: {
-              mutation: "interaction",
-              interactionId: acceptedContinuationInteraction.id,
-              interactionKind: acceptedContinuationInteraction.kind,
-              interactionStatus: acceptedContinuationInteraction.status,
-              interactionContinuationPolicy:
-                acceptedContinuationInteraction.continuationPolicy,
-              interactionResolvedAt:
-                acceptedInteractionResolvedAt.toISOString(),
-            },
-          });
-          if (queued) {
-            result.continuationRequeued += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
+          const participantAdapterFailureClassification =
+            isUnsuccessfulTerminalIssueRun(participantLatestRun)
+              ? classifyAdapterFailureForRecovery(
+                  participantLatestRun,
+                  recoveryNow,
+                )
+              : null;
+          if (
+            participantAdapterFailureClassification?.kind === "provider_quota"
+          ) {
+            const monitored = await scheduleProviderQuotaRecoveryMonitor({
+              issue,
+              latestRun: participantLatestRun,
+              classification: participantAdapterFailureClassification,
+            });
+            if (monitored) {
+              latestRun = await persistAdapterFailureRecoveryClassification(
+                issue,
+                participantLatestRun,
+                participantAdapterFailureClassification,
+              );
+              result.providerQuotaMonitored += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("provider_quota_monitor_not_scheduled");
+            }
+            continue;
           }
-          continue;
-        }
-      }
+          if (
+            participantAdapterFailureClassification?.kind ===
+            "configuration_incomplete"
+          ) {
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: "in_review",
+              latestRun: participantLatestRun,
+              recoveryCause: "configuration_incomplete",
+              comment:
+                "Paperclip classified the active review participant's latest adapter failure as " +
+                "`configuration_incomplete`. Moving the issue to `blocked` with the configuration fix " +
+                "recorded instead of repeatedly requeueing the reviewer.",
+            });
+            if (updated) {
+              latestRun = await persistAdapterFailureRecoveryClassification(
+                issue,
+                participantLatestRun,
+                participantAdapterFailureClassification,
+              );
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+            continue;
+          }
 
-      if (issue.status === "in_review") {
-        if (!participantAgentId || !pendingExecutionState) {
-          result.skipped += 1;
-          continue;
-        }
-        const participantLatestRun = participantLatestRunForRecovery;
-
-        if (
-          !participantLatestRun ||
-          !isTerminalIssueRun(participantLatestRun)
-        ) {
           if (!agentInvokable) {
             const updated = await escalateStrandedAssignedIssue({
               issue,
@@ -5161,509 +6363,211 @@ export function recoveryService(
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
             }
-          } else {
-            result.skipped += 1;
+            continue;
           }
-          continue;
-        }
 
-        const participantAdapterFailureClassification =
-          isUnsuccessfulTerminalIssueRun(participantLatestRun)
-            ? classifyAdapterFailureForRecovery(
-                participantLatestRun,
-                recoveryNow,
-              )
-            : null;
-        if (
-          participantAdapterFailureClassification?.kind === "provider_quota"
-        ) {
-          const monitored = await scheduleProviderQuotaRecoveryMonitor({
-            issue,
-            latestRun: participantLatestRun,
-            classification: participantAdapterFailureClassification,
-          });
-          if (monitored) {
-            latestRun = await persistAdapterFailureRecoveryClassification(
+          if (
+            didAutomaticRecoveryFail(
               participantLatestRun,
-              participantAdapterFailureClassification,
-            );
-            result.providerQuotaMonitored += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-        if (
-          participantAdapterFailureClassification?.kind ===
-          "configuration_incomplete"
-        ) {
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: "in_review",
-            latestRun: participantLatestRun,
-            recoveryCause: "configuration_incomplete",
-            comment:
-              "Paperclip classified the active review participant's latest adapter failure as " +
-              "`configuration_incomplete`. Moving the issue to `blocked` with the configuration fix " +
-              "recorded instead of repeatedly requeueing the reviewer.",
-          });
-          if (updated) {
-            latestRun = await persistAdapterFailureRecoveryClassification(
-              participantLatestRun,
-              participantAdapterFailureClassification,
-            );
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-
-        if (!agentInvokable) {
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: "in_review",
-            latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
-            recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
-          });
-          if (updated) {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-
-        if (
-          didAutomaticRecoveryFail(
-            participantLatestRun,
-            EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
-          )
-        ) {
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: "in_review",
-            latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
-            recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
-          });
-          if (updated) {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-
-        if (
-          await hasQueuedIssueWake(
-            issue.companyId,
-            issue.id,
-            participantAgentId,
-          )
-        ) {
-          result.skipped += 1;
-          continue;
-        }
-
-        if (await isInvocationBudgetBlocked(issue, participantAgentId)) {
-          result.skipped += 1;
-          continue;
-        }
-
-        const reviewOutcome: { retryExhausted?: boolean } = {};
-        const queued = await enqueueStrandedIssueRecovery({
-          issueId: issue.id,
-          agentId: participantAgentId,
-          reason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
-          retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
-          source: "issue.execution_review_recovery",
-          retryOfRunId: participantLatestRun.id,
-          extraContext: {
-            currentStageId: pendingExecutionState.currentStageId ?? null,
-            currentStageType: pendingExecutionState.currentStageType ?? null,
-            reviewRecoveryInstruction:
-              "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
-          },
-          outcome: reviewOutcome,
-        });
-        if (queued) {
-          result.reviewParticipantRequeued += 1;
-          result.issueIds.push(issue.id);
-        } else if (
-          reviewOutcome.retryExhausted &&
-          !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
-        ) {
-          // Same exhaustion as the other lanes: the reviewer run's bounded
-          // retries are spent, so escalate as the review-recovery failure it
-          // is instead of skipping on every sweep with no live path. The
-          // live-path re-read guards the write against a run or wake that
-          // started after the loop's check — for ANY agent, not only the
-          // participant: `blocked` is issue-wide, so another agent still
-          // working the issue must never be blocked under.
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: "in_review",
-            latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
-            recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
-          });
-          if (updated) {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-        } else {
-          result.skipped += 1;
-        }
-        continue;
-      }
-
-      if (issue.status === "todo") {
-        if (!latestRun) {
-          // The onboarding first task is deliberately created without a wake:
-          // nothing runs and no token is spent until the user types. It is not
-          // stranded work, so liveness dispatch must leave it alone until a
-          // user comment exists (that comment wakes the assignee through the
-          // normal comment path, and only then may recovery treat a lost wake
-          // as stranded).
-          if (await isOnboardingFirstTaskAwaitingUser(issue)) {
-            result.onboardingFirstTaskExempted += 1;
-            continue;
-          }
-
-          if (await hasQueuedIssueWake(issue.companyId, issue.id)) {
-            result.skipped += 1;
-            continue;
-          }
-
-          if (await isInvocationBudgetBlocked(issue, agentId)) {
-            result.skipped += 1;
-            continue;
-          }
-
-          const queued = await enqueueInitialAssignedTodoDispatch(
-            issue,
-            agentId,
-          );
-          if (queued) {
-            result.assignmentDispatched += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-
-        if (
-          latestRun.status === "succeeded" &&
-          !(await wasTodoHandedBackDuringOrAfterLatestRun(issue, latestRun))
-        ) {
-          result.skipped += 1;
-          continue;
-        }
-
-        if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: "todo",
-            latestRun,
-            notice: {
-              body:
-                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
-                "but it still has no live execution path. " +
-                "Moving it to `blocked` so it is visible for intervention.",
-              title: "No live execution path",
-              tone: "danger",
-            },
-          });
-          if (updated) {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-
-        if (await isInvocationBudgetBlocked(issue, agentId)) {
-          result.skipped += 1;
-          continue;
-        }
-
-        const dispatchOutcome: { retryExhausted?: boolean } = {};
-        const queued = await enqueueStrandedIssueRecovery({
-          issueId: issue.id,
-          agentId,
-          reason: "issue_assignment_recovery",
-          retryReason: "assignment_recovery",
-          source: "issue.assignment_recovery",
-          retryOfRunId: latestRun.id,
-          outcome: dispatchOutcome,
-        });
-        if (queued) {
-          result.dispatchRequeued += 1;
-          result.issueIds.push(issue.id);
-        } else if (
-          dispatchOutcome.retryExhausted &&
-          !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
-        ) {
-          // Same exhaustion as the in_progress lane: the lost dispatch's
-          // bounded retries are spent, so escalate instead of skipping on
-          // every sweep with no live path. The live-path re-read guards the
-          // `blocked` write against a run or wake that started after the
-          // loop's check.
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: "todo",
-            latestRun,
-            notice: {
-              body:
-                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
-                "but the bounded retry budget is spent and it still has no live execution path. " +
-                "Moving it to `blocked` so it is visible for intervention.",
-              title: "No live execution path",
-              tone: "danger",
-            },
-          });
-          if (updated) {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-        } else {
-          result.skipped += 1;
-        }
-        continue;
-      }
-
-      if (!latestRun && !issue.checkoutRunId && !issue.executionRunId) {
-        result.skipped += 1;
-        continue;
-      }
-      if (readDispositionRepairAttempt(latestRun)) {
-        const outcome = await reconcileDispositionRepair(issue, latestRun);
-        if (outcome === "queued") {
-          result.continuationRequeued += 1;
-          result.dispositionRepairRequeued += 1;
-          result.issueIds.push(issue.id);
-        } else if (outcome === "escalated") {
-          result.escalated += 1;
-          result.issueIds.push(issue.id);
-        } else {
-          result.skipped += 1;
-        }
-        continue;
-      }
-      const handoffEvidence = isExhaustedSuccessfulRunHandoff(latestRun);
-      if (handoffEvidence) {
-        if (isPluginManagedIssueLifecycle(issue)) {
-          result.skipped += 1;
-          continue;
-        }
-        if (!handoffEvidence.exhausted) {
-          result.skipped += 1;
-          continue;
-        }
-
-        // An interrupted corrective run is not evidence that the agent could
-        // not choose a disposition: a graceful server shutdown (a deploy
-        // restart, a lost process) ended the attempt before the agent
-        // finished. The attempt cap counts attempts the agent got to finish,
-        // so give the interrupted run the same bounded transient retry any
-        // interrupted run gets — the retry keeps the handoff context, so it
-        // is still the corrective run — and escalate only once that retry
-        // budget is spent or a finished attempt still leaves no disposition.
-        // Native-runtime corrective runs have no process-loss retry lane
-        // (a graceful shutdown suspends their controller for reattach
-        // instead of interrupting them; other native interruptions are
-        // reconciled by their own finalizer), so the recovery enqueue
-        // returns null for them and they escalate exactly as before.
-        if (latestRun?.status === "interrupted") {
-          if (await isInvocationBudgetBlocked(issue, agentId)) {
-            result.skipped += 1;
-            continue;
-          }
-          const retried = await enqueueStrandedIssueRecovery({
-            issueId: issue.id,
-            agentId,
-            reason: "issue_continuation_needed",
-            retryReason: "issue_continuation_needed",
-            source: "issue.successful_run_handoff_interrupted_retry",
-            retryOfRunId: latestRun.id,
-          });
-          if (retried) {
-            result.successfulRunHandoffRetried += 1;
-            result.issueIds.push(issue.id);
-            continue;
-          }
-        }
-
-        const updated = await escalateStrandedAssignedIssue({
-          issue,
-          previousStatus: "in_progress",
-          latestRun,
-          recoveryCause: SUCCESSFUL_RUN_MISSING_STATE_REASON,
-          successfulRunHandoffEvidence: handoffEvidence,
-        });
-        if (updated) {
-          result.successfulRunHandoffEscalated += 1;
-          result.issueIds.push(issue.id);
-        } else {
-          result.skipped += 1;
-        }
-        continue;
-      }
-      if (isSuccessfulInProgressContinuationRun(latestRun)) {
-        const successfulRun = latestRun;
-
-        // A child with a live or durable waiting path must get a chance to use
-        // the shared workspace. Repeated automatic parent continuations can
-        // otherwise reacquire it before the child's resource retry is due.
-        // This only gates recovery; explicit messages still follow admission.
-        const workspace = parseObject(parseObject(successfulRun.contextSnapshot).paperclipWorkspace);
-        if (workspace.mode === "shared_workspace" && (await healthyOpenChildIssues(issue, true)).length > 0) {
-          result.productiveContinuationObserved += 1;
-          result.skipped += 1;
-          continue;
-        }
-
-        if (!isProductiveContinuationRun(successfulRun)) {
-          result.successfulContinuationObserved += 1;
-          result.skipped += 1;
-          continue;
-        }
-
-        if (isRepeatedProductiveContinuationRecovery(successfulRun)) {
-          // GGU-809: skip escalation if the assignee has shown visible progress
-          // (comment or attachment) within the exemption window. Falling
-          // through here lets the normal continuation-retry path enqueue the
-          // next wake, which is the correct behaviour for batch workflows.
-          const exempted = await hasRecentVisibleProgress(
-            issue.companyId,
-            issue.id,
-            agentId,
-            STRANDED_RECENT_PROGRESS_EXEMPTION_MS,
-          );
-          if (!exempted) {
+              EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+            )
+          ) {
             const updated = await escalateStrandedAssignedIssue({
               issue,
-              previousStatus: "in_progress",
-              latestRun: successfulRun,
-              comment:
-                "Paperclip automatically retried continuation for this assigned `in_progress` issue and the retry " +
-                "made progress, but it still has no live execution path. Moving it to `blocked` so it is visible for intervention.",
+              previousStatus: "in_review",
+              latestRun: participantLatestRun,
+              notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+              recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             });
             if (updated) {
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
             }
             continue;
           }
-          result.recentProgressExempted += 1;
-        }
 
-        if (await isInvocationBudgetBlocked(issue, agentId)) {
-          result.skipped += 1;
-          continue;
-        }
-
-        const queued = await enqueueStrandedIssueRecovery({
-          issueId: issue.id,
-          agentId,
-          reason: "issue_continuation_needed",
-          retryReason: "issue_continuation_needed",
-          source: "issue.productive_terminal_continuation_recovery",
-          retryOfRunId: successfulRun.id,
-        });
-        if (queued) {
-          result.continuationRequeued += 1;
-          result.issueIds.push(issue.id);
-        } else {
-          result.skipped += 1;
-        }
-        continue;
-      }
-      if (isUnsuccessfulTerminalIssueRun(latestRun)) {
-        const classification = classifyContinuationFailure(latestRun);
-
-        if (
-          classification.errorCode === CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE
-        ) {
-          const resolved = await resolveContinuationWaitingOnReview(issue);
-          if (resolved) {
-            result.waitingOnReviewResolved += 1;
-            result.issueIds.push(issue.id);
+          if (
+            await hasQueuedIssueWake(
+              issue.companyId,
+              issue.id,
+              participantAgentId,
+            )
+          ) {
+            recordSkip("queued_wake_exists");
             continue;
           }
 
-          const outcome = await reconcileDispositionRepair(issue, latestRun);
-          if (outcome === "queued") {
-            result.continuationRequeued += 1;
-            result.dispositionRepairRequeued += 1;
-            result.issueIds.push(issue.id);
-          } else if (outcome === "escalated") {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
+          if (await isInvocationBudgetBlocked(issue, participantAgentId)) {
+            recordSkip("invocation_budget_blocked");
+            continue;
           }
-          continue;
-        }
 
-        if (classification.kind === "non_retryable") {
-          const updated = await escalateStrandedAssignedIssue({
-            issue,
-            previousStatus: "in_progress",
-            latestRun,
-            notice: {
-              body:
-                "Paperclip detected a non-retryable failure on this issue's continuation run " +
-                `(\`${classification.errorCode}\`). Skipping automatic retries and moving it to \`blocked\` ` +
-                "so it is visible for intervention.",
-              title: "Continuation failed",
-              tone: "danger",
+          const reviewOutcome: { retryExhausted?: boolean } = {};
+          const queued = await enqueueStrandedIssueRecovery({
+            issueId: issue.id,
+            agentId: participantAgentId,
+            reason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+            retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+            source: "issue.execution_review_recovery",
+            retryOfRunId: participantLatestRun.id,
+            extraContext: {
+              currentStageId: pendingExecutionState.currentStageId ?? null,
+              currentStageType: pendingExecutionState.currentStageType ?? null,
+              reviewRecoveryInstruction:
+                "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
             },
+            outcome: reviewOutcome,
           });
-          if (updated) {
-            result.escalated += 1;
+          if (queued) {
+            result.reviewParticipantRequeued += 1;
             result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-
-        if (didAutomaticRecoveryFail(latestRun, "issue_continuation_needed")) {
-          const { consecutive, latestFinishedAt } =
-            await summarizeRecentContinuationRetries(
-              issue.companyId,
-              issue.id,
-              agentId,
-              classification.errorCode,
-            );
-          if (consecutive >= classification.maxAttempts) {
-            const attemptCopy =
-              consecutive <= 1 ? "" : ` (${consecutive}× attempts)`;
+          } else if (
+            reviewOutcome.retryExhausted &&
+            !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
+          ) {
+            // Same exhaustion as the other lanes: the reviewer run's bounded
+            // retries are spent, so escalate as the review-recovery failure it
+            // is instead of skipping on every sweep with no live path. The
+            // live-path re-read guards the write against a run or wake that
+            // started after the loop's check — for ANY agent, not only the
+            // participant: `blocked` is issue-wide, so another agent still
+            // working the issue must never be blocked under.
             const updated = await escalateStrandedAssignedIssue({
               issue,
-              previousStatus: "in_progress",
+              previousStatus: "in_review",
+              latestRun: participantLatestRun,
+              notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+              recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+            });
+            if (updated) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+          } else {
+            recordSkip("review_wake_not_admitted");
+          }
+          continue;
+        }
+
+        if (issue.status === "todo") {
+          // A todo may still have an open or cancelled dependency. The normal
+          // dependency wake owns its next dispatch; generic recovery must not
+          // create a wake while that dependency is unresolved.
+          const readiness = await issuesSvc.getDependencyReadiness(issue.id);
+          // A cancelled blocker closes the edge but its work was not done: the
+          // explicit «blocco annullato» wake owns the dispatch, never a generic
+          // recovery wake that would present the dependency as met (AGE-9022).
+          if (!readiness.isDependencyReady || readiness.cancelledBlockerIssueIds.length > 0) {
+            recordSkip(readiness.isDependencyReady ? "cancelled_blocker_wake_owns_dispatch" : "dependency_unresolved");
+            continue;
+          }
+          // The issue has no live path, so an assignee deferred wake left here
+          // is orphaned: promote that row rather than queue a duplicate.
+          const orphanPromotion = deps.promoteOrphanDeferredWake
+            ? await deps.promoteOrphanDeferredWake({ companyId: issue.companyId, issueId: issue.id })
+            : null;
+          if (orphanPromotion?.kind === "promoted") {
+            result.orphanDeferredPromoted += 1;
+            result.issueIds.push(issue.id);
+            continue;
+          }
+          if (orphanPromotion?.kind === "waiting") {
+            recordSkip("orphan_deferred_wake_waiting");
+            continue;
+          }
+          if (orphanPromotion?.kind === "exhausted") {
+            // The block itself was written with the wake failure. Notify only
+            // while the issue is still that blocked one: a later reassignment
+            // or run owns it now.
+            const [current] = await db
+              .select()
+              .from(issues)
+              .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+            const stillBlockedForAssignee =
+              current?.status === "blocked" &&
+              current.assigneeAgentId === orphanPromotion.blockedIssue.assigneeAgentId &&
+              current.assigneeUserId === orphanPromotion.blockedIssue.assigneeUserId;
+            const updated = stillBlockedForAssignee ? await escalateStrandedAssignedIssue({
+              alreadyBlocked: current,
+              issue,
+              previousStatus: "todo",
               latestRun,
               notice: {
                 body:
-                  "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
-                  `execution disappeared, but it still has no live execution path${attemptCopy}. ` +
+                  "Paperclip promoted the pending wake for this assigned `todo` issue " +
+                  `${ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS} times, but no run took over. ` +
+                  "Moving it to `blocked` so it is visible for intervention.",
+                title: "Pending wake never started",
+                tone: "danger",
+              },
+            }) : null;
+            if (updated) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+            continue;
+          }
+
+          if (!latestRun) {
+            // The onboarding first task is deliberately created without a wake:
+            // nothing runs and no token is spent until the user types. It is not
+            // stranded work, so liveness dispatch must leave it alone until a
+            // user comment exists (that comment wakes the assignee through the
+            // normal comment path, and only then may recovery treat a lost wake
+            // as stranded).
+            if (await isOnboardingFirstTaskAwaitingUser(issue)) {
+              result.onboardingFirstTaskExempted += 1;
+              continue;
+            }
+
+            if (await hasQueuedIssueWake(issue.companyId, issue.id)) {
+              recordSkip("queued_wake_exists");
+              continue;
+            }
+
+            if (await isInvocationBudgetBlocked(issue, agentId)) {
+              recordSkip("invocation_budget_blocked");
+              continue;
+            }
+
+            const queued = await enqueueInitialAssignedTodoDispatch(
+              issue,
+              agentId,
+            );
+            if (queued) {
+              result.assignmentDispatched += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("wake_not_admitted");
+            }
+            continue;
+          }
+
+          if (
+            latestRun.status === "succeeded" &&
+            !(await wasTodoHandedBackDuringOrAfterLatestRun(issue, latestRun))
+          ) {
+            recordSkip("todo_success_not_handed_back");
+            continue;
+          }
+
+          if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: "todo",
+              latestRun,
+              notice: {
+                body:
+                  "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
+                  "but it still has no live execution path. " +
                   "Moving it to `blocked` so it is visible for intervention.",
                 title: "No live execution path",
                 tone: "danger",
@@ -5673,86 +6577,385 @@ export function recoveryService(
               result.escalated += 1;
               result.issueIds.push(issue.id);
             } else {
-              result.skipped += 1;
+              recordSkip("recovery_write_not_applied");
             }
             continue;
           }
 
-          if (classification.baseBackoffMs > 0 && latestFinishedAt) {
-            const elapsed = Date.now() - latestFinishedAt.getTime();
-            const requiredDelay =
-              classification.baseBackoffMs *
-              Math.pow(2, Math.max(0, consecutive - 1));
-            if (elapsed < requiredDelay) {
-              result.skipped += 1;
+          if (await isInvocationBudgetBlocked(issue, agentId)) {
+            recordSkip("invocation_budget_blocked");
+            continue;
+          }
+
+          const dispatchOutcome: { retryExhausted?: boolean } = {};
+          const queued = await enqueueStrandedIssueRecovery({
+            issueId: issue.id,
+            agentId,
+            reason: "issue_assignment_recovery",
+            retryReason: "assignment_recovery",
+            source: "issue.assignment_recovery",
+            retryOfRunId: latestRun.id,
+            outcome: dispatchOutcome,
+          });
+          if (queued) {
+            result.dispatchRequeued += 1;
+            result.issueIds.push(issue.id);
+          } else if (
+            dispatchOutcome.retryExhausted &&
+            !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
+          ) {
+            // Same exhaustion as the in_progress lane: the lost dispatch's
+            // bounded retries are spent, so escalate instead of skipping on
+            // every sweep with no live path. The live-path re-read guards the
+            // `blocked` write against a run or wake that started after the
+            // loop's check.
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: "todo",
+              latestRun,
+              notice: {
+                body:
+                  "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
+                  "but the bounded retry budget is spent and it still has no live execution path. " +
+                  "Moving it to `blocked` so it is visible for intervention.",
+                title: "No live execution path",
+                tone: "danger",
+              },
+            });
+            if (updated) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+          } else {
+            recordSkip("assignment_wake_not_admitted");
+          }
+          continue;
+        }
+
+        if (!latestRun && !issue.checkoutRunId && !issue.executionRunId) {
+          recordSkip("no_predecessor_or_lock");
+          continue;
+        }
+        if (readDispositionRepairAttempt(latestRun)) {
+          const outcome = await reconcileDispositionRepair(issue, latestRun);
+          if (outcome === "queued") {
+            result.continuationRequeued += 1;
+            result.dispositionRepairRequeued += 1;
+            result.issueIds.push(issue.id);
+          } else if (outcome === "escalated") {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            recordSkip("recovery_write_not_applied");
+          }
+          continue;
+        }
+        const handoffEvidence = isExhaustedSuccessfulRunHandoff(latestRun);
+        if (handoffEvidence) {
+          if (isPluginManagedIssueLifecycle(issue)) {
+            recordSkip("plugin_managed_lifecycle");
+            continue;
+          }
+          if (!handoffEvidence.exhausted) {
+            recordSkip("handoff_attempt_pending");
+            continue;
+          }
+
+          // An interrupted corrective run is not evidence that the agent could
+          // not choose a disposition: a graceful server shutdown (a deploy
+          // restart, a lost process) ended the attempt before the agent
+          // finished. The attempt cap counts attempts the agent got to finish,
+          // so give the interrupted run the same bounded transient retry any
+          // interrupted run gets — the retry keeps the handoff context, so it
+          // is still the corrective run — and escalate only once that retry
+          // budget is spent or a finished attempt still leaves no disposition.
+          // Native-runtime corrective runs have no process-loss retry lane
+          // (a graceful shutdown suspends their controller for reattach
+          // instead of interrupting them; other native interruptions are
+          // reconciled by their own finalizer), so the recovery enqueue
+          // returns null for them and they escalate exactly as before.
+          if (latestRun?.status === "interrupted") {
+            if (await isInvocationBudgetBlocked(issue, agentId)) {
+              recordSkip("invocation_budget_blocked");
+              continue;
+            }
+            const retried = await enqueueStrandedIssueRecovery({
+              issueId: issue.id,
+              agentId,
+              reason: "issue_continuation_needed",
+              retryReason: "issue_continuation_needed",
+              source: "issue.successful_run_handoff_interrupted_retry",
+              retryOfRunId: latestRun.id,
+            });
+            if (retried) {
+              result.successfulRunHandoffRetried += 1;
+              result.issueIds.push(issue.id);
               continue;
             }
           }
+
+          const updated = await escalateStrandedAssignedIssue({
+            issue,
+            previousStatus: "in_progress",
+            latestRun,
+            recoveryCause: SUCCESSFUL_RUN_MISSING_STATE_REASON,
+            successfulRunHandoffEvidence: handoffEvidence,
+          });
+          if (updated) {
+            result.successfulRunHandoffEscalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            recordSkip("recovery_write_not_applied");
+          }
+          continue;
         }
-      }
+        if (isSuccessfulInProgressContinuationRun(latestRun)) {
+          const successfulRun = latestRun;
 
-      if (await isInvocationBudgetBlocked(issue, agentId)) {
-        result.skipped += 1;
-        continue;
-      }
+          // A child with a live or durable waiting path must get a chance to use
+          // the shared workspace. Repeated automatic parent continuations can
+          // otherwise reacquire it before the child's resource retry is due.
+          // This only gates recovery; explicit messages still follow admission.
+          const workspace = parseObject(parseObject(successfulRun.contextSnapshot).paperclipWorkspace);
+          if (workspace.mode === "shared_workspace" && (await healthyOpenChildIssues(issue, true)).length > 0) {
+            result.productiveContinuationObserved += 1;
+            recordSkip("shared_workspace_child_active");
+            continue;
+          }
 
-      const recoveryOutcome: { retryExhausted?: boolean } = {};
-      const queued = await enqueueStrandedIssueRecovery({
-        issueId: issue.id,
-        agentId,
-        reason: "issue_continuation_needed",
-        retryReason: "issue_continuation_needed",
-        source: "issue.continuation_recovery",
-        retryOfRunId: latestRun?.id ?? issue.checkoutRunId ?? null,
-        outcome: recoveryOutcome,
-      });
-      if (queued) {
-        result.continuationRequeued += 1;
-        result.issueIds.push(issue.id);
-      } else if (
-        recoveryOutcome.retryExhausted &&
-        !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
-      ) {
-        // The failed run's bounded transient retries are all spent, so no
-        // successor will ever be queued for it. Escalate rather than skip
-        // on every sweep forever: the issue would otherwise stay
-        // `in_progress` with no run and no path until a person noticed.
-        // The live-path re-read guards the `blocked` write against a run or
-        // wake that started after the loop's check.
-        const updated = await escalateStrandedAssignedIssue({
-          issue,
-          previousStatus: "in_progress",
-          latestRun,
-          notice: {
-            body:
-              "Paperclip retried this issue's run after it ended without finishing, but the bounded retry budget " +
-              "is spent and it still has no live execution path. " +
-              "Moving it to `blocked` so it is visible for intervention.",
-            title: "No live execution path",
-            tone: "danger",
-          },
+          if (!isProductiveContinuationRun(successfulRun)) {
+            result.successfulContinuationObserved += 1;
+            recordSkip("successful_run_not_productive");
+            continue;
+          }
+
+          if (isRepeatedProductiveContinuationRecovery(successfulRun)) {
+            // GGU-809: skip escalation if the assignee has shown visible progress
+            // (comment or attachment) within the exemption window. Falling
+            // through here lets the normal continuation-retry path enqueue the
+            // next wake, which is the correct behaviour for batch workflows.
+            const exempted = await hasRecentVisibleProgress(
+              issue.companyId,
+              issue.id,
+              agentId,
+              STRANDED_RECENT_PROGRESS_EXEMPTION_MS,
+            );
+            if (!exempted) {
+              const updated = await escalateStrandedAssignedIssue({
+                issue,
+                previousStatus: "in_progress",
+                latestRun: successfulRun,
+                comment:
+                  "Paperclip automatically retried continuation for this assigned `in_progress` issue and the retry " +
+                  "made progress, but it still has no live execution path. Moving it to `blocked` so it is visible for intervention.",
+              });
+              if (updated) {
+                result.escalated += 1;
+                result.issueIds.push(issue.id);
+              } else {
+                recordSkip("recovery_write_not_applied");
+              }
+              continue;
+            }
+            result.recentProgressExempted += 1;
+          }
+
+          if (await isInvocationBudgetBlocked(issue, agentId)) {
+            recordSkip("invocation_budget_blocked");
+            continue;
+          }
+
+          const queued = await enqueueStrandedIssueRecovery({
+            issueId: issue.id,
+            agentId,
+            reason: "issue_continuation_needed",
+            retryReason: "issue_continuation_needed",
+            source: "issue.productive_terminal_continuation_recovery",
+            retryOfRunId: successfulRun.id,
+          });
+          if (queued) {
+            result.continuationRequeued += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            recordSkip("wake_not_admitted");
+          }
+          continue;
+        }
+        if (isUnsuccessfulTerminalIssueRun(latestRun)) {
+          const classification = classifyContinuationFailure(latestRun);
+
+          if (
+            classification.errorCode === CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE
+          ) {
+            const resolved = await resolveContinuationWaitingOnReview(issue);
+            if (resolved) {
+              result.waitingOnReviewResolved += 1;
+              result.issueIds.push(issue.id);
+              continue;
+            }
+
+            const outcome = await reconcileDispositionRepair(issue, latestRun);
+            if (outcome === "queued") {
+              result.continuationRequeued += 1;
+              result.dispositionRepairRequeued += 1;
+              result.issueIds.push(issue.id);
+            } else if (outcome === "escalated") {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+            continue;
+          }
+
+          if (classification.kind === "non_retryable") {
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: "in_progress",
+              latestRun,
+              notice: {
+                body:
+                  "Paperclip detected a non-retryable failure on this issue's continuation run " +
+                  `(\`${classification.errorCode}\`). Skipping automatic retries and moving it to \`blocked\` ` +
+                  "so it is visible for intervention.",
+                title: "Continuation failed",
+                tone: "danger",
+              },
+            });
+            if (updated) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+            continue;
+          }
+
+          if (didAutomaticRecoveryFail(latestRun, "issue_continuation_needed")) {
+            const { consecutive, latestFinishedAt } =
+              await summarizeRecentContinuationRetries(
+                issue.companyId,
+                issue.id,
+                agentId,
+                classification.errorCode,
+              );
+            if (consecutive >= classification.maxAttempts) {
+              const attemptCopy =
+                consecutive <= 1 ? "" : ` (${consecutive}× attempts)`;
+              const updated = await escalateStrandedAssignedIssue({
+                issue,
+                previousStatus: "in_progress",
+                latestRun,
+                notice: {
+                  body:
+                    "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
+                    `execution disappeared, but it still has no live execution path${attemptCopy}. ` +
+                    "Moving it to `blocked` so it is visible for intervention.",
+                  title: "No live execution path",
+                  tone: "danger",
+                },
+              });
+              if (updated) {
+                result.escalated += 1;
+                result.issueIds.push(issue.id);
+              } else {
+                recordSkip("recovery_write_not_applied");
+              }
+              continue;
+            }
+
+            if (classification.baseBackoffMs > 0 && latestFinishedAt) {
+              const elapsed = Date.now() - latestFinishedAt.getTime();
+              const requiredDelay =
+                classification.baseBackoffMs *
+                Math.pow(2, Math.max(0, consecutive - 1));
+              if (elapsed < requiredDelay) {
+                recordSkip("retry_backoff_active");
+                continue;
+              }
+            }
+          }
+        }
+
+        if (await isInvocationBudgetBlocked(issue, agentId)) {
+          recordSkip("invocation_budget_blocked");
+          continue;
+        }
+
+        const recoveryOutcome: { retryExhausted?: boolean } = {};
+        const queued = await enqueueStrandedIssueRecovery({
+          issueId: issue.id,
+          agentId,
+          reason: "issue_continuation_needed",
+          retryReason: "issue_continuation_needed",
+          source: "issue.continuation_recovery",
+          retryOfRunId: latestRun?.id ?? issue.checkoutRunId ?? null,
+          outcome: recoveryOutcome,
         });
-        if (updated) {
-          result.escalated += 1;
+        if (queued) {
+          result.continuationRequeued += 1;
           result.issueIds.push(issue.id);
+        } else if (
+          recoveryOutcome.retryExhausted &&
+          !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
+        ) {
+          // The failed run's bounded transient retries are all spent, so no
+          // successor will ever be queued for it. Escalate rather than skip
+          // on every sweep forever: the issue would otherwise stay
+          // `in_progress` with no run and no path until a person noticed.
+          // The live-path re-read guards the `blocked` write against a run or
+          // wake that started after the loop's check.
+          const updated = await escalateStrandedAssignedIssue({
+            issue,
+            previousStatus: "in_progress",
+            latestRun,
+            notice: {
+              body:
+                "Paperclip retried this issue's run after it ended without finishing, but the bounded retry budget " +
+                "is spent and it still has no live execution path. " +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "No live execution path",
+              tone: "danger",
+            },
+          });
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            recordSkip("recovery_write_not_applied");
+          }
         } else {
-          result.skipped += 1;
+          recordSkip("continuation_wake_not_admitted");
         }
-      } else {
-        result.skipped += 1;
+      } catch (err) {
+        recordSkip("reconcile_failed");
+        logger.error(
+          { err, issueId: issue.id, companyId: issue.companyId },
+          "stranded assigned issue recovery failed for one issue; continuing with the next",
+        );
       }
     }
 
-    const orphanBlockerRecovery = await reconcileUnassignedBlockingIssues();
-    result.orphanBlockersAssigned = orphanBlockerRecovery.assigned;
-    result.skipped += orphanBlockerRecovery.skipped;
-    result.issueIds.push(...orphanBlockerRecovery.issueIds);
+    if (!opts?.issueIds) {
+      const orphanBlockerRecovery = await reconcileUnassignedBlockingIssues();
+      result.orphanBlockersAssigned = orphanBlockerRecovery.assigned;
+      recordSkip("orphan_blocker_recovery", orphanBlockerRecovery.skipped);
+      result.issueIds.push(...orphanBlockerRecovery.issueIds);
 
-    const activeRecovery = await reconcileActiveRecoveryActions();
-    result.continuationRequeued += activeRecovery.requeued;
-    result.escalated += activeRecovery.escalated;
-    result.skipped += activeRecovery.skipped;
-    result.issueIds.push(...activeRecovery.issueIds);
+      const staleReviewWaits = await reconcileStaleReviewWaits();
+      result.reviewWaitVerificationsCreated = staleReviewWaits.created;
+      result.reviewWaitsUnroutable = staleReviewWaits.unroutable;
+      recordSkip("stale_review_wait", staleReviewWaits.skipped);
+      result.issueIds.push(...staleReviewWaits.issueIds);
+
+      const activeRecovery = await reconcileActiveRecoveryActions();
+      result.continuationRequeued += activeRecovery.requeued;
+      result.escalated += activeRecovery.escalated;
+      recordSkip("active_recovery_action", activeRecovery.skipped);
+      result.issueIds.push(...activeRecovery.issueIds);
+    }
     result.issueIds = [...new Set(result.issueIds)];
 
     return result;
@@ -5765,9 +6968,11 @@ export function recoveryService(
       checked: 0,
       healed: 0,
       existingWakeSkipped: 0,
+      selfBlockedSkipped: 0,
       livePathSkipped: 0,
       interactionSkipped: 0,
       pauseHoldSkipped: 0,
+      executionHoldSkipped: 0,
       notReadySkipped: 0,
       candidateLimitSkipped: 0,
       deferredOrFailed: 0,
@@ -5910,6 +7115,25 @@ export function recoveryService(
           continue;
         }
 
+        // A resolved dependency does not settle the outcome of an earlier
+        // execution. Do not enqueue a dependency wake while that source still
+        // has a no-replay hold, including a resolved recovery action whose
+        // automaticRecovery.replay remains blocked. Once the recovery owner
+        // records the outcome, the next sweep can enqueue the same ready state.
+        const [executionHold] = await db
+          .select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions)
+          .where(and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, candidate.id),
+            executionBlockerPredicate(),
+          ))
+          .limit(1);
+        if (executionHold) {
+          result.executionHoldSkipped += 1;
+          continue;
+        }
+
         // Level-triggered dedup: key on the full blocker set (the current ready
         // state), not on any single resolved edge. An older completed per-edge
         // wake for an earlier partial resolution has a different key, so it does
@@ -5929,6 +7153,14 @@ export function recoveryService(
           });
         if (existingWake) {
           result.existingWakeSkipped += 1;
+          continue;
+        }
+        // The assignee agent opened this blocked cycle itself, knowing its recorded
+        // blockers were resolved: it is waiting on something outside the blocker
+        // graph. Re-waking it here made it re-block on every sweep (each re-block
+        // stamps a new cycle, so the ready-state key never repeats).
+        if (await wasBlockedByAssigneeAgent(companyId, candidate.id, agentId, candidate.blockedTransitionAt, readiness.blockerIssueIds)) {
+          result.selfBlockedSkipped += 1;
           continue;
         }
 
@@ -5967,6 +7199,18 @@ export function recoveryService(
               resolvedBlockerIssueId,
               blockerIssueIds: readiness.blockerIssueIds,
               backstop: payloadBackstop,
+              // AGE-9022: a cancelled blocker closed the edge without doing
+              // its work; the admission gate adds reasons to the run context.
+              ...(readiness.cancelledBlockerIssueIds?.length
+                ? {
+                    blockerOutcome: classifyIssueBlockerOutcome({
+                      blockerIssueIds: readiness.blockerIssueIds,
+                      cancelledBlockerIssueIds: readiness.cancelledBlockerIssueIds,
+                      unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
+                    }),
+                    cancelledBlockerIssueIds: readiness.cancelledBlockerIssueIds,
+                  }
+                : {}),
             },
             idempotencyKey,
             requestedByActorType: "system",
@@ -6031,6 +7275,116 @@ export function recoveryService(
       );
     }
 
+    return result;
+  }
+
+  // AGE-11256: the issue PATCH route cancels the active run ("issue_reassigned")
+  // before the reassignment mutation commits. When the mutation then fails or
+  // does not change the assignee, the run stays cancelled and nobody wakes the
+  // owner. Level-triggered backstop: an open, assigned, visible issue whose
+  // newest run is a reassign-cancel by the SAME current assignee, with no live
+  // path, gets one wake. The idempotency key pins one wake per cancelled run.
+  async function reconcileReassignCancelledWakes(opts?: {
+    companyId?: string | null;
+    now?: Date;
+    limit?: number;
+  }) {
+    const result = { checked: 0, healed: 0, livePathSkipped: 0, pauseHoldSkipped: 0, deferredOrFailed: 0, issueIds: [] as string[] };
+    const now = opts?.now ?? new Date();
+    const minAgeMs = 2 * 60_000;
+    const maxAgeMs = 48 * 3_600_000;
+    const filters = [
+      inArray(issues.status, ["todo", "in_progress"]),
+      isNull(issues.conversationAgentId),
+      visibleIssueCondition(),
+      sql`${issues.assigneeAgentId} is not null`,
+    ];
+    if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
+    const rows = await db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        assigneeAgentId: issues.assigneeAgentId,
+        runId: sql<string>`last_run.id`,
+      })
+      .from(issues)
+      .innerJoin(
+        sql`lateral (
+          select r.id, r.status, r.error_code, r.finished_at, r.agent_id
+          from heartbeat_runs r
+          where r.company_id = ${issues.companyId}
+            and r.context_snapshot->>'issueId' = ${issues.id}::text
+          order by r.created_at desc
+          limit 1
+        ) last_run`,
+        sql`true`,
+      )
+      .where(and(
+        ...filters,
+        sql`last_run.status = 'cancelled'`,
+        sql`last_run.error_code = 'issue_reassigned'`,
+        sql`last_run.agent_id = ${issues.assigneeAgentId}`,
+        sql`last_run.finished_at < ${new Date(now.getTime() - minAgeMs).toISOString()}::timestamptz`,
+        sql`last_run.finished_at > ${new Date(now.getTime() - maxAgeMs).toISOString()}::timestamptz`,
+      ))
+      .limit(opts?.limit ?? 100);
+    result.checked = rows.length;
+    for (const row of rows) {
+      const agentId = row.assigneeAgentId;
+      if (!agentId) continue;
+      if (
+        (await hasActiveExecutionPath(row.companyId, row.id, agentId)) ||
+        (await hasQueuedIssueWake(row.companyId, row.id, agentId))
+      ) {
+        result.livePathSkipped += 1;
+        continue;
+      }
+      if (await isAutomaticRecoverySuppressedByPauseHold(db, row.companyId, row.id, treeControlSvc)) {
+        result.pauseHoldSkipped += 1;
+        continue;
+      }
+      try {
+        const wake = await deps.enqueueWakeup(agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_assigned",
+          payload: { issueId: row.id, backstop: "reassign_cancel_reconciliation", cancelledRunId: row.runId },
+          idempotencyKey: `reassign_cancel_wake:${row.runId}`,
+          requestedByActorType: "system",
+          requestedByActorId: "reassign_cancel_backstop",
+          contextSnapshot: {
+            issueId: row.id,
+            taskId: row.id,
+            wakeReason: "issue_assigned",
+            source: "reassign_cancel_reconciliation",
+            interruptedRunId: row.runId,
+          },
+        });
+        if (!wake) {
+          result.deferredOrFailed += 1;
+          continue;
+        }
+        result.healed += 1;
+        result.issueIds.push(row.id);
+        await logActivity(db, {
+          companyId: row.companyId,
+          actorType: "system",
+          actorId: "reassign_cancel_backstop",
+          agentId,
+          runId: null,
+          action: "issue.reassign_cancel_wake_emitted",
+          entityType: "issue",
+          entityId: row.id,
+          details: { wakeupRunId: wake.id, cancelledRunId: row.runId },
+        });
+      } catch (err) {
+        result.deferredOrFailed += 1;
+        logger.warn({ err, issueId: row.id, agentId }, "failed to enqueue reassign-cancel wake");
+      }
+    }
+    if (result.healed > 0) {
+      logger.warn({ healed: result.healed, issueIds: result.issueIds }, "reassign-cancel backstop restored task wakes");
+    }
     return result;
   }
 
@@ -6109,13 +7463,21 @@ export function recoveryService(
     const isTerminalSessionGoalControl =
       runContext.resumeIntent === true &&
       readNonEmptyString(runContext.goalControlRequestId) !== null;
+    const issueId = issueIdFromRunContext(run.contextSnapshot);
+    const preservesTerminalIssueReport = isTerminalSessionGoalControl ||
+      (issueId !== null && await isCompletedOnboardingHandoffWake(db, {
+        companyId: run.companyId,
+        issueId,
+        agentId: run.agentId,
+        reason: readNonEmptyString(runContext.wakeReason),
+        contextSnapshot: runContext,
+      }));
     let issueTerminalStatus: "succeeded" | "cancelled" | null =
-      isTerminalSessionGoalControl
+      preservesTerminalIssueReport
         ? null
         : (options?.referencingIssueTerminalStatus ?? null);
-    const issueId = issueIdFromRunContext(run.contextSnapshot);
     if (
-      !isTerminalSessionGoalControl &&
+      !preservesTerminalIssueReport &&
       !issueTerminalStatus &&
       !options?.runReferencedByActiveIssue &&
       issueId
@@ -6164,70 +7526,85 @@ export function recoveryService(
 
     await deps.beforeOrphanedRunTerminalWrite?.(run.id);
     const now = new Date();
-    const updated = await db
-      .update(heartbeatRuns)
-      .set({
-        status: terminalStatus,
-        finishedAt: run.finishedAt ?? now,
-        error: run.error ?? (terminalStatus === "interrupted" ? message : null),
-        errorCode:
-          run.errorCode ??
-          (terminalStatus === "interrupted" ? errorCode : null),
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(heartbeatRuns.id, run.id),
-          eq(heartbeatRuns.status, "running"),
-          eq(heartbeatRuns.runtimeMode, run.runtimeMode),
-          nativeRunnerOwnershipNotHeldCondition(),
-          // Provider exit is expected while the native coordinator resumes a
-          // session or copies its completed workspace back. The coordinator
-          // owns those retries, including expired leases and future attempts.
-          // Check at the write so a newly recorded result cannot be orphaned
-          // using the earlier liveness snapshot. Terminal issue status remains
-          // the stronger authority.
-          !issueTerminalStatus && run.runtimeMode === "native"
-            ? notExists(db.select({ runId: nativeRunFinalizations.runId })
-                .from(nativeRunFinalizations).where(and(
-                  eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-                  eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
-                  or(
-                    and(
-                      isNotNull(nativeRunFinalizations.resultId),
-                      inArray(nativeRunFinalizations.phase, [
-                        "observed", "workspace_finalizing", "ready_for_assessment",
-                        "arbitrating", "retryable_failure",
-                      ]),
-                    ),
-                    and(
-                      isNull(nativeRunFinalizations.resultId),
-                      or(
-                        eq(nativeRunFinalizations.phase, "retryable_failure"),
-                        and(eq(nativeRunFinalizations.phase, "observed"), gt(nativeRunFinalizations.attempt, 0)),
-                      ),
+    const updated = await db.transaction(async tx => {
+      const eligible = and(
+        eq(heartbeatRuns.id, run.id),
+        eq(heartbeatRuns.status, "running"),
+        eq(heartbeatRuns.runtimeMode, run.runtimeMode),
+        nativeRunnerOwnershipNotHeldCondition(),
+        // Provider exit is expected while the native coordinator resumes a
+        // session or copies its completed workspace back. The coordinator
+        // owns those retries, including expired leases and future attempts.
+        // Check at the write so a newly recorded result cannot be orphaned
+        // using the earlier liveness snapshot. Terminal issue status remains
+        // the stronger authority.
+        !issueTerminalStatus && run.runtimeMode === "native"
+          ? notExists(tx.select({ runId: nativeRunFinalizations.runId })
+              .from(nativeRunFinalizations).where(and(
+                eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+                eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+                or(
+                  and(
+                    isNotNull(nativeRunFinalizations.resultId),
+                    inArray(nativeRunFinalizations.phase, [
+                      "observed", "workspace_finalizing", "ready_for_assessment",
+                      "arbitrating", "retryable_failure",
+                    ]),
+                  ),
+                  and(
+                    isNull(nativeRunFinalizations.resultId),
+                    or(
+                      eq(nativeRunFinalizations.phase, "retryable_failure"),
+                      and(eq(nativeRunFinalizations.phase, "observed"), gt(nativeRunFinalizations.attempt, 0)),
                     ),
                   ),
-                )))
-            : undefined,
-          // Recheck ownership in the write: a controller can renew or claim
-          // the run after the liveness read. An old snapshot cannot end a new
-          // controller's run, even if that controller's lease later expires.
-          run.runtimeMode === "legacy"
-            ? and(
-                run.controllerBootId
-                  ? eq(heartbeatRuns.controllerBootId, run.controllerBootId)
-                  : isNull(heartbeatRuns.controllerBootId),
-                or(
-                  isNull(heartbeatRuns.controllerBootId),
-                  sql`${heartbeatRuns.controllerLeaseExpiresAt} <= clock_timestamp()`,
                 ),
-              )
-            : undefined,
-        ),
-      )
-      .returning()
-      .then((rows) => rows[0] ?? null);
+              )))
+          : undefined,
+        // Recheck ownership in the write: a controller can renew or claim
+        // the run after the liveness read. An old snapshot cannot end a new
+        // controller's run, even if that controller's lease later expires.
+        run.runtimeMode === "legacy"
+          ? and(
+              run.controllerBootId
+                ? eq(heartbeatRuns.controllerBootId, run.controllerBootId)
+                : isNull(heartbeatRuns.controllerBootId),
+              or(
+                isNull(heartbeatRuns.controllerBootId),
+                sql`${heartbeatRuns.controllerLeaseExpiresAt} <= clock_timestamp()`,
+              ),
+            )
+          : undefined,
+      );
+      // Do not wake projection for a retained native finalization or a run
+      // whose execution owner changed. Keep the same predicate on the write
+      // to recheck finalization records committed after this lock was taken.
+      const [candidate] = await tx.select().from(heartbeatRuns).where(eligible).for("update");
+      if (!candidate) return null;
+      await notifyInstructionCollection(tx, { companyId: candidate.companyId, runId: candidate.id });
+      await notifyExternalAgentSettlement(tx, { companyId: candidate.companyId, runId: candidate.id });
+      await notifyNativeEnvironmentSettlement(tx, { companyId: candidate.companyId, runId: candidate.id });
+      await notifyCancelledWorkspacePreservation(tx, { companyId: candidate.companyId, runId: candidate.id });
+      const boundIssueId = boundRunIssueId(candidate);
+      if (boundIssueId) {
+        await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId: boundIssueId });
+        await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId: boundIssueId });
+      }
+      return tx
+        .update(heartbeatRuns)
+        .set({
+          status: terminalStatus,
+          finishedAt: run.finishedAt ?? now,
+          error: run.error ?? (terminalStatus === "interrupted" ? message : null),
+          errorCode:
+            run.errorCode ??
+            (terminalStatus === "interrupted" ? errorCode : null),
+          updatedAt: now,
+        })
+        .where(eligible)
+        .returning()
+        .then((rows) => rows[0] ?? null);
+    });
     if (!updated) {
       // Another path finalized the run between the read and this write. Keep
       // that terminal outcome authoritative.
@@ -6290,7 +7667,7 @@ export function recoveryService(
   // still claims to be live but can no longer reach a terminal status on its
   // own, so a stuck "running" run can no longer block the sweep. Idempotent and
   // safe: clears at most one row's worth of lock columns per candidate.
-  async function sweepStaleIssueLocks() {
+  async function sweepStaleIssueLocks(opts?: { issueCreatedAtGte?: Date | null }) {
     const result = {
       cleared: 0,
       issueIds: [] as string[],
@@ -6306,9 +7683,10 @@ export function recoveryService(
         executionRunId: issues.executionRunId,
       })
       .from(issues)
-      .where(
+      .where(and(
         sql`(${issues.checkoutRunId} is not null or ${issues.executionRunId} is not null)`,
-      );
+        opts?.issueCreatedAtGte ? gte(issues.createdAt, opts.issueCreatedAtGte) : undefined,
+      ));
 
     const referencedRunIds = [
       ...new Set(
@@ -6407,7 +7785,10 @@ export function recoveryService(
         continue;
       }
 
-      const updated = await db
+      const updated = await db.transaction(async tx => {
+        await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
+        await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
+        return tx
         .update(issues)
         .set({
           checkoutRunId: null,
@@ -6429,6 +7810,7 @@ export function recoveryService(
         )
         .returning({ id: issues.id })
         .then((rows) => rows[0] ?? null);
+      });
 
       if (!updated) continue;
 
@@ -6451,6 +7833,31 @@ export function recoveryService(
           referencedRunStatuses: Object.fromEntries(runStatusById),
         },
       });
+    }
+
+    // The pre-pass may have just interrupted a run. Reconcile its task after
+    // the stale lock is cleared, so this same sweep can admit a continuation.
+    const interruptedIssueIds = candidates
+      .filter(issue => issue.status === "in_progress" &&
+        [issue.checkoutRunId, issue.executionRunId].some(id => id && result.terminalizedRunIds.includes(id)) &&
+        result.issueIds.includes(issue.id))
+      .map(issue => issue.id);
+    if (interruptedIssueIds.length > 0) {
+      try {
+        const nested = await reconcileStrandedAssignedIssues({
+          issueIds: [...new Set(interruptedIssueIds)],
+          issueCreatedAtGte: opts?.issueCreatedAtGte,
+          skipExternalConversationSettlement: true,
+        });
+        logger.info({
+          issueIds: interruptedIssueIds,
+          skipped: nested.skipped,
+          skippedByReason: nested.skippedByReason,
+          continuationRequeued: nested.continuationRequeued,
+        }, "stale-lock continuation recovery sweep");
+      } catch (error) {
+        logger.error({ err: error, issueIds: interruptedIssueIds }, "stale-lock continuation recovery sweep failed");
+      }
     }
 
     if (result.cleared > 0 || result.terminalizedRunIds.length > 0) {
@@ -6478,6 +7885,11 @@ export function recoveryService(
     legacyRepairDispatchBlock,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
+    reconcileReassignCancelledWakes,
+    reconcileBacklogBlockerAlarms: (opts?: { now?: Date; companyId?: string | null; runId?: string | null }) =>
+      reconcileBacklogBlockerAlarms(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
+    reconcileTerminalBlockerWakes: (opts?: { now?: Date; companyId?: string | null }) =>
+      reconcileTerminalBlockerWakes(db, { enqueueWakeup: deps.enqueueWakeup }, opts),
     readRecoveryTimerIntervalMs,
   };
 }

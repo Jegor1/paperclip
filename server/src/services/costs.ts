@@ -1,11 +1,11 @@
 import { receiptFingerprint } from "./receipt-fingerprint.js";
-import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport } from "@paperclipai/shared";
+import { agentAvatarUrl, resolveAgentAppearance, createCostEventSchema, createServiceCostEventSchema, normalizeCents, isUuidLike, type MoneyInput, type CostByUserReport, type SubscriptionTrendProvider, type SubscriptionUsageTrend } from "@paperclipai/shared";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, agentRuntimeState, authUsers, companies, companyMemberships, costEvents, heartbeatRuns, issues, projects, goals, aiSubscriptions } from "@paperclipai/db";
 import { notFound, unprocessable, conflict } from "../errors.js";
-import { budgetService, budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
+import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
 import { withAccountingReadSnapshot, withAccountingTransaction } from "./accounting-transaction.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -15,6 +15,9 @@ export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
 const SUBSCRIPTION_BILLING_TYPES = ["subscription_included", "subscription_overage"] as const;
+const SUBSCRIPTION_TREND_PROVIDERS: readonly SubscriptionTrendProvider[] = ["anthropic", "openai"];
+const SUBSCRIPTION_TREND_DAYS = 7;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Pre-receipt Codex events stored cache reads inside input; Pi/OpenCode used
 // provider-qualified model IDs and already excluded cache reads. Normalize each
@@ -82,8 +85,9 @@ export async function getMonthlySpendTotal(
   return Number(row?.total ?? 0);
 }
 
-export async function createCostEventInTransaction(db: Db, companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, publications: ActivityPublication[] = [], actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) {
-  const parsed = ((data.usageKind === "decision" || data.usageKind === "fast_response") ? createServiceCostEventSchema : createCostEventSchema).safeParse({ ...data, occurredAt: data.occurredAt.toISOString() });
+export async function createCostEventInTransaction(db: Db, companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, publications: ActivityPublication[] = [], actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">,
+  options: { deferBudgetEvaluation?: boolean } = {}) {
+  const parsed = ((data.usageKind === "decision" || data.usageKind === "fast_response" || data.usageKind === "prompt_injection") ? createServiceCostEventSchema : createCostEventSchema).safeParse({ ...data, occurredAt: data.occurredAt.toISOString() });
   if (!parsed.success) throw unprocessable("Invalid cost receipt", parsed.error.flatten());
   const values = {
     ...parsed.data,
@@ -152,23 +156,23 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
       updatedAt: new Date(),
     }).where(and(eq(agentRuntimeState.agentId, event.agentId), eq(agentRuntimeState.companyId, companyId)));
   }
-  await budgetServiceInTransaction(db, publications).evaluateCostEvent(event);
+  // A multi-model run receipt inserts all parts before one scope evaluation.
+  // The owning accounting transaction must perform that deferred evaluation.
+  if (!options.deferBudgetEvaluation) await budgetServiceInTransaction(db, publications).evaluateCostEvent(event);
   await logActivity(db, {
     companyId, actorType: actor?.actorType ?? "system", actorId: actor?.actorId ?? "cost_accounting", agentId: actor?.agentId ?? event.agentId,
-    ...((event.usageKind === "decision" || event.usageKind === "fast_response") ? { responsibleUserIdOverride: event.responsibleUserId } : {}),
+    ...((event.usageKind === "decision" || event.usageKind === "fast_response" || event.usageKind === "prompt_injection") ? { responsibleUserIdOverride: event.responsibleUserId } : {}),
     runId: event.heartbeatRunId, action: "cost.reported", entityType: "cost_event", entityId: event.id,
     details: { costCents: event.costCents, costCentsExact: values.costCents, model: event.model, costStatus: event.costStatus },
   }, publications);
   return { ...event, costCentsExact: values.costCents };
 }
 
-export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
-  const budgets = budgetService(db, budgetHooks);
+export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
   return {
     createEvent: async (companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) => {
       if (data.idempotencyKey?.startsWith("heartbeat:")) throw unprocessable("The heartbeat idempotency namespace is reserved for run receipts");
       const event = await withAccountingTransaction(db, companyId, (tx, publications) => createCostEventInTransaction(tx, companyId, data, publications, actor));
-      await budgets.deliverPendingEnforcement(companyId);
       return event;
     },
 
@@ -414,7 +418,7 @@ export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           eq(companyMemberships.companyId, companyId),
           eq(companyMemberships.principalType, "user"),
           ne(companyMemberships.principalId, "local-board"),
-          eq(companyMemberships.principalId, sql`case when ${costEvents.usageKind} in ('decision', 'fast_response') then ${costEvents.responsibleUserId} else ${heartbeatRuns.responsibleUserId} end`),
+          eq(companyMemberships.principalId, sql`case when ${costEvents.usageKind} in ('decision', 'fast_response', 'prompt_injection') then ${costEvents.responsibleUserId} else ${heartbeatRuns.responsibleUserId} end`),
         ))
         .where(and(...conditions))
         .groupBy(companyMemberships.principalId)
@@ -605,6 +609,56 @@ export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       );
 
       return results.flat();
+    },
+
+    /**
+     * AGE-7560: agent usage billed as subscription (Claude = anthropic, Codex = openai) for the last
+     * seven UTC days, read from the persisted cost ledger. Read-only; always returns 7 days x 2 providers.
+     * This is ledger usage, not the provider plan quota percentage (see quota-windows).
+     */
+    subscriptionTrend: async (companyId: string, now: Date = new Date()): Promise<SubscriptionUsageTrend> => {
+      const todayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+      const from = new Date(todayStart - (SUBSCRIPTION_TREND_DAYS - 1) * DAY_MS);
+      const day = sql<string>`to_char((${costEvents.occurredAt} at time zone 'UTC')::date, 'YYYY-MM-DD')`;
+      const rows = await db
+        .select({
+          day,
+          provider: costEvents.provider,
+          inputTokens: sumAsNumber(ordinaryInputTokens),
+          cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
+          outputTokens: sumAsNumber(costEvents.outputTokens),
+          runCount: sql<number>`count(distinct ${costEvents.heartbeatRunId})::int`,
+        })
+        .from(costEvents)
+        .where(and(
+          eq(costEvents.companyId, companyId),
+          inArray(costEvents.billingType, [...SUBSCRIPTION_BILLING_TYPES]),
+          inArray(costEvents.provider, [...SUBSCRIPTION_TREND_PROVIDERS]),
+          // Trend of runs: events not attached to a heartbeat run are excluded.
+          isNotNull(costEvents.heartbeatRunId),
+          gte(costEvents.occurredAt, from),
+          lte(costEvents.occurredAt, now),
+        ))
+        .groupBy(day, costEvents.provider);
+
+      const byKey = new Map(rows.map((row) => [`${row.day}|${row.provider}`, row]));
+      const days = Array.from({ length: SUBSCRIPTION_TREND_DAYS }, (_, index) => {
+        const date = new Date(from.getTime() + index * DAY_MS).toISOString().slice(0, 10);
+        return {
+          date,
+          providers: SUBSCRIPTION_TREND_PROVIDERS.map((provider) => {
+            const row = byKey.get(`${date}|${provider}`);
+            return {
+              provider,
+              inputTokens: Number(row?.inputTokens ?? 0),
+              cachedInputTokens: Number(row?.cachedInputTokens ?? 0),
+              outputTokens: Number(row?.outputTokens ?? 0),
+              runCount: Number(row?.runCount ?? 0),
+            };
+          }),
+        };
+      });
+      return { from: from.toISOString(), to: now.toISOString(), days };
     },
 
     byAgentModel: async (companyId: string, range?: CostDateRange) => {
