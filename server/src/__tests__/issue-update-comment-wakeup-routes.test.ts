@@ -226,6 +226,16 @@ async function loadAppModules() {
   ]);
 }
 
+// Chainable query stub: any builder method returns the chain, awaiting it yields [].
+function emptyQueryChain(): any {
+  const chain: any = new Proxy({}, {
+    get: (_t, prop) => prop === "then"
+      ? (res: any, rej: any) => Promise.resolve([]).then(res, rej)
+      : () => chain,
+  });
+  return chain;
+}
+
 async function createApp(transaction: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown> =
   async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any)) {
   const [{ errorHandler }, { issueRoutes }] = await loadAppModules();
@@ -244,7 +254,7 @@ async function createApp(transaction: (callback: (tx: Record<string, never>) => 
   });
   app.use("/api", issueRoutes({
     transaction,
-    select: () => ({ from: () => ({ where: async () => [] }) }),
+    select: () => emptyQueryChain(),
   } as any, {} as any));
   app.use(errorHandler);
   return app;
@@ -290,7 +300,7 @@ describe("issue update comment wakeups", () => {
     mockIssueService.getByIdentifier.mockResolvedValue(null);
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
     mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
-    mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+    mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1, blockerIssueIds: [] });
     mockIssueService.listWakeableBlockedDependents.mockResolvedValue([]);
     mockIssueService.getWakeableParentAfterChildCompletion.mockResolvedValue(null);
     mockIssueService.getCurrentScheduledRetry.mockResolvedValue(null);
@@ -658,6 +668,51 @@ describe("issue update comment wakeups", () => {
       }),
     );
   });
+
+  describe("blocker claim wakes the Sbloccatore (AGE-12115)", () => {
+    const VERIFIER = "bbb4ae45-26b6-48d2-ad9c-51cc096e0f45";
+    const verifierCalls = () =>
+      mockHeartbeatService.wakeup.mock.calls.filter(([agentId]) => agentId === VERIFIER);
+
+    it("wakes it immediately when a task moves to blocked", async () => {
+      const existing = makeIssue({ id: "99999999-0000-4000-8000-000000000001", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status: "in_progress" });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue({ ...existing, status: "blocked" });
+      const res = await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ status: "blocked" });
+      expect(res.status).toBe(200);
+      await vi.waitFor(() => expect(verifierCalls()).toHaveLength(1));
+      expect(verifierCalls()[0]![1]).toMatchObject({
+        reason: "issue_blocker_claim_check",
+        payload: { issueId: existing.id, trigger: "blocked" },
+        contextSnapshot: { issueId: existing.id, taskId: existing.id },
+      });
+    });
+
+    it("wakes it on a comment that says «manca», only once per 10 minutes", async () => {
+      const existing = makeIssue({ id: "99999999-0000-4000-8000-000000000002", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status: "in_progress" });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue({ ...existing });
+      mockIssueService.addComment.mockResolvedValue({ id: "c-manca", issueId: existing.id, companyId: existing.companyId, body: "Manca il file /x" });
+      const app = await createApp();
+      await request(app).patch(`/api/issues/${existing.id}`).send({ comment: "Manca il file /x" });
+      await vi.waitFor(() => expect(verifierCalls()).toHaveLength(1));
+      expect(verifierCalls()[0]![1]).toMatchObject({ payload: { commentId: "c-manca", trigger: "keyword" } });
+      await request(app).patch(`/api/issues/${existing.id}`).send({ comment: "Manca il file /x" });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(verifierCalls()).toHaveLength(1);
+    });
+
+    it("does not wake it for a neutral comment", async () => {
+      const existing = makeIssue({ id: "99999999-0000-4000-8000-000000000003", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status: "in_progress" });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue({ ...existing });
+      mockIssueService.addComment.mockResolvedValue({ id: "c-ok", issueId: existing.id, companyId: existing.companyId, body: "procedo" });
+      await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ comment: "procedo" });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(verifierCalls()).toHaveLength(0);
+    });
+  });
+
 
   it.each([null, "active"] as const)("wakes the assignee on top-level board comments with external conversation %s", async (externalConversationState) => {
     const existing = makeIssue({
