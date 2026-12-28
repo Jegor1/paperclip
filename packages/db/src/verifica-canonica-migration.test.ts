@@ -332,3 +332,93 @@ describePostgres("confine della Verifica con ruoli veri", () => {
     expect(righe.every((r) => r.origine === "creazione")).toBe(true);
   });
 });
+
+// AGE-6934 (KO QA 28/12): irrigidisci.sql concede a crea-task l'INSERT su issues (strada B) e il gate
+// verifica.stato_confine() deve accettarlo. Si esegue lo script vero, come psql, poi il gate con i ruoli reali.
+async function eseguiIrrigidisci(admin: postgres.Sql, appRole: string) {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const testo = readFileSync(path.join(dir, "../verifica/irrigidisci.sql"), "utf8")
+    .split("\n")
+    .filter((riga) => !/^\\(set|if|else|endif)\b/.test(riga))
+    .join("\n")
+    .replaceAll(":'app_role'", `'${appRole}'`)
+    .replaceAll(":'declassa_app'", "'0'");
+  // \gexec: si esegue la query e poi ogni valore restituito, come fa psql
+  const pezzi = testo.split(/^(.*)\\gexec\s*$/m);
+  for (let i = 0; i < pezzi.length; i++) {
+    if (i % 2 === 0) {
+      if (pezzi[i].trim()) await admin.unsafe(pezzi[i]);
+    } else {
+      for (const riga of await admin.unsafe(pezzi[i])) await admin.unsafe(String(Object.values(riga)[0]));
+    }
+  }
+}
+
+describePostgres("irrigidisci.sql e verifica.stato_confine() con i ruoli reali", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let admin: postgres.Sql;
+  let app: postgres.Sql;
+  let crea: postgres.Sql;
+  const appRole = "paperclip_app_gate";
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-verifica-gate-");
+    admin = postgres(database.connectionString, { max: 1, onnotice: () => {} });
+    const appPassword = randomUUID();
+    await admin.unsafe(`CREATE ROLE ${appRole} LOGIN NOSUPERUSER PASSWORD '${scramSha256Verifier(appPassword)}'`);
+    await admin.unsafe(`GRANT ALL ON ALL TABLES IN SCHEMA public TO ${appRole}`);
+    await admin.unsafe(`GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO ${appRole}`);
+    await eseguiIrrigidisci(admin, appRole);
+    // password-crea-task.sh: solo un verifier SCRAM, mai la password in chiaro
+    const creaPassword = randomUUID();
+    await admin.unsafe(`ALTER ROLE ${CREA_TASK_ROLE} PASSWORD '${scramSha256Verifier(creaPassword)}'`);
+    const appUrl = new URL(database.connectionString);
+    appUrl.username = appRole;
+    appUrl.password = appPassword;
+    app = postgres(appUrl.toString(), { max: 1, onnotice: () => {} });
+    crea = postgres(creaTaskConnectionString(database.connectionString, creaPassword), { max: 1, onnotice: () => {} });
+  }, 60_000);
+  afterAll(async () => {
+    await Promise.all([admin?.end(), app?.end(), crea?.end()]);
+    await database?.cleanup();
+  });
+
+  const gate = () => app<{ controllo: string; ok: boolean; dettaglio: string }[]>`SELECT controllo, ok, dettaglio FROM verifica.stato_confine(session_user)`;
+
+  it("dopo irrigidisci.sql ogni controllo del gate è vero, letto dall'app come fa connettiCreaTaskEsterno()", async () => {
+    const righe = await gate();
+    expect(righe.filter((r) => !r.ok)).toEqual([]);
+    expect(righe.map((r) => r.controllo)).toEqual(expect.arrayContaining([
+      "crea-task può far nascere un task con la sua Verifica (strada B, AGE-6934)",
+      "crea-task senza altri permessi di scrittura",
+      "crea-task solo con i permessi dell'elenco (AGE-6934)",
+    ]));
+  });
+
+  it("con i soli GRANT di irrigidisci.sql crea-task fa nascere un task con la Verifica", async () => {
+    const { companyId, agentId } = await seedCompany(admin);
+    const id = await seedIssue(crea, companyId, agentId, "todo", DESC);
+    const [riga] = await app`SELECT testo, scritta_da_db FROM verifica.issue_verifiche WHERE issue_id = ${id}`;
+    expect(riga).toMatchObject({ testo: VERIFICA, scritta_da_db: CREA_TASK_ROLE });
+  });
+
+  it("il gate resta falso per un permesso estraneo concesso a crea-task", async () => {
+    const casi: [string, string, string][] = [
+      ["GRANT SELECT ON public.account TO paperclip_crea_task", "crea-task solo con i permessi dell'elenco (AGE-6934)", "account:SELECT"],
+      ["GRANT UPDATE (status) ON public.issues TO paperclip_crea_task", "crea-task senza altri permessi di scrittura", ""],
+      ["GRANT DELETE ON public.issues TO paperclip_crea_task", "crea-task solo con i permessi dell'elenco (AGE-6934)", "issues:DELETE"],
+      ["GRANT INSERT ON public.approvals TO paperclip_crea_task", "crea-task solo con i permessi dell'elenco (AGE-6934)", "approvals:INSERT"],
+    ];
+    for (const [grant, controllo, dettaglio] of casi) {
+      await admin.unsafe(grant);
+      try {
+        const riga = (await gate()).find((r) => r.controllo === controllo);
+        expect(riga?.ok, grant).toBe(false);
+        if (dettaglio) expect(riga?.dettaglio).toContain(dettaglio);
+      } finally {
+        await admin.unsafe(grant.replace(/^GRANT/, "REVOKE").replace(/ TO /, " FROM "));
+      }
+    }
+    expect((await gate()).filter((r) => !r.ok)).toEqual([]);
+  });
+});

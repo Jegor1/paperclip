@@ -181,13 +181,53 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
 		has_column_privilege('paperclip_crea_task', 'public.approvals', 'status', 'UPDATE')
 		AND has_column_privilege('paperclip_crea_task', 'public.issues', 'description', 'UPDATE'), ''
 	UNION ALL
+	SELECT 'crea-task può far nascere un task con la sua Verifica (strada B, AGE-6934)',
+		has_table_privilege('paperclip_crea_task', 'public.issues', 'INSERT'), ''
+	UNION ALL
 	SELECT 'crea-task senza altri permessi di scrittura',
-		NOT (has_table_privilege('paperclip_crea_task', 'public.issues', 'INSERT')
-			OR has_table_privilege('paperclip_crea_task', 'public.issues', 'DELETE')
+		NOT (has_table_privilege('paperclip_crea_task', 'public.issues', 'DELETE')
 			OR has_column_privilege('paperclip_crea_task', 'public.issues', 'status', 'UPDATE')
 			OR has_table_privilege('paperclip_crea_task', 'public.approvals', 'INSERT')
 			OR has_table_privilege('paperclip_crea_task', 'verifica.issue_verifiche', 'DELETE')
 			OR has_table_privilege('paperclip_crea_task', 'verifica.revisioni', 'INSERT')), ''
+	UNION ALL
+	-- AGE-6934: ogni privilegio di crea-task su public e verifica deve stare nell'elenco dei GRANT qui sopra
+	-- (stesso elenco di CREA_TASK_GRANTS). Il dettaglio nomina i privilegi in più: tabella:PRIVILEGIO o tabella.colonna:UPDATE.
+	SELECT 'crea-task solo con i permessi dell''elenco (AGE-6934)', count(*) = 0, coalesce(string_agg(x.voce, ' ' ORDER BY x.voce), '')
+	FROM (
+		SELECT CASE WHEN n.nspname = 'public' THEN '' ELSE n.nspname || '.' END || c.relname || ':' || p.priv AS voce,
+			n.nspname || '.' || c.relname AS tabella, p.priv
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) p(priv)
+		WHERE n.nspname IN ('public', 'verifica') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+			AND has_table_privilege('paperclip_crea_task', c.oid, p.priv)
+		UNION ALL
+		SELECT CASE WHEN n.nspname = 'public' THEN '' ELSE n.nspname || '.' END || c.relname || '.' || a.attname || ':UPDATE',
+			n.nspname || '.' || c.relname || '.' || a.attname, 'UPDATE'
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid
+		WHERE n.nspname IN ('public', 'verifica') AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped
+			AND NOT has_table_privilege('paperclip_crea_task', c.oid, 'UPDATE')
+			AND has_column_privilege('paperclip_crea_task', c.oid, a.attnum, 'UPDATE')
+	) x
+	WHERE (x.tabella, x.priv) NOT IN (
+		SELECT 'public.' || t, 'SELECT' FROM unnest(ARRAY['issues', 'agents', 'approvals', 'issue_approvals',
+			'issue_create_idempotency_keys', 'activity_log', 'chat_task_handoffs', 'companies', 'company_memberships',
+			'document_revisions', 'documents', 'dot_agent_bindings', 'execution_workspaces', 'fast_response_requests', 'goals',
+			'heartbeat_runs', 'instance_settings', 'issue_access_grants', 'issue_attachments', 'issue_comments',
+			'issue_documents', 'issue_labels', 'issue_relations', 'issue_watchdogs', 'labels', 'project_access_members',
+			'project_workspaces', 'projects']) t
+		UNION ALL SELECT 'public.' || t, 'INSERT' FROM unnest(ARRAY['issues', 'issue_attachments', 'issue_access_grants',
+			'activity_log', 'chat_task_handoffs', 'issue_watchdogs', 'issue_labels', 'issue_relations', 'documents',
+			'document_revisions', 'issue_documents', 'projects', 'project_access_members', 'fast_response_requests',
+			'instance_settings', 'issue_create_idempotency_keys']) t
+		UNION ALL SELECT 'public.' || t, 'DELETE' FROM unnest(ARRAY['issue_create_idempotency_keys', 'issue_labels', 'issue_relations']) t
+		UNION ALL SELECT 'public.' || t, 'UPDATE' FROM unnest(ARRAY['issue_watchdogs', 'documents', 'instance_settings',
+			'approvals.status', 'approvals.payload', 'approvals.decision_note', 'approvals.decided_by_user_id',
+			'approvals.decided_at', 'approvals.updated_at', 'issues.description', 'issues.updated_at',
+			'companies.issue_counter', 'companies.updated_at', 'execution_workspaces.metadata', 'dot_agent_bindings.updated_at']) t
+		UNION ALL SELECT 'verifica.issue_verifiche', unnest(ARRAY['SELECT', 'INSERT', 'UPDATE'])
+		UNION ALL SELECT 'verifica.' || t, 'SELECT' FROM unnest(ARRAY['revisioni', 'da_ricontrollare']) t
+	)
 	UNION ALL
 	SELECT 'la Verifica nasce con il task (trigger issues_verifica_alla_nascita, AGE-6934)',
 		EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'public.issues'::regclass AND tgname = 'issues_verifica_alla_nascita'

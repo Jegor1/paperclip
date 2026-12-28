@@ -15,3 +15,4 @@ Analisi (analyze): requisiti 1-9 della spec coperti da T1-T8; T1 e T5 nascono ro
 - [x] T11 Strada B: test SQL e API rossi (nascita da crea-task, app 42501), trigger, permessi, server, route, dot-runner
 - [x] T12 Test SQL/API eseguiti su agenzia-build (dopo AGE-6990)
 - [x] T13 KO QA 3: lettura di crea-task su elenco esplicito con REVOKE prima; test SQL di diniego su `account` e `verification`
+- [ ] T14 KO QA 4 (28/12): `stato_confine()` richiede l'INSERT su issues e confronta i privilegi di crea-task con l'elenco; test che esegue `irrigidisci.sql` e poi il gate con il ruolo app reale

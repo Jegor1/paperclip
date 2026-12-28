@@ -57,6 +57,10 @@ nasce con il task (trigger nella stessa transazione) e la cambia solo la session
   la guardia `verifica_guardia_trigger` annulla ogni DDL che toglie, disattiva o mette in replica i trigger.
 - Il confine regge solo se il ruolo dell'app non è superuser né ha CREATEROLE o BYPASSRLS.
   `SELECT * FROM verifica.stato_confine(session_user)` lo dice riga per riga.
+- `stato_confine()` richiede a crea-task l'INSERT su `issues` (strada B) e controlla che ogni suo privilegio su
+  `public` e `verifica`, per tabella e per colonna, stia nell'elenco dei GRANT di `irrigidisci.sql`
+  (= `CREA_TASK_GRANTS`). Il dettaglio della riga «solo con i permessi dell'elenco» nomina quelli in più
+  (`account:SELECT`, `issues.status:UPDATE`). Se si aggiunge un GRANT, va aggiunto anche lì.
 
 ## Contratto con il server (AGE-6934)
 
