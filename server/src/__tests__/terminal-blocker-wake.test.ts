@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, createDb, issueRelations, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   buildTerminalBlockerWakeKey,
@@ -89,6 +89,18 @@ describeEmbeddedPostgres("terminal blocker wake (AGE-11246)", () => {
     const noAgent = await seed("todo", { assigneeAgentId: null });
     for (const s of [backlog, noAgent]) expect((await run(s.companyId)).calls).toEqual([]);
     if (withRun) expect((await run(withRun.companyId)).calls).toEqual([]);
+  });
+
+  it("does not wake again in the same bucket once a wake was queued", async () => {
+    const s = await seed("in_progress");
+    await db.insert(agentWakeupRequests).values({
+      companyId: s.companyId, agentId: s.agentId, source: "automation", triggerDetail: "system",
+      reason: TERMINAL_BLOCKER_WAKE_REASON, status: "completed", payload: { issueId: s.terminalId },
+      idempotencyKey: buildTerminalBlockerWakeKey(s.terminalId, NOW),
+    });
+    const { calls, result } = await run(s.companyId);
+    expect(calls).toEqual([]);
+    expect(result.alreadyWoken).toBe(1);
   });
 
   it("uses a stable key inside the same time bucket", () => {
