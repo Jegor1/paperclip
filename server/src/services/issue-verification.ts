@@ -398,6 +398,12 @@ export type VerificationChangePayload = {
 
 const MIN_REASON_CHARS = 30;
 
+/** Chi può riassegnare una richiesta Verifica (AGE-12128): Direzione (ruolo ceo o nome «Direzione…») e CTO. */
+export function canReassignVerificationRequest(agent: { role: string | null; name: string }): boolean {
+  const role = (agent.role ?? "").toLowerCase();
+  return role === "ceo" || role === "cto" || /^(direzione|cto)\b/i.test(agent.name.trim());
+}
+
 export type VerificationActor = { agentId?: string | null; userId?: string | null };
 
 export function issueVerificationService(db: Db, deps: {
@@ -534,6 +540,74 @@ export function issueVerificationService(db: Db, deps: {
         });
         return { approval: approval!, payload };
       });
+    },
+
+    /**
+     * Riassegna una richiesta pendente a un altro approvatore (AGE-12128). Proposta, motivo e hash restano quelli;
+     * cambia solo `approvatoreIndicato`. Consentita a Direzione e CTO (e a Jegor); il nuovo approvatore deve avere
+     * un vendor diverso dal richiedente e non può essere il richiedente.
+     */
+    async reassign(input: {
+      issue: { id: string; companyId: string };
+      requestId: string;
+      approvatoreAgentId: string;
+      motivo: string;
+      actor: VerificationActor;
+      isBoard: boolean;
+    }) {
+      const { issue, actor } = input;
+      const motivo = input.motivo.trim();
+      if (motivo.length < MIN_REASON_CHARS) {
+        throw unprocessable(`Il motivo della riassegnazione deve avere almeno ${MIN_REASON_CHARS} caratteri.`, { code: "motivo_corto" });
+      }
+      let by: { agentId: string | null; userId: string | null; nome: string | null };
+      if (actor.agentId) {
+        const me = await agentRow(actor.agentId);
+        if (!me || me.companyId !== issue.companyId) throw forbidden("Agente non valido.");
+        if (!canReassignVerificationRequest(me)) {
+          throw forbidden("La riassegnazione di una richiesta Verifica spetta a Direzione e CTO.", { code: "riassegna_non_consentita" });
+        }
+        by = { agentId: me.id, userId: null, nome: me.name };
+      } else if (input.isBoard) {
+        by = { agentId: null, userId: actor.userId ?? null, nome: null };
+      } else {
+        throw forbidden("Non autorizzato.");
+      }
+      const request = (await requestsFor(issue.id)).find((a) => a.id === input.requestId);
+      if (!request) throw notFound("Richiesta di modifica non trovata su questo task");
+      if (request.status !== "pending") throw conflict(`La richiesta è già ${request.status}.`, { code: "richiesta_chiusa" });
+      const payload = request.payload as unknown as VerificationChangePayload;
+      const approver = await agentRow(input.approvatoreAgentId);
+      if (!approver || approver.companyId !== issue.companyId || approver.status === "terminated" || approver.status === "pending_approval") {
+        throw unprocessable("Approvatore non valido (assente o dismesso).", { code: "approvatore_non_valido" });
+      }
+      if (payload.richiedente.agentId && approver.id === payload.richiedente.agentId) {
+        throw unprocessable("Non puoi indicare il richiedente come approvatore.", { code: "autoapprovazione" });
+      }
+      const approverVendor = vendorsOfAgent(approver);
+      const requesterVendor = payload.richiedente.vendor ?? [];
+      if (vendorsOverlap(approverVendor, requesterVendor)) {
+        throw unprocessable(
+          `Rifiutata: ${approver.name} gira su un modello dello stesso vendor (${approverVendor.join("+")}) del richiedente (${requesterVendor.join("+")}). `
+            + "L'approvatore deve essere di un vendor diverso.",
+          { code: "stesso_vendor" },
+        );
+      }
+      const precedente = payload.approvatoreIndicato;
+      const nuovo = { agentId: approver.id, nome: approver.name, vendor: approverVendor };
+      const next = { ...payload, approvatoreIndicato: nuovo } as Record<string, unknown>;
+      const storico = Array.isArray((payload as any).riassegnazioni) ? (payload as any).riassegnazioni : [];
+      next.riassegnazioni = [...storico, { da: precedente, a: nuovo, da_chi: by, motivo, alle: new Date().toISOString() }];
+      // il risveglio riparte da zero per il nuovo approvatore
+      delete next.risveglio;
+      const updated = await db
+        .update(approvals)
+        .set({ payload: next, updatedAt: new Date() })
+        .where(and(eq(approvals.id, request.id), eq(approvals.status, "pending")))
+        .returning()
+        .then((rows) => rows[0] ?? null);
+      if (!updated) throw conflict("La richiesta è stata decisa nel frattempo.", { code: "richiesta_chiusa" });
+      return { approval: updated, payload: next as unknown as VerificationChangePayload, precedente, nuovo, by };
     },
 
     async decide(input: {
