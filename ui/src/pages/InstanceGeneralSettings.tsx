@@ -6,12 +6,16 @@ import {
   WEEKLY_RETENTION_PRESETS,
   MONTHLY_RETENTION_PRESETS,
   DEFAULT_BACKUP_RETENTION,
+  DEFAULT_GLOBAL_RUNNING_RUNS,
+  MAX_GLOBAL_RUNNING_RUNS,
+  MIN_GLOBAL_RUNNING_RUNS,
 } from "@paperclipai/shared";
 import { LogOut, SlidersHorizontal } from "lucide-react";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { ModeBadge } from "@/components/access/ModeBadge";
 import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
@@ -81,10 +85,13 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
+  const maxGlobalRunningRuns = generalQuery.data?.maxGlobalRunningRuns ?? DEFAULT_GLOBAL_RUNNING_RUNS;
+  const showMaxGlobalRunningRuns = !hiddenSettings.has("instance.general.maxGlobalRunningRuns");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
+    ...(showMaxGlobalRunningRuns ? ["run concurrency"] : []),
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
@@ -150,6 +157,27 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
               value={healthQuery.data?.bootstrapInviteActive ? "Active" : "None"}
             />
           </div>
+        </div>
+      </section>
+      )}
+
+      {showMaxGlobalRunningRuns && (
+      <section>
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Global running runs limit</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Maximum number of agent runs executing at the same time across the whole instance, from{" "}
+              {MIN_GLOBAL_RUNNING_RUNS} to {MAX_GLOBAL_RUNNING_RUNS}. Extra runs wait in the queue. Lowering it does
+              not stop runs already executing. Default {DEFAULT_GLOBAL_RUNNING_RUNS}.
+            </p>
+          </div>
+          <GlobalRunLimitField
+            key={maxGlobalRunningRuns}
+            current={maxGlobalRunningRuns}
+            disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+            onSave={(value) => updateGeneralMutation.mutate({ maxGlobalRunningRuns: value })}
+          />
         </div>
       </section>
       )}
@@ -383,6 +411,48 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       </section>
       )}
     </div>
+  );
+}
+
+function GlobalRunLimitField({
+  current,
+  disabled,
+  onSave,
+}: {
+  current: number;
+  disabled: boolean;
+  onSave: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(current));
+  const parsed = Number(draft);
+  const valid = /^\d+$/.test(draft.trim())
+    && parsed >= MIN_GLOBAL_RUNNING_RUNS
+    && parsed <= MAX_GLOBAL_RUNNING_RUNS;
+  return (
+    <form
+      className="flex shrink-0 items-center gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (valid && parsed !== current) onSave(parsed);
+      }}
+    >
+      <Input
+        type="number"
+        inputMode="numeric"
+        min={MIN_GLOBAL_RUNNING_RUNS}
+        max={MAX_GLOBAL_RUNNING_RUNS}
+        step={1}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        disabled={disabled}
+        aria-label="Global running runs limit"
+        aria-invalid={!valid}
+        className="w-20"
+      />
+      <Button type="submit" size="sm" variant="outline" disabled={disabled || !valid || parsed === current}>
+        Save
+      </Button>
+    </form>
   );
 }
 
