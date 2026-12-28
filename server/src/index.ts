@@ -757,7 +757,7 @@ async function startServerWithDatabaseTeardown(
     resolvedEmbeddedPostgresPort = port;
     startupDbInfo = { mode: "embedded-postgres", dataDir, port };
   }
-  // Verifica separata (AGE-5951): connessione esclusiva di crea-task, da file, distinta da quella dell'app.
+  // Verifica separata: il server usa il socket del demone crea-task e non apre la connessione esclusiva.
   configureVerificaWriterFromEnv();
 
   // Ends every pool this process opened. Used by the orderly shutdown path

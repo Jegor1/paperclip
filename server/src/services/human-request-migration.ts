@@ -8,7 +8,7 @@ import { visibleIssueCondition } from "./issue-visibility.js";
 
 // AGE-8350 (AGE-8326, contract point 5): one-off migration of the historical
 // human requests (open tasks assigned to a user that agent tasks wait on).
-// Lawful R1–R8 requests become shared interactions on the waiting agent tasks,
+// Lawful R1–R9 requests become shared interactions on the waiting agent tasks,
 // keyed by their exact perimeter; everything else goes back to the competent
 // agent; uncertain cases go to the CTO with audit, never to the human and never
 // merged by similarity. Preview writes nothing; apply is idempotent.
@@ -54,11 +54,11 @@ export function classifyHistoricalHumanRequest(input: { title: string; descripti
 
   if (matters.length > 1) return uncertain("multiple_matters", `più materie dichiarate (${matters.join(", ")}): il perimetro non è univoco`);
   if (matters.length === 0 && COMMITMENT_MARKER.test(description)) {
-    return uncertain("commitment", "«Impegno di Jegor» che blocca un agente: non è una richiesta formale R1–R8");
+    return uncertain("commitment", "«Impegno di Jegor» che blocca un agente: non è una richiesta formale R1–R9");
   }
   const matter = matters[0] ?? null;
   if (matter && !(JEGOR_RESERVED_MATTERS as readonly string[]).includes(matter)) {
-    return uncertain("matter_outside_policy", `materia ${matter} fuori dal perimetro R1–R8 della policy (AGE-8349)`, matter);
+    return uncertain("matter_outside_policy", `materia ${matter} fuori dal perimetro R1–R9 della policy (AGE-8349)`, matter);
   }
 
   const verdict = classifyHumanRequest({ decisionKind: matter ?? "", action: HISTORICAL_REQUEST_ACTION, title, prompt: description });
@@ -281,7 +281,7 @@ export function humanRequestMigrationService(db: Db) {
       const body = [
         `Non è una richiesta per Jegor: passa all'${destinationLabel}. Migrazione AGE-8350, run \`${runId}\`.`,
         `Motivo: ${item.reason}`,
-        "Regole: richieste-jegor.md, decisioni.md (materie R1–R8). Nessun perimetro esteso per somiglianza.",
+        "Regole: richieste-jegor.md, decisioni.md (materie R1–R9). Nessun perimetro esteso per somiglianza.",
       ].join("\n\n");
       const changed = await db.transaction(async (tx) => {
         const [current] = await tx.select({ status: issues.status, assigneeUserId: issues.assigneeUserId })

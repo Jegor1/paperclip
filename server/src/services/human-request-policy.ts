@@ -1,9 +1,9 @@
 // AGE-8349 (AGE-8326, contract point 2): before a formal request reaches the
-// human supervisor it must be a matter reserved to him (R1–R8, decisioni.md).
+// human supervisor it must be a matter reserved to him (R1–R9, decisioni.md).
 // Commands, secrets, manual connections and tests are never his: they are
 // refused with the owner who handles them, citing the rules.
 
-export const JEGOR_RESERVED_MATTERS = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"] as const;
+export const JEGOR_RESERVED_MATTERS = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"] as const;
 
 export type ForbiddenHumanRequestCategory = "command" | "secret" | "manual_connection" | "test";
 export type HumanRequestRefusalCategory = ForbiddenHumanRequestCategory | "not_reserved";
@@ -30,27 +30,27 @@ const RULES: Record<HumanRequestRefusalCategory, { label: string; destination: s
   command: {
     label: "comando o permesso tecnico",
     destination: "IT",
-    rule: "richieste-jegor.md: a Jegor solo materie R1–R8, mai comandi o permessi tecnici da eseguire (l'IT installa e configura); decisioni.md: R1–R8",
+    rule: "richieste-jegor.md: a Jegor solo materie R1–R9, mai comandi o permessi tecnici da eseguire (l'IT installa e configura); decisioni.md: R1–R9",
   },
   secret: {
     label: "secret, token o credenziale",
     destination: "Sicurezza",
-    rule: "richieste-jegor.md: «Secret, token generati, rotazioni … non li chiedi a Jegor: apri un task assegnato all'agente Sicurezza»; decisioni.md: non è una materia R1–R8",
+    rule: "richieste-jegor.md: «Secret, token generati, rotazioni … non li chiedi a Jegor: apri un task assegnato all'agente Sicurezza»; decisioni.md: non è una materia R1–R9",
   },
   manual_connection: {
     label: "collegamento o login manuale",
     destination: "IT",
-    rule: "richieste-jegor.md: nessun copia-incolla o passo manuale per Jegor, i collegamenti hanno il bottone «Collega» e il login dei motori lo fa l'IT; decisioni.md: non è una materia R1–R8",
+    rule: "richieste-jegor.md: nessun copia-incolla o passo manuale per Jegor, i collegamenti hanno il bottone «Collega» e il login dei motori lo fa l'IT; decisioni.md: non è una materia R1–R9",
   },
   test: {
     label: "test o collaudo",
     destination: "CTO",
-    rule: "richieste-jegor.md: i test non si chiedono a Jegor, il blocco va al lead e sopra al CTO; decisioni.md: non è una materia R1–R8",
+    rule: "richieste-jegor.md: i test non si chiedono a Jegor, il blocco va al lead e sopra al CTO; decisioni.md: non è una materia R1–R9",
   },
   not_reserved: {
     label: "materia non riservata",
     destination: "agente o livello superiore della catena (decisioni.md)",
-    rule: "richieste-jegor.md: a Jegor arrivano solo le materie riservate con marcatore R<n>; decisioni.md: materie R1–R8",
+    rule: "richieste-jegor.md: a Jegor arrivano solo le materie riservate con marcatore R<n>; decisioni.md: materie R1–R9",
   },
 };
 

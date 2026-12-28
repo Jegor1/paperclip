@@ -24,6 +24,11 @@ const decisionSchema = z.object({
   motivazione: z.string().min(1),
 });
 
+const reassignSchema = z.object({
+  approvatoreAgentId: z.string().uuid(),
+  motivo: z.string().min(30),
+});
+
 type IssueRow = { id: string; companyId: string; identifier: string | null; description: string | null; assigneeAgentId: string | null };
 
 export function registerIssueVerificationRoutes(
@@ -200,6 +205,64 @@ export function registerIssueVerificationRoutes(
       actorId: info.actorId,
     });
     res.json({ id: request.id, stato: request.status, risveglio });
+  });
+
+  // Riassegnazione di una richiesta pendente (AGE-12128): Direzione, CTO e Jegor. Proposta, motivo e hash restano.
+  router.post("/issues/:id/verifica/richieste/:requestId/riassegna", async (req, res) => {
+    const issue = await loadIssue(req, res);
+    if (!issue) return;
+    const parsed = reassignSchema.safeParse(req.body);
+    if (!parsed.success) throw badRequest("Riassegnazione non valida: servono approvatoreAgentId e motivo (almeno 30 caratteri)", parsed.error.issues);
+    const { info, actor } = actorOf(req);
+    const result = await service.reassign({
+      issue,
+      requestId: req.params.requestId as string,
+      approvatoreAgentId: parsed.data.approvatoreAgentId,
+      motivo: parsed.data.motivo,
+      actor,
+      isBoard: req.actor.type === "board",
+    });
+    const chi = result.by.nome ?? "board";
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: info.actorType,
+      actorId: info.actorId,
+      agentId: info.agentId,
+      runId: info.runId,
+      action: "issue.verification_change_reassigned",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        approvalId: result.approval.id,
+        riassegnataDa: chi,
+        da: result.precedente,
+        a: result.nuovo,
+        motivo: parsed.data.motivo.trim(),
+        propostaHash: result.payload.propostaHash,
+        attualeHash: result.payload.attualeHash,
+      },
+    });
+    await deps
+      .addComment(
+        issue.id,
+        [
+          `**Richiesta di modifica della verifica riassegnata** (${result.approval.id})`,
+          `Riassegnata da: ${chi}`,
+          `Da: ${result.precedente?.nome ?? "board"} (${(result.precedente?.vendor ?? ["board"]).join("+")})`,
+          `A: ${result.nuovo.nome} (${result.nuovo.vendor.join("+")})`,
+          `Motivo: ${parsed.data.motivo.trim()}`,
+          `Proposta e hash invariati (proposta ${result.payload.propostaHash}).`,
+        ].join("\n"),
+        info.actorType === "agent" ? { agentId: info.agentId ?? undefined, runId: info.runId } : { userId: info.actorId },
+      )
+      .catch(() => undefined);
+    const risveglio = await deps.approverWork
+      .reassignWork(result.approval.id, { actorType: info.actorType === "agent" ? "agent" : "user", actorId: info.actorId })
+      .catch((error) => {
+        logger.error({ err: error, approvalId: result.approval.id }, "lavoro del nuovo approvatore non preparato: lo ritenta il giro del server");
+        return null;
+      });
+    res.json({ id: result.approval.id, stato: result.approval.status, ...result.payload, ...(risveglio ? { risveglio } : {}) });
   });
 
   router.post("/issues/:id/verifica/richieste/:requestId/decisione", async (req, res) => {
