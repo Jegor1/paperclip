@@ -1,7 +1,7 @@
 import { and, asc, eq, exists, isNull, inArray, notInArray } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { agents, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, issueRelations, issues } from "@paperclipai/db";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { logger } from "../../middleware/logger.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
@@ -47,7 +47,7 @@ export async function reconcileTerminalBlockerWakes(
   opts?: { now?: Date; companyId?: string | null },
 ) {
   const now = opts?.now ?? new Date();
-  const result = { checked: 0, woken: 0, pauseHoldSkipped: 0, wakeDeferred: 0, failed: 0, issueIds: [] as string[] };
+  const result = { checked: 0, woken: 0, pauseHoldSkipped: 0, wakeDeferred: 0, alreadyWoken: 0, failed: 0, issueIds: [] as string[] };
   const dependent = alias(issues, "terminal_blocker_dependent");
 
   const filters = [
@@ -101,6 +101,24 @@ export async function reconcileTerminalBlockerWakes(
         result.pauseHoldSkipped += 1;
         continue;
       }
+      // The queue does not dedupe on idempotencyKey: without this check the
+      // sweep re-wakes the assignee on every pass while the issue sits between
+      // runs (execution_run_id null). One queued wake per issue per bucket.
+      const wakeKey = buildTerminalBlockerWakeKey(candidate.issueId, now);
+      const [alreadyWoken] = await db
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(and(
+          eq(agentWakeupRequests.companyId, candidate.companyId),
+          eq(agentWakeupRequests.agentId, candidate.agentId),
+          eq(agentWakeupRequests.idempotencyKey, wakeKey),
+          notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
+        ))
+        .limit(1);
+      if (alreadyWoken) {
+        result.alreadyWoken += 1;
+        continue;
+      }
       const dependents = countTransitiveDependents(edgesByCompany.get(candidate.companyId) ?? [], candidate.issueId);
       const raised = escalatedPriorityForImpact(candidate.priority, dependents);
       if (raised) {
@@ -121,7 +139,7 @@ export async function reconcileTerminalBlockerWakes(
         triggerDetail: "system",
         reason: TERMINAL_BLOCKER_WAKE_REASON,
         payload: { issueId: candidate.issueId, status: candidate.status, dependents },
-        idempotencyKey: buildTerminalBlockerWakeKey(candidate.issueId, now),
+        idempotencyKey: wakeKey,
         requestedByActorType: "system",
         requestedByActorId: TERMINAL_BLOCKER_WAKE_ACTOR_ID,
         contextSnapshot: {
