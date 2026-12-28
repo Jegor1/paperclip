@@ -46,6 +46,7 @@ Review: `baseline`.
 API: `present` — representative operation IDs:
 
 - `GET /api/companies/{companyId}/activity`.
+- `GET /api/companies/{companyId}/history-window?from={ISO}&to={ISO}`.
 - `GET /api/issues/{id}/activity` (UUID or issue identifier).
 - `GET /api/companies/{companyId}/audit/agent-actions?actorScope=all&entityType=case&entityId={caseRef}`
   (case UUID or identifier).
@@ -59,6 +60,12 @@ Policy: Company activity requires same-company access and `company_scope:read`,
 with issue visibility filtering. Issue activity requires same-company resource
 access and `issue:read` for the resolved issue. The sandbox transport does not
 replace those controller checks or permit activity writes.
+
+Historical-window reads use the same company-scope gate and task privacy
+predicate. Agent keys can call the REST endpoint. The task list uses an ID cursor;
+status transitions, comment/work-product progress, agent configuration revisions,
+and routine revisions/runs remain company-scoped. The response exposes only
+enabled booleans from configuration snapshots.
 
 Evidence: `source-only` — [activity routes](../../server/src/routes/activity.ts),
 [agent authorization tests](../../server/src/__tests__/activity-routes.test.ts),
@@ -74,6 +81,8 @@ inaccessible issue, another company, and company-wide audit.
 
 Gaps: Audit export and raw activity creation have extra restrictions; do not
 equate them with issue activity reading. Live sandbox access remains unverified.
+The history-window route has source-level access review only; its live agent-key
+and denied-company checks remain to be exercised after deployment.
 
 Working-tree case history update (2026-10-20): the all-actors Audit endpoint
 accepts case resource/action/date filters for ordinary company readers who can
