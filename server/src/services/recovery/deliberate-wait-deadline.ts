@@ -9,7 +9,7 @@ import { activityLog, agents, heartbeatRuns, issueRecoveryActions, issues } from
 // It never mutates the source issue and never replays an uncertain outcome.
 
 export const DELIBERATE_WAIT_KIND = "deliberate_wait_without_target";
-export const DELIBERATE_WAIT_DEADLINE_MS = 2 * 60 * 60 * 1000;
+export const DELIBERATE_WAIT_DEADLINE_MS = 15 * 60 * 1000;
 export const DELIBERATE_WAIT_ESCALATION_POLICY = "deadline_escalation";
 const ACTIVE_STATUSES = ["active", "escalated"] as const;
 const MAX_CHAIN_DEPTH = 10;
@@ -247,16 +247,13 @@ export async function sweepDeliberateWaitDeadlines(
       if (await close(action, "target_valid")) { result.covered += 1; result.issueIds.push(issue.id); }
       continue;
     }
-    const deadline = internalDeadlineOf(action);
-    // A retry that has just come due (timeoutAt = retryAt) has not had time to start: it gets one window
-    // from its due time before it counts as expired. Only the persisted internal deadline is exact.
-    const hasInternalDeadline = Boolean(readDate(asRecord(action.evidence).internalDeadlineAt));
-    const effectiveDeadline = deadline && !hasInternalDeadline ? new Date(deadline.getTime() + windowMs) : deadline;
-    if (deadline && effectiveDeadline && effectiveDeadline.getTime() > now.getTime()) {
-      if (!readDate(asRecord(action.evidence).internalDeadlineAt)) {
-        const armedAt = new Date(Math.max(deadline.getTime(), now.getTime()) + windowMs);
+    // AGE-12513: the window runs from classification (createdAt), not from a later retry time.
+    const armedDeadline = readDate(asRecord(action.evidence).internalDeadlineAt);
+    const deadline = armedDeadline ?? (action.timeoutAt ? new Date(action.createdAt.getTime() + windowMs) : null);
+    if (deadline && deadline.getTime() > now.getTime()) {
+      if (!armedDeadline) {
         const [armed] = await db.update(issueRecoveryActions).set({
-          evidence: { ...asRecord(action.evidence), internalDeadlineAt: armedAt.toISOString() },
+          evidence: { ...asRecord(action.evidence), internalDeadlineAt: deadline.toISOString() },
         }).where(sameState(action)).returning({ id: issueRecoveryActions.id });
         if (armed) result.armed += 1;
       }
