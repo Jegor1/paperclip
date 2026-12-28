@@ -2,7 +2,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -31,6 +31,9 @@ export interface ActivityFilters {
   entityType?: string;
   entityId?: string;
   limit?: number;
+  after?: Date;
+  before?: Date;
+  offset?: number;
   readCondition?: SQL<boolean>;
   caseReadCondition?: SQL<boolean>;
 }
@@ -372,6 +375,8 @@ export function activityService(db: Db) {
       if (filters.entityId) {
         conditions.push(eq(activityLog.entityId, filters.entityId));
       }
+      if (filters.after) conditions.push(gte(activityLog.createdAt, filters.after));
+      if (filters.before) conditions.push(lt(activityLog.createdAt, filters.before));
 
       return db
         .select({ activityLog })
@@ -392,8 +397,9 @@ export function activityService(db: Db) {
             ),
           ),
         )
-        .orderBy(desc(activityLog.createdAt))
+        .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
         .limit(limit)
+        .offset(filters.offset ?? 0)
         .then((rows) => rows.map((r) => r.activityLog));
     },
 

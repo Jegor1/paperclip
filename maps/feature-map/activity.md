@@ -79,6 +79,13 @@ Issue activity is also available through `GET /api/issues/{id}/activity`.
 regressions cover this route separately from company-wide audit. Live sandbox
 agent access remains unverified; use the companion recipe.
 
+The read-only `GET /api/companies/{companyId}/history-window` projects task
+statuses and retained progress over a `[from,to)` interval. It exposes agent
+heartbeat and routine trigger changes from revision records, plus routine runs.
+Task IDs use a stable cursor; `projectId` restricts the current project scope.
+The endpoint reports when historical switch values cannot be reconstructed.
+See [the API contract and limits](../../doc/history-window.md).
+
 Audit-event Load more and run listings differ: Runs currently loads at most 200
 entries without pagination. The tested RoutineAuditActivity component has no
 registered activity-route host; inspect execution links actually offered by
