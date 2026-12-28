@@ -22,6 +22,7 @@ import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-wor
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
+import { blockedOrphanRepairService } from "./services/blocked-orphan-repair.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
 import { runtimeAssetRetention } from "./services/native-runtime/runtime-asset-retention.js";
 import { skillPackageWork } from "./services/skill-package-work.js";
@@ -2056,6 +2057,17 @@ async function startServerWithDatabaseTeardown(
               const swept = await heartbeat.sweepStaleIssueLocks();
               if (swept.cleared > 0) {
                 logger.warn({ ...swept }, "periodic stale-lock sweeper cleared issue locks");
+              }
+            })
+            .then(async () => {
+              const repaired = await blockedOrphanRepairService(db as any, { heartbeat }).apply({
+                minBlockedMs: 3 * 60 * 60 * 1000,
+              });
+              if (repaired.orphans.length > 0 || repaired.wakesFailed > 0) {
+                logger.warn(
+                  { repaired: repaired.orphans.length, wakesQueued: repaired.wakesQueued, wakesFailed: repaired.wakesFailed },
+                  "periodic blocked-orphan repair moved blocked tasks without a way out back to todo",
+                );
               }
             })
             .catch((err) => {

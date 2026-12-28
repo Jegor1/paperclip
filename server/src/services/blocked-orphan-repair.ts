@@ -87,7 +87,7 @@ const AUDIT_BODY =
   "il task che blocca, un'interazione/approvazione, oppure `unblockDescriptor` con responsabile e azione concreta.";
 
 export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrphanWakeup }) {
-  async function scan(companyId?: string | null) {
+  async function scan(companyId?: string | null, minBlockedMs = 0) {
     const rows = await db
       .select({
         id: issues.id,
@@ -117,6 +117,8 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
         withPathByKind[path] = (withPathByKind[path] ?? 0) + 1;
         continue;
       }
+      // Grace period: a task blocked a moment ago may still be getting its path.
+      if (minBlockedMs > 0 && row.blockedTransitionAt && Date.now() - row.blockedTransitionAt.getTime() < minBlockedMs) continue;
       orphans.push({
         companyId: row.companyId,
         issueId: row.id,
@@ -281,8 +283,8 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
     return { queued, failed };
   }
 
-  async function run(options: { companyId?: string | null; apply: boolean }): Promise<BlockedOrphanRepairReport> {
-    const scanned = await scan(options.companyId);
+  async function run(options: { companyId?: string | null; minBlockedMs?: number; apply: boolean }): Promise<BlockedOrphanRepairReport> {
+    const scanned = await scan(options.companyId, options.minBlockedMs ?? 0);
     const withPath = Object.values(scanned.withPathByKind).reduce((sum, n) => sum + (n ?? 0), 0);
     if (!options.apply) {
       return {
@@ -350,7 +352,7 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
   }
 
   return {
-    preview: (options: { companyId?: string | null } = {}) => run({ ...options, apply: false }),
-    apply: (options: { companyId?: string | null } = {}) => run({ ...options, apply: true }),
+    preview: (options: { companyId?: string | null; minBlockedMs?: number } = {}) => run({ ...options, apply: false }),
+    apply: (options: { companyId?: string | null; minBlockedMs?: number } = {}) => run({ ...options, apply: true }),
   };
 }
