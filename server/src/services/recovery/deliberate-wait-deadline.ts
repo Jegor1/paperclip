@@ -9,7 +9,7 @@ import { activityLog, agents, heartbeatRuns, issueRecoveryActions, issues } from
 // It never mutates the source issue and never replays an uncertain outcome.
 
 export const DELIBERATE_WAIT_KIND = "deliberate_wait_without_target";
-export const DELIBERATE_WAIT_DEADLINE_MS = 2 * 60 * 60 * 1000;
+export const DELIBERATE_WAIT_DEADLINE_MS = 15 * 60 * 1000;
 export const DELIBERATE_WAIT_ESCALATION_POLICY = "deadline_escalation";
 const ACTIVE_STATUSES = ["active", "escalated"] as const;
 const MAX_CHAIN_DEPTH = 10;
@@ -244,12 +244,13 @@ export async function sweepDeliberateWaitDeadlines(
       if (await close(action, "target_valid")) { result.covered += 1; result.issueIds.push(issue.id); }
       continue;
     }
-    const deadline = internalDeadlineOf(action);
+    // AGE-12513: the window runs from classification (createdAt), not from a later retry time.
+    const armedDeadline = readDate(asRecord(action.evidence).internalDeadlineAt);
+    const deadline = armedDeadline ?? (action.timeoutAt ? new Date(action.createdAt.getTime() + windowMs) : null);
     if (deadline && deadline.getTime() > now.getTime()) {
-      if (!readDate(asRecord(action.evidence).internalDeadlineAt)) {
-        const armedAt = new Date(Math.max(deadline.getTime(), now.getTime()) + windowMs);
+      if (!armedDeadline) {
         const [armed] = await db.update(issueRecoveryActions).set({
-          evidence: { ...asRecord(action.evidence), internalDeadlineAt: armedAt.toISOString() },
+          evidence: { ...asRecord(action.evidence), internalDeadlineAt: deadline.toISOString() },
         }).where(sameState(action)).returning({ id: issueRecoveryActions.id });
         if (armed) result.armed += 1;
       }
