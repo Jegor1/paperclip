@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, pluginJobRuns, pluginJobs, plugins } from "@paperclipai/db";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createPluginJobScheduler } from "./plugin-job-scheduler.js";
 import { pluginJobStore } from "./plugin-job-store.js";
@@ -21,6 +21,12 @@ describe.skipIf(!support.supported)("plugin job scheduler orphaned runs", () => 
     await database?.cleanup();
   });
 
+  const started: Array<ReturnType<typeof createPluginJobScheduler>> = [];
+  afterEach(async () => {
+    for (const scheduler of started.splice(0)) await scheduler.stop();
+    await db.delete(plugins);
+  });
+
   async function fixture(runs: Array<{ status: string; ageMs: number }>) {
     const key = `plugin-${Math.random().toString(36).slice(2, 8)}`;
     const [plugin] = await db.insert(plugins).values({ pluginKey: key, packageName: key, version: "1.0.0", manifestJson: { id: key } as never, status: "ready" }).returning();
@@ -36,24 +42,37 @@ describe.skipIf(!support.supported)("plugin job scheduler orphaned runs", () => 
       db, jobStore: pluginJobStore(db), jobTimeoutMs: 5 * 60_000,
       workerManager: { isRunning: () => true, call } as never,
     });
+    // The coordinator never runs the worker: each test drives the scheduler itself.
+    await scheduler.start({ register: () => ({ ready: Promise.resolve(), wake: () => undefined }) } as never);
+    started.push(scheduler);
     return { plugin, job, rows, call, scheduler };
   }
 
-  it("marks stale running/queued rows as orphaned failed and dispatches the job again", async () => {
+  it("marks stale running/queued rows as failed and dispatches the job again", async () => {
     const f = await fixture([{ status: "running", ageMs: 3_600_000 }, { status: "queued", ageMs: 7_200_000 }]);
     await f.scheduler.tick();
     for (const row of f.rows) {
       const [after] = await db.select().from(pluginJobRuns).where(eq(pluginJobRuns.id, row.id));
-      expect(after).toMatchObject({ status: "failed", error: "orphaned" });
+      expect(after).toMatchObject({ status: "failed", error: "Plugin job owner terminated before completion" });
       expect(after.finishedAt).not.toBeNull();
     }
-    expect(f.call).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(f.call).toHaveBeenCalledTimes(1));
   });
 
   it("leaves a recent running row alone (the run may still be in flight)", async () => {
     const f = await fixture([{ status: "running", ageMs: 30_000 }]);
-    await f.scheduler.reapOrphanedRuns();
+    await f.scheduler.tick();
     const [after] = await db.select().from(pluginJobRuns).where(eq(pluginJobRuns.id, f.rows[0].id));
     expect(after.status).toBe("running");
+    expect(f.call).not.toHaveBeenCalled();
+  });
+
+  it("recovers a stale row on manual trigger so a dead controller does not refuse the job forever", async () => {
+    const f = await fixture([{ status: "running", ageMs: 3_600_000 }]);
+    const { runId } = await f.scheduler.triggerJob(f.job.id);
+    expect(runId).not.toBe(f.rows[0].id);
+    const [after] = await db.select().from(pluginJobRuns).where(eq(pluginJobRuns.id, f.rows[0].id));
+    expect(after.status).toBe("failed");
+    await vi.waitFor(() => expect(f.call).toHaveBeenCalledTimes(1));
   });
 });
