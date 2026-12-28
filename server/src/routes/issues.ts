@@ -33,7 +33,7 @@ import { activeIssueInteractionCondition, readTaskQuestionContext } from "../ser
 import { setIssueTitle } from "../services/issue-title.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
-import { assertAgentAssignmentToUserAllowed, assertAgentMentionAllowed } from "../services/clipcity-jegor-guard.js";
+import { assertAgentAssignmentToUserAllowed, assertAgentMentionAllowed, isJegor, jegorUserIds, reservedMatterOf } from "../services/clipcity-jegor-guard.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
@@ -3484,10 +3484,12 @@ export const HUMAN_REQUEST_FORMAL_FLOW_CODE = "human_request_requires_formal_flo
  */
 export function assertAgentNotCreatingHumanTask(
   req: Request,
-  body: { assigneeUserId?: unknown; assigneeAgentId?: unknown } | null | undefined,
+  body: { assigneeUserId?: unknown; assigneeAgentId?: unknown; description?: unknown } | null | undefined,
 ) {
   if (req.actor.type !== "agent") return;
   if (!body?.assigneeUserId || body.assigneeAgentId) return;
+  // Jegor fuori dal mondo (FR-033): la materia riservata R1-R9 dichiarata nella descrizione è l'eccezione, non un caso da rifiutare.
+  if (typeof body.assigneeUserId === "string" && isJegor(body.assigneeUserId, jegorUserIds()) && reservedMatterOf(body.description) !== null) return;
   throw unprocessable(
     "Agents cannot create tasks assigned to a human. Ask for the human decision on your own task with a formal " +
       "interaction: POST /api/issues/:id/interactions with kind request_confirmation (or an approval), " +

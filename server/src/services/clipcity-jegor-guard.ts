@@ -24,7 +24,7 @@ export function jegorUserIds(env: NodeJS.ProcessEnv = process.env): string[] {
   return (env.CLIPCITY_JEGOR_USER_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
 }
 
-function isJegor(userId: string, ids: string[]): boolean {
+export function isJegor(userId: string, ids: string[]): boolean {
   return ids.length === 0 || ids.includes(userId);
 }
 
