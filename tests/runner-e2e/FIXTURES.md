@@ -1,16 +1,31 @@
 # Runner E2E fixture authoring
 
+The deployment-targeted [saved skill journey](product-journeys/saved-skill-use.md)
+creates and assigns one campaign-owned synthetic skill by key through public APIs, then
+creates the measured task through the browser. The saved outcome must come from
+one native run. Setup never supplies the output document or its native read
+receipt. The ordinary Latest assignment, immutable created version and admitted
+run version must agree. Skill ownership is journaled before creation and cleaned by the target
+provider with the other owned resources.
+
 [Chat feature evals](CHAT-FEATURES.md) load two authored YAML requests and seed
 only company, agents and project context through public APIs. Both agents use
 production role instructions; evaluator outcomes are never injected. Real browser
 submission, task audits, worker document provenance, completion delivery and
 reload readback establish the outcome. The existing fixture registry, subscription
-credential staging and whole-company cleanup own setup and teardown.
+credential staging and whole-company cleanup own setup and teardown. The explicit
+OpenCode backlog cell instead uses an encrypted OpenRouter profile secret
+reference. It preserves the same fixture and oracle without registering
+OpenCode delegation or changing the other suites' model.
 
 [Deployment-targeted journeys](PRODUCT-JOURNEYS.md) resolve only their requested
 fixture graph through `FixtureRegistry.setupAll(requested)`. Omitting the
 argument preserves the existing all-fixtures behavior. A verified onboarding
 context may seed the graph; independent setup is labeled as recipe provenance.
+The model-free task-document journey reuses the run-owned backlog-task fixture.
+It creates and changes the document only through the production browser editor;
+setup never seeds the saved outcome. Task ownership also covers its documents
+and revisions during cleanup.
 
 ## Connection creation fixtures
 
@@ -40,7 +55,29 @@ injection in the uncertain-retry case. Task/run/document REST reads own grading.
 The fixture catalog is executable production-contract data. Keep it small,
 typed, deterministic, and free of raw credentials.
 
+The explicit local `cursor-cloud` suite reuses the ordinary
+`plan_revision_acceptance` flow with three expected runs and one attempt. It
+checks the initial Plan, the requested revision and browser approval of that
+exact revision before completion. This is Paperclip semantic planning through
+the Cloud default harness; Cursor's native Plan API is outside this cell.
+Its ownership oracle requires draft/revision continuity followed by the exact
+accepted confirmation's explicit fresh-session transition, three distinct native
+runs and owned cleanup. The same-agent follow-up oracle is unchanged.
+The definition digest includes `catalog.ts` because Cloud's Plan and follow-up
+prompts derive from shared task definitions there. Earlier three-cell results
+retain their original definition and do not qualify the added Plan cell.
+
 ## Suites and matrices
+
+`onboarding-approval-history` uses the existing first-task fixture registry path
+with the production wizard and native Codex/ACPX Claude profiles. Its explicit
+`interview-hire-execute` case has seven expected work turns, one attempt, a $5
+company task budget, twelve total run records, and a fifteen-minute deadline.
+The model creates its plan, approval cards, writer, child task, and saved output
+through production tools; the harness answers the interview and clicks normal
+approval controls. Fixture code does not insert approval rows or hire the writer.
+The ordinary first-task cleanup owns the complete disposable company, including
+the new writer. See [the journey contract](README.md#first-task-onboarding).
 
 A `RunnerSuiteFixture` declares one durable testing purpose: stable ID, label,
 description, profiles, environments, cases, expected size, and definition or
@@ -165,6 +202,12 @@ keeps `reuseLease:false` and `runnerLifecycleMode:"per_turn"`. The dedicated
 warm-continuity fixture uses `reuseLease:true` and
 `runnerLifecycleMode:"warm"`; its distinct `configurationKey` is part of the
 suite fingerprint even though both fixtures report `environmentId:"daytona"`.
+Suites may select an `environmentOverrides` entry by task ID and environment
+ID when one case needs a different lifecycle. The matrix, setup payload and
+suite fingerprint use that selected configuration. Kimi's native Write Stop
+and provider-loss cases select the non-reused, per-turn Daytona fixture required
+by their strict observer; its other Daytona cases retain warm reuse. Local Kimi
+fixtures retain the instance-managed environment.
 Keep short provider cleanup backstops, a Daytona secret reference, and an
 immutable image digest. Teardown
 must delete the environment with reusable-lease destruction and must fail the
@@ -189,6 +232,19 @@ matrix. Unsupported profile/environment combinations belong in
 `supportedEnvironments`, not in ad hoc test conditionals.
 
 ## Task cases and matchers
+
+`api-artifact-transfer` is one explicit native Codex/Daytona cell using the
+existing single-turn flow and fixture registry. A synthetic backlog issue is
+created through the public API before the tested task. The task carries its ID
+and requires `download_artifact`; the fixture never preinstalls the output.
+The independent oracle reads the stored source through its authorized asset
+endpoint and verifies the full delivered response against that source and the
+completed installation receipt after production run-log redaction. The existing
+server asset-created audit must prove API-capture origin in the tested run;
+matching bytes from an uploaded substitute are insufficient. It also compares the seeded
+description, so agreeing attachment metadata cannot hide a missing byte.
+The normal run-attributed public attachment download and reloaded browser link
+remain required. No new credential or private provider hook is introduced.
 
 A `RunnerTaskFixture` owns a work mode, a typed flow, expected run count,
 nonce-based title/prompt/marker factories, per-environment attempt deadlines,
@@ -376,6 +432,31 @@ default. Its file case anchors the task to a public project workspace, validates
 the model's claimed result by reading the actual final bytes, and also exercises
 remote copy-back. Keep candidate admission scoped to the selected model and the
 isolated operator environment; ordinary agent configuration must not enable it.
+
+## Kimi Code candidate qualification
+
+The explicit-only `kimi-qualification` suite reuses eight established user
+journeys and adds native pending-permission Stop and native worker-loss journeys
+in each local/Daytona environment, with one attempt per cell. The
+`runner-acpx-kimi` profile selects the exact candidate/model pair in the isolated
+server, and receives only an encrypted `KIMI_API_KEY` secret reference. No native question/plan or usage/cost support is inferred from these fixtures. Semantic Paperclip interaction cards retain their
+existing browser, durable revision, and continuation assertions.
+
+The file cell creates its project/workspace through the public fixture registry
+path, then the agent creates, edits, validates and registers the file itself.
+Independent workspace byte and downloaded-artifact byte matchers both remain
+required. Stop/reset and chat restart reuse their existing active-work and
+continuation observations. They do not replace native pending-permission,
+provider-loss, or complete runtime-cleanup acceptance. The original
+`extended-harnesses` matrix remains unchanged.
+
+The two Kimi lifecycle tasks require a native Write request with an exact
+workspace target. The browser must show its permission card before the action.
+One task uses public Stop; the other kills only the attributed native child.
+Both require a rejected stale Allow response, expired pending work, no completed
+mutation, continuous target absence, and physical process retirement. The Linux
+fault helper verifies process birth, ancestry, pinned code, held descriptors and
+pidfd identity before it can signal a process.
 
 ## Persistent agent files
 
@@ -945,90 +1026,6 @@ extra wakes, incomplete persistence, tool bypass and missing remote leases. Part
 observations remain in retained attempt evidence; missing evidence cannot pass.
 
 The Copilot `extended-harnesses` file case supplies a portable read-only validation command with hexadecimal expected bytes. The provider still creates and edits the file itself. The command must exit zero before registration and semantic completion; independent workspace and downloaded-artifact byte matchers remain authoritative. The explicit command avoids ambiguous shell operands and escaped-newline literals. Original prompt measurements retain their original grade and source; only the two Copilot file prompts change. Other providers, deadlines and matchers remain unchanged.
-
-## Same-task case handoffs
-
-The suite contains four local cells: `receipt-smoke` and `same-task-roundtrip`
-under both `runner-codex` (API key) and `runner-codex-subscription`.
-The API profile uses the same model and workflow
-definition with ordinary encrypted `OPENAI_API_KEY` secret references, including
-the provider's `CODEX_API_KEY` alias. It does not stage a subscription login.
-Receipt smoke has exactly four successful native task work runs, with triage,
-builder, verifier and a return to the builder. Ordinary case document writes save
-`receipt` as `{total:6}`, then `review` as
-`{totalCorrect:true,missing:["currency"]}`, then a second receipt revision as
-`{total:6,currency:"USD"}`. The independent oracle requires both receipt writes
-by the builder in distinct runs, the review by the verifier, observed reads of
-the prior documents, four delivered agent handoffs and fresh case/task context for
-each phase. The final builder requests `to: "done"` before normal task completion;
-the fifth handoff becomes `completed` and the case closes atomically with the task.
-This terminal destination does not create another run or bypass completion gates.
-
-Before kickoff, its isolated company and every agent have 100-cent budgets,
-90-second native Codex work-run timeouts and low reasoning effort. Daily task-run limits
-are triage one, builder two and verifier one. Setup applies the initial triage
-limits before creating that agent; the flow applies and reads back every role's
-limits before work begins. The attempt is five minutes and has no automatic
-retry. Pristine production-default instruction evidence is captured before
-adding the declared role routing prompt. These settings apply to receipt smoke;
-the original arithmetic cell retains its 1,000-cent budgets and four-to-six-run
-contract.
-
-Initial production lifecycle setup performs hello inference outside heartbeat
-counts and budget accounting. Up to three initial probes are expected, one for
-each agent; detailed setup tokens and cost are unavailable. The flow observes
-readiness serially, waits up to 45 seconds per agent and fails immediately on a
-reported lifecycle error, then pauses the agents to prevent routine 60-second
-setup retries. Timing out does not immediately cancel an in-flight hello probe.
-The four-run limit therefore covers task work, not every provider inference.
-The ordinary work-run usage report excludes setup probes, and unknown usage
-must not be reported as zero or free. Setup observations are retained separately
-in `receipt-setup.json`.
-
-Two passive cases are created through public APIs for browser list filtering.
-They remain unchanged and start no work. Public screenshots use the primary
-case detail route, document dialogs on that route and the primary task route.
-List navigation itself produces no screenshot.
-
-The receipt fixture supplies `workflow_document_text` through the handoff
-API; it becomes the ordinary task's `workflow` document before dispatch. Receipt
-role prompts tell each phase to read that document. Older recorded campaigns
-precede this new required field and remain evidence of their original version.
-API/tool authoring guidance recommends both a Mermaid `stateDiagram-v2` map and
-prose explaining transition conditions, evidence, ownership and wait/retry rules;
-the small fixture may use prose only because the recommendation is not validation.
-
-The original arithmetic `case-handoffs` fixture uses ordinary agent creation and the
-public case-handoff API for initial kickoff. Subsequent routing is performed by
-the agents through the production native tool. Four phase documents record
-fresh case/task/version observations; the oracle checks these against the
-public ledger and independently specified arithmetic result. Its company-wide run
-collection accounts for all three agents and fails above six turns. Only
-allowlisted state, the synthetic document contents and correlated tool-presence
-booleans enter the workflow snapshot; provider event bodies are not republished.
-Final UI screenshots cover the persistent case history and original task.
-
-The `runner-codex-subscription` profile consumes explicit `CODEX_AUTH_JSON` and
-never creates a fake API key. Login setup uses the production company Codex
-home, refuses nonisolated or redirected roots and occupied auth files, and
-registers cleanup before agent setup. It copies no operator config, sessions,
-plugins or unrelated files. The shared fixture registry owns that dependency;
-there is no private runtime injection.
-
-The `same-task-roundtrip` arithmetic cell now creates two reusable name-and-prompt
-workflows through production APIs and kicks off using `workflowId`. Its existing
-four-phase journey adopts A → B → A, then preserves A. Every phase reads the
-effective task document and persists its distinct procedure marker; the oracle
-requires the captured workflow identities and effective revision references.
-Case Work and expanded history show the names and arbitrary phases. This changes
-the definition/grader digest; historical passes do not qualify this extension.
-The receipt cells continue exercising inline kickoff compatibility. Provider-turn,
-timeout, credentials and cleanup bounds are unchanged.
-
-The arithmetic journey records four delivered agent handoffs and one completed
-terminal intent. The final case is `done` at handoff version 5, while the same
-four provider work runs and unchanged workflow document revision finish the task.
-The oracle rejects a missing or pending terminal intent.
 
 ## Feedback persistence (explicit only)
 

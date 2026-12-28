@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createGrokEffortAdmission } from "../drivers/acpx/grok-effort.js";
+import { AcpxTurnSettledError } from "../drivers/acpx/turn-controls.js";
 import { recordAcpxAdmissionFailure } from "../drivers/acpx/admission-diagnostics.js";
 
 import {
@@ -10,6 +11,9 @@ import {
 } from "./acpx-sidecar-input.js";
 
 describe("ACPX sidecar input sequencing", () => {
+  it("keeps the code of a message that arrived after its turn ended", () => {
+    expect(acpxSidecarErrorCode(new AcpxTurnSettledError())).toBe("ACPX_TURN_SETTLED");
+  });
   it("prefers a known cause to a stage and ignores provider-supplied stage fields", () => {
     const cause = Object.assign(new Error("private-token-canary"), { code: "AUTH_REQUIRED" });
     const error = new AggregateError([cause], "private-wrapper");
@@ -54,7 +58,9 @@ describe("ACPX sidecar input sequencing", () => {
         async () => {
           events.push(command);
         },
-        () => events.push(`${command}:error`),
+        () => {
+          events.push(`${command}:error`);
+        },
       );
     }
     const shutdown = pending.then(() => events.push("shutdown"));
@@ -87,7 +93,9 @@ describe("ACPX sidecar input sequencing", () => {
       async () => {
         events.push("recovered");
       },
-      () => events.push("unexpected"),
+      () => {
+        events.push("unexpected");
+      },
     );
 
     await recovered;
@@ -113,7 +121,9 @@ describe("ACPX sidecar input sequencing", () => {
       async () => {
         events.push("recovered");
       },
-      () => events.push("unexpected"),
+      () => {
+        events.push("unexpected");
+      },
     );
 
     await expect(
