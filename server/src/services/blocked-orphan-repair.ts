@@ -107,6 +107,9 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
     const orphans: BlockedOrphan[] = [];
     const withPathByKind: Partial<Record<BlockedPathKind, number>> = {};
     for (const row of rows) {
+      // Only eligible blocked tasks need the path queries. A younger task
+      // cannot be repaired during this pass even when its path is missing.
+      if (minBlockedMs > 0 && row.blockedTransitionAt && Date.now() - row.blockedTransitionAt.getTime() < minBlockedMs) continue;
       const path = await findBlockedPath(db, {
         companyId: row.companyId,
         issueId: row.id,
@@ -117,8 +120,6 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
         withPathByKind[path] = (withPathByKind[path] ?? 0) + 1;
         continue;
       }
-      // Grace period: a task blocked a moment ago may still be getting its path.
-      if (minBlockedMs > 0 && row.blockedTransitionAt && Date.now() - row.blockedTransitionAt.getTime() < minBlockedMs) continue;
       orphans.push({
         companyId: row.companyId,
         issueId: row.id,

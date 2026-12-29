@@ -77,7 +77,11 @@ export async function unblockOwnerExists(dbOrTx: Db, companyId: string, descript
     const rows = await dbOrTx
       .select({ id: agents.id })
       .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
+      .where(and(
+        eq(agents.id, agentId),
+        eq(agents.companyId, companyId),
+        notInArray(agents.status, ["terminated", "pending_approval"]),
+      ))
       .limit(1);
     return rows.length > 0;
   }
