@@ -16,7 +16,7 @@ import type { PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
-const BLOCKED_PATH_CHANGE = /^(?:issue[._](?:created|updated|blockers|relations|thread_interaction|status|recovery_action)|approval[._](?:approved|rejected|revision_requested|decided))/;
+const BLOCKED_PATH_CHANGE = /^(?:issue[._](?:created|updated|deleted|blockers|relations|thread_interaction|status|recovery_action)|approval[._](?:approved|rejected|revision_requested|decided))/;
 const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>> = {
   issue_comment_added: "issue.comment.created",
   issue_comment_created: "issue.comment.created",
