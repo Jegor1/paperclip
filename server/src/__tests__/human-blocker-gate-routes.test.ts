@@ -3,7 +3,7 @@ import express from "express";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, companyMemberships, createDb, issueRelations, issues } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
@@ -48,11 +48,18 @@ describePostgres("human blocker gate (AGE-8347)", () => {
     return app;
   }
 
-  function agentApp() {
+  /** Le scritture di un agente vanno attribuite a un run (regola di develop). */
+  async function agentRunApp(issueId: string) {
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", contextSnapshot: { issueId } })
+      .returning({ id: heartbeatRuns.id });
+    return agentApp(run!.id);
+  }
+
+  function agentApp(runId?: string) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
-      req.actor = { type: "agent", agentId, companyId, source: "agent_key" } as never;
+      req.actor = { type: "agent", agentId, companyId, source: "agent_key", runId } as never;
       next();
     });
     app.use("/api", issueRoutes(db, {} as never));
@@ -350,23 +357,25 @@ describePostgres("human blocker gate (AGE-8347)", () => {
   });
 
   it("agent: PATCH assigning the board user is 422 without the matter and 200 with it", async () => {
-    const id = await seed({ title: "Agent own task P", assigneeAgentId: agentId, status: "in_progress" });
-    const refused = await request(agentApp()).patch(`/api/issues/${id}`).send({ assigneeAgentId: null, assigneeUserId: boardUserId });
+    const id = await seed({ title: "Agent own task P", assigneeAgentId: agentId, status: "todo" });
+    const app = await agentRunApp(id);
+    const refused = await request(app).patch(`/api/issues/${id}`).send({ assigneeAgentId: null, assigneeUserId: boardUserId });
     expect(refused.status, JSON.stringify(refused.body)).toBe(422);
     expect(refused.body.details?.code).toBe("clipcity_jegor_outside_world");
-    const accepted = await request(agentApp()).patch(`/api/issues/${id}`).send({
+    const accepted = await request(app).patch(`/api/issues/${id}`).send({
       assigneeAgentId: null, assigneeUserId: boardUserId, description: "Materia riservata: R1\nFirma.",
     });
     expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
   });
 
   it("agent: a comment mentioning the board user is 422 without the matter and 200 with it", async () => {
-    const id = await seed({ title: "Agent own task M", assigneeAgentId: agentId, status: "in_progress" });
+    const id = await seed({ title: "Agent own task M", assigneeAgentId: agentId, status: "todo" });
     const mention = `[@Jegor](user://${boardUserId})`;
-    const refused = await request(agentApp()).patch(`/api/issues/${id}`).send({ comment: `ciao ${mention}` });
+    const app = await agentRunApp(id);
+    const refused = await request(app).patch(`/api/issues/${id}`).send({ comment: `ciao ${mention}` });
     expect(refused.status, JSON.stringify(refused.body)).toBe(422);
     expect(refused.body.details?.code).toBe("clipcity_jegor_outside_world");
-    const accepted = await request(agentApp()).patch(`/api/issues/${id}`).send({ comment: `Materia riservata: R2\nciao ${mention}` });
+    const accepted = await request(app).patch(`/api/issues/${id}`).send({ comment: `Materia riservata: R2\nciao ${mention}` });
     expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
   });
 });

@@ -1292,7 +1292,6 @@ async function startServerWithDatabaseTeardown(
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
-  startClipcityLiveState(db as any, (err, companyId) => logger.warn({ err, companyId }, "building state round failed"));
 
   try {
     const result = await startupTimeline.precondition("runtime_control_operations", () => workspaceOperationService(db as any)
@@ -1696,6 +1695,9 @@ async function startServerWithDatabaseTeardown(
     };
     const economyWorker = registerClipcityEconomyWork(db, deliveryWork, readVerifiedPerformance);
     trackHeartbeatSchedulerWork(economyWorker.ready);
+    // Stato vivo degli edifici: un solo processo lo ricalcola, quello che ha lo scheduler.
+    const stopClipcityLiveState = startClipcityLiveState(db as any, (err, companyId) => logger.warn({ err, companyId }, "building state round failed"));
+    server.on("close", stopClipcityLiveState);
     server.on("close", () => { void economyWorker.stop(); });
   }
   skillSourceSync.start(deliveryWork);

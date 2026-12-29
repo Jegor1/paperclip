@@ -108,6 +108,15 @@ describe("clipcity /interiors, /projects/:id/tree, /tasks/:id/detail (T034)", ()
     expect((await get(`/interiors/66666666-6666-4666-8666-666666666666`)).status).toBe(404);
   });
 
+  it("il lavoro privato non compare in albero, dettaglio e interni (AGE-10996)", async () => {
+    const [secret] = await db.insert(issues).values({ companyId, projectId: ids.project, title: "Secret", status: "blocked", visibility: "private" }).returning();
+    const [hiddenProject] = await db.insert(projects).values({ companyId, name: "Private", visibility: "private" }).returning();
+    expect((await get(`/projects/${ids.project}/tree`)).body.nodes.map((n: { title: string }) => n.title)).not.toContain("Secret");
+    expect((await get(`/tasks/${secret.id}/detail`)).status).toBe(404);
+    expect((await get(`/projects/${hiddenProject.id}/tree`)).status).toBe(404);
+    expect((await get(`/interiors/${ids.obj}`)).body.sites.map((s: { title: string }) => s.title)).toEqual(["Child"]);
+  });
+
   it("403 per non-board e per altra azienda", async () => {
     expect((await get(`/projects/${ids.project}/tree`, agentActor)).status).toBe(403);
     expect((await get(`/projects/${ids.project}/tree`, board, otherCompanyId)).status).toBe(403);

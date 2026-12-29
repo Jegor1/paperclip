@@ -9,6 +9,7 @@ import { agentHumanAssignmentError } from "./issue-agent-guards.js";
  */
 export const JEGOR_OUTSIDE_WORLD_CODE = "clipcity_jegor_outside_world";
 export const USER_MENTION_RE = /\]\(user:\/\/[^)\s]+\)/;
+const IMPEGNO_RE = /^\s*Impegno di Jegor\b/i;
 const RESERVED_MATTER_RE = /^\s*Materia riservata:\s*R([1-9])\b/i;
 
 /** Reserved matter number (1-9) declared at the start of `text`, or null. */
@@ -52,12 +53,11 @@ export function assertAgentAssignmentToUserAllowed(
 ) {
   if (req.actor.type !== "agent" || !input.assigneeUserId) return;
   if (typeof input.assigneeUserId === "string" && !isJegor(input.assigneeUserId, jegorUserIds())) return;
-  // Stessa regola del resto del server (AGE-11038 B): marcatore di materia riservata o «Impegno di Jegor»
-  // scritto da un agente autorizzato. Senza questo la PATCH rifiuterebbe ciò che develop già accetta.
-  const description = typeof input.description === "string" ? input.description : null;
-  if (agentHumanAssignmentError({ description, creatorAgentId: req.actor.agentId }) !== null) {
-    reject("assigning a task to a board user");
-  }
+  if (reservedMatterOf(input.description) !== null) return;
+  // L'«Impegno di Jegor» scritto da un agente autorizzato (AGE-11038) resta valido anche qui.
+  const description = typeof input.description === "string" ? input.description : "";
+  if (IMPEGNO_RE.test(description) && agentHumanAssignmentError({ description, creatorAgentId: req.actor.agentId }) === null) return;
+  reject("assigning a task to a board user");
 }
 
 /** An agent mentioning a board user in a comment: allowed only if the comment or the task declares R1-R9. */

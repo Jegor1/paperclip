@@ -33,7 +33,8 @@ describe("T073 MCP endpoint", () => {
   it("lists and executes law_search with separate law, city-rule, and precedent results", async () => {
     const listed = await request(app).post("/mcp/project-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     expect(listed.status).toBe(200);
-    expect(listed.body.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["law_search"]);
+    // accanto ci sono gli strumenti dell'economia (AGE-11822), offerti a tutti i ruoli
+    expect(listed.body.result.tools.map((tool: { name: string }) => tool.name)).toContain("law_search");
     const called = await request(app).post("/mcp/project-tools").send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "law_search", arguments: { query: "fine" } } });
     expect(called.status).toBe(200);
     expect(called.body.result.structuredContent).toEqual({ laws: [{ id: "law" }], cityRules: [{ id: "rule" }], precedents: [{ id: "precedent" }] });
@@ -53,7 +54,7 @@ describe("T073 MCP endpoint", () => {
   it("hides and rejects law_search for a non-lawyer", async () => {
     mocks.role = "engineer";
     const listed = await request(app).post("/mcp/project-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-    expect(listed.body.result.tools).toEqual([]);
+    expect(listed.body.result.tools.map((tool: { name: string }) => tool.name)).not.toContain("law_search");
     const called = await request(app).post("/mcp/project-tools").send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "law_search", arguments: { query: "fine" } } });
     expect(called.body.result.isError).toBe(true);
     expect(mocks.seed).not.toHaveBeenCalled();

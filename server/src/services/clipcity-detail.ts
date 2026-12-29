@@ -53,6 +53,9 @@ export function buildTree(rows: TreeRow[]): TreeNode[] {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (value: string) => UUID.test(value);
 
+/** Il lavoro privato o nascosto non si mostra nella città. */
+const publicIssue = () => and(eq(issues.visibility, "open"), isNull(issues.hiddenAt));
+
 export function clipcityDetailService(db: Db) {
   const treeColumns = {
     id: issues.id,
@@ -68,12 +71,12 @@ export function clipcityDetailService(db: Db) {
     const [project] = await db
       .select({ id: projects.id })
       .from(projects)
-      .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)));
+      .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId), eq(projects.visibility, "open")));
     if (!project) throw notFound("Project not found");
     const rows = await db
       .select(treeColumns)
       .from(issues)
-      .where(and(eq(issues.companyId, companyId), eq(issues.projectId, projectId), isNull(issues.hiddenAt)))
+      .where(and(eq(issues.companyId, companyId), eq(issues.projectId, projectId), publicIssue()))
       .orderBy(asc(issues.createdAt), asc(issues.id));
     return { nodes: buildTree(rows.map(({ createdAt: _c, ...r }) => r)) };
   }
@@ -91,7 +94,7 @@ export function clipcityDetailService(db: Db) {
         assigneeAgentId: issues.assigneeAgentId,
       })
       .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), isNull(issues.hiddenAt)));
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), publicIssue()));
     if (!issue) throw notFound("Task not found");
     const messages = await db
       .select({
@@ -104,6 +107,11 @@ export function clipcityDetailService(db: Db) {
       .from(issueComments)
       .where(and(eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId), isNull(issueComments.deletedAt)))
       .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+    const [openProject] = issue.projectId
+      ? await db.select({ id: projects.id }).from(projects)
+        .where(and(eq(projects.id, issue.projectId), eq(projects.companyId, companyId), eq(projects.visibility, "open")))
+      : [];
+    if (issue.projectId && !openProject) throw notFound("Task not found");
     const tree = issue.projectId ? await projectTree(companyId, issue.projectId) : { nodes: buildTree([{ ...issue, parentId: null }]) };
     return {
       issue,
@@ -134,7 +142,7 @@ export function clipcityDetailService(db: Db) {
       ? await db
           .select({ ...treeColumns, projectId: issues.projectId })
           .from(issues)
-          .where(and(eq(issues.companyId, companyId), isNull(issues.hiddenAt), scope))
+          .where(and(eq(issues.companyId, companyId), publicIssue(), scope))
           .orderBy(asc(issues.createdAt), asc(issues.id))
       : [];
 

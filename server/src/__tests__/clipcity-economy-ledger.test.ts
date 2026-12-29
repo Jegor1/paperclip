@@ -99,7 +99,7 @@ describe("T056/T060 FR-034, FR-035, FR-038 economy ledger and salary", () => {
     expect(await economy.ownedItems(companyId, agentId)).toEqual([expect.objectContaining({ itemId: item!.id })]);
     expect(await db.select().from(clipcityOwnedItems).where(eq(clipcityOwnedItems.companyId, companyId))).toHaveLength(1);
     expect(await economy.balance(companyId, agentId)).toBe(1_388);
-    const statement = await economy.statement(companyId, agentId, new Date("2026-12-27T23:59:00Z"));
+    const statement = await economy.statement(companyId, agentId, new Date(Date.now() + 60_000));
     expect(statement.some((line) => line.kind === "shop" && line.merchant === "Home store" && line.agentMessage.toLowerCase().includes("you bought"))).toBe(true);
   });
 
