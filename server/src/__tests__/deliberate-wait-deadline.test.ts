@@ -28,7 +28,7 @@ describeEmbeddedPostgres("deliberate wait deadline monitor", () => {
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-deliberate-wait-deadline-");
     db = createDb(tempDb.connectionString);
-  }, 180_000);
+  }, 300_000);
 
   afterEach(async () => {
     await db.delete(issueRecoveryActions);
