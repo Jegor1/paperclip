@@ -8159,6 +8159,7 @@ export function issueRoutes(
       executionState?: unknown;
     },
     reassignmentTargetAgentId?: string | null,
+    activeRecoveryAction?: Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>> | null,
   ) {
     if (req.actor.type !== "agent") return;
     const actorAgentId = req.actor.agentId;
@@ -8167,16 +8168,22 @@ export function issueRoutes(
     const isSourceOwner = issue.assigneeAgentId === actorAgentId;
     const isExecutionParticipant =
       activeExecutionParticipantAgentId(issue) === actorAgentId;
+    // An unassigned source has no assignee to anchor the management grant:
+    // its recovery owner is the only agent authority available for repair.
+    const recoveryOwnerAgentId =
+      !issue.assigneeAgentId && !issue.assigneeUserId ? activeRecoveryAction?.ownerAgentId ?? null : null;
+    const isRecoveryOwner = recoveryOwnerAgentId === actorAgentId;
+    const authorityTargetAgentId = issue.assigneeAgentId ?? recoveryOwnerAgentId;
     const hasPolicyGrant = Boolean(
-      issue.assigneeAgentId &&
+      authorityTargetAgentId &&
       (await hasActiveCheckoutManagementOverride(
         actorAgentId,
         issue.companyId,
-        issue.assigneeAgentId,
+        authorityTargetAgentId,
       )),
     );
     let delegatedReassignmentAllowed = false;
-    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant &&
+    if (!isSourceOwner && !isExecutionParticipant && !isRecoveryOwner && !hasPolicyGrant &&
         issue.assigneeUserId == null && reassignmentTargetAgentId &&
         reassignmentTargetAgentId !== issue.assigneeAgentId) {
       const decision = await access.decide({ actor: req.actor, action: "tasks:break_delegation_cycle",
@@ -8188,7 +8195,7 @@ export function issueRoutes(
         delegatedReassignmentAllowed = true;
       }
     }
-    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant && !delegatedReassignmentAllowed) {
+    if (!isSourceOwner && !isExecutionParticipant && !isRecoveryOwner && !hasPolicyGrant && !delegatedReassignmentAllowed) {
       throw forbidden(
         "Recovery ownership does not authorize this source issue mutation",
         {
@@ -12543,7 +12550,7 @@ export function issueRoutes(
               recoveryAction: activeRecoveryAction,
             });
           } else {
-            await requireRecoverySourceMutationAuthority(req, lockedIssue);
+            await requireRecoverySourceMutationAuthority(req, lockedIssue, null, activeRecoveryAction);
           }
 
           if (workspaceRetry?.selection) {
@@ -17479,7 +17486,7 @@ export function issueRoutes(
               typeof updateFields.status === "string" &&
               updateFields.status !== existing.status));
         if (recoveryRestrictedSourceMutationRequested) {
-          await requireRecoverySourceMutationAuthority(req, existing, delegatedReassignmentTarget);
+          await requireRecoverySourceMutationAuthority(req, existing, delegatedReassignmentTarget, activeRecoveryActionBeforeUpdate);
         }
       }
       // Cancelling a blocked issue bypasses the resume gate above, so only the
