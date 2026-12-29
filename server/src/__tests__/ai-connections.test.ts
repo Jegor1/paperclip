@@ -52,12 +52,13 @@ import { secretService } from "../services/secrets.js";
 import { resolveExecutionRunAdapterConfig } from "../services/heartbeat.js";
 import { aiConnectionBindingSchema, connectionPurposeTransportSchema, isAiConnectionCompatible } from "@paperclipai/shared";
 import { openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { once } from "node:events";
 import express from "express";
 import request from "supertest";
 import { aiConnectionRoutes, canInstallSharedAiConnectionForNewAgent, responsibleUserForAiRequest } from "../routes/ai-connections.js";
 import { validateAiApiKey } from "../routes/ai-connections.js";
+import { startLocalBrowserLogin } from "../services/local-ai-browser-login.js";
 import * as copilotProbe from "../services/copilot-connection-probe.js";
 import * as settingsModule from "../services/instance-settings.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -1777,6 +1778,76 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     } finally { fetchSpy.mockRestore(); }
   });
 
+  it("delivers only the owned localhost callback through the HTTP route", async () => {
+    const owner = "localhost-callback-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const received: string[] = [];
+    const listener = createServer((req, res) => {
+      received.push(req.url ?? "");
+      res.writeHead(204).end();
+    });
+    await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = listener.address();
+      if (!address || typeof address === "string") throw new Error("Missing callback listener port");
+      const port = address.port;
+      const state = "fixture-state-1234567890";
+      const authorizationUrl = new URL("https://claude.com/cai/oauth/authorize");
+      authorizationUrl.searchParams.set("code_challenge_method", "S256");
+      authorizationUrl.searchParams.set("redirect_uri", `http://localhost:${port}/callback`);
+      authorizationUrl.searchParams.set("state", state);
+      const { localCallbackTarget } = await vi.importActual<typeof import("../services/local-ai-browser-login.js")>("../services/local-ai-browser-login.js");
+      vi.mocked(startLocalBrowserLogin).mockImplementationOnce(() => ({
+        authorizationUrl: authorizationUrl.toString(),
+        abort: () => {},
+        submitCallback: async callbackUrl => {
+          const target = localCallbackTarget(callbackUrl, authorizationUrl.toString());
+          await new Promise<void>((resolve, reject) => {
+            const call = get(target, response => {
+              response.resume();
+              response.once("end", () => response.statusCode === 204 ? resolve() : reject(new Error("Callback delivery failed")));
+            });
+            call.once("error", reject);
+          });
+        },
+      }));
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "session", userId: String(req.headers["x-test-user"] ?? owner), companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: "member" }] };
+        next();
+      });
+      app.use("/api", aiConnectionRoutes(db));
+      app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(error.status ?? 500).json({ error: error.message }); });
+      const attempts = `/api/companies/${companyId}/ai-connections/local/attempts`;
+      const intent = { provider: "anthropic", method: "subscription", ownership: "personal", name: "Callback route fixture", allAgents: false, agentIds: [] };
+      const started = await request(app).post(attempts).send(intent);
+      expect(started.status).toBe(201);
+      const endpoint = `${attempts}/${started.body.sessionId}/code`;
+      const valid = `http://localhost:${port}/callback?code=fixture-code&state=${state}`;
+      expect((await request(app).post(endpoint).set("x-test-user", "bob").send({ callbackUrl: valid })).status).toBe(404);
+      const invalid = [
+        valid.replace("localhost", "example.com"),
+        valid.replace(`:${port}`, `:${port === 65535 ? port - 1 : port + 1}`),
+        valid.replace("/callback?", "/other?"),
+        valid.replace(state, "wrong-state"),
+        `${valid}&code=second`,
+        `${valid}&state=second`,
+      ];
+      for (const callbackUrl of invalid) {
+        expect((await request(app).post(endpoint).send({ callbackUrl })).status).toBe(422);
+        expect(received).toHaveLength(0);
+      }
+      const delivered = await request(app).post(endpoint).send({ callbackUrl: valid });
+      expect(delivered.status).toBe(200);
+      expect(delivered.body).toEqual({ ok: true });
+      expect(received).toEqual([`/callback?code=fixture-code&state=${state}`]);
+      expect((await request(app).post(endpoint).send({ callbackUrl: valid })).status).toBe(422);
+      expect(received).toHaveLength(1);
+    } finally {
+      await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+    }
+  });
   it.each(["anthropic", "openai"] as const)("reads %s identity only for an authorized credential and preserves connected state when profile access is denied", async provider => {
     const owner = `identity-owner-${provider}`;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });

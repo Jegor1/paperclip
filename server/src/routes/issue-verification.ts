@@ -8,7 +8,7 @@ import { agents } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { parseVerifica, validateVerificaText, VERIFICA_HEADING } from "../services/issue-verification.js";
-import { readStoredVerifica, verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
+import { readStoricoVerifica, readStoredVerifica, verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { getActorInfo } from "./authz.js";
 import type { verificationApproverWork } from "../services/verification-approver-work.js";
 import { logger } from "../middleware/logger.js";
@@ -80,6 +80,13 @@ export function registerIssueVerificationRoutes(
       ...(await service.state(issue, info.actorType === "agent" ? info.agentId : null)),
       separata: verificaView(issue.verificaSalvata, issue.description),
     });
+  });
+
+  // Storico append-only (AGE-6934): ogni versione della Verifica e della descrizione, con l'identità che l'ha scritta.
+  router.get("/issues/:id/verifica/storico", async (req, res) => {
+    const issue = await loadStoredIssue(req, res);
+    if (!issue) return;
+    res.json({ issueId: issue.id, revisioni: await readStoricoVerifica(db, issue.id) });
   });
 
   // Prima scrittura su un task che non ha Verifica (richiesta di Jegor, routine, task vecchio). La scrive solo la
