@@ -3365,6 +3365,8 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
         requireBoardApprovalForNewAgents: false,
       });
+      // The status-only update reopens the task: open work needs an owner (AGE-8474).
+      await seedDepartmentOwner(db, companyId);
       await db.insert(projects).values([
         { id: projectId, companyId, name: "Project A", status: "in_progress" },
         { id: otherProjectId, companyId, name: "Project B", status: "in_progress" },
@@ -3669,7 +3671,8 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
 
     const unassigned = await svc.create(companyId, {
       title: "Unassigned todo task",
-      status: "todo",
+      // Unassigned work can only be backlog (AGE-8474).
+      status: "backlog",
       createdByUserId: creatorUserId,
     });
     expect(unassigned.responsibleUserId).toBe(creatorUserId);
@@ -3729,7 +3732,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     const privateAgentCreated = await svc.create(companyId, {
       title: "Private agent-created unassigned task",
       visibility: "private",
-      status: "todo",
+      status: "backlog",
       createdByAgentId: agentId,
       actorResponsibleUserId: creatorUserId,
     });
@@ -3774,10 +3777,11 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
 
     const unassigned = await svc.create(companyId, {
       title: "Unassigned checkout task",
-      status: "todo",
+      // Unassigned work can only be backlog (AGE-8474).
+      status: "backlog",
       createdByUserId: creatorUserId,
     });
-    const checkedOut = await svc.checkout(unassigned.id, agentId, ["todo"], null, {
+    const checkedOut = await svc.checkout(unassigned.id, agentId, ["backlog"], null, {
       actorUserId: assignerUserId,
     });
     expect(checkedOut?.responsibleUserId).toBe(assignerUserId);
@@ -3840,7 +3844,8 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
 
     const unassigned = await svc.create(companyId, {
       title: "Concurrent private assignment task",
-      status: "todo",
+      // Unassigned work can only be backlog (AGE-8474).
+      status: "backlog",
       createdByUserId: creatorUserId,
     });
 

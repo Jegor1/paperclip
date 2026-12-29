@@ -256,6 +256,7 @@ function buildActivityPublication(
   input: LogActivityInput,
   redactedDetails: Record<string, unknown> | null,
   responsibleUserId: string | null,
+  activityId: string | null,
 ): ActivityPublication {
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),
@@ -283,7 +284,7 @@ function buildActivityPublication(
         companyId: input.companyId,
         payload: {
           action: input.action,
-          activityId: activity?.id ?? null,
+          activityId,
           entityId: input.entityId,
           issueIdentifier: (redactedDetails as Record<string, unknown> | null)?.issueIdentifier ?? null,
           details: redactedDetails,
@@ -382,6 +383,7 @@ export async function persistActivity(
       input,
       prepared.redactedDetails,
       prepared.responsibleUserId,
+      activity?.id ?? null,
     ),
   };
 }
@@ -433,11 +435,12 @@ export async function logActivitiesBatch(
     insertBatch,
   );
 
-  for (const { input, redactedDetails, responsibleUserId } of preparedRows) {
+  for (const [index, { input, redactedDetails, responsibleUserId }] of preparedRows.entries()) {
     const publication = buildActivityPublication(
       input,
       redactedDetails,
       responsibleUserId,
+      insertedActivities[index]?.id ?? null,
     );
     if (postCommitPublications) {
       postCommitPublications.push(publication);

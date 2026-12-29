@@ -247,13 +247,20 @@ export async function sweepDeliberateWaitDeadlines(
       if (await close(action, "target_valid")) { result.covered += 1; result.issueIds.push(issue.id); }
       continue;
     }
-    // AGE-12513: the window runs from classification (createdAt), not from a later retry time.
     const armedDeadline = readDate(asRecord(action.evidence).internalDeadlineAt);
-    const deadline = armedDeadline ?? (action.timeoutAt ? new Date(action.createdAt.getTime() + windowMs) : null);
-    if (deadline && deadline.getTime() > now.getTime()) {
+    const timeoutAt = action.timeoutAt ?? null;
+    // AGE-12513: a retry scheduled later does not extend the wait: the window runs from classification
+    // (createdAt). A retry that has just come due (timeoutAt = retryAt) has not had time to start: it gets
+    // one window from its due time before it counts as expired. Only the persisted deadline is exact.
+    const retryStillAhead = Boolean(timeoutAt && timeoutAt.getTime() > now.getTime());
+    const deadline = armedDeadline ?? timeoutAt;
+    const effectiveDeadline = armedDeadline ??
+      (timeoutAt ? new Date((retryStillAhead ? action.createdAt : timeoutAt).getTime() + windowMs) : null);
+    if (effectiveDeadline && effectiveDeadline.getTime() > now.getTime()) {
       if (!armedDeadline) {
+        const armedAt = retryStillAhead ? effectiveDeadline : new Date(now.getTime() + windowMs);
         const [armed] = await db.update(issueRecoveryActions).set({
-          evidence: { ...asRecord(action.evidence), internalDeadlineAt: deadline.toISOString() },
+          evidence: { ...asRecord(action.evidence), internalDeadlineAt: armedAt.toISOString() },
         }).where(sameState(action)).returning({ id: issueRecoveryActions.id });
         if (armed) result.armed += 1;
       }

@@ -12,6 +12,7 @@ import {
   heartbeatRuns,
   issueCreateIdempotencyKeys,
   issues,
+  agentWakeupRequests,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -50,6 +51,7 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
     await db.delete(issueCreateIdempotencyKeys);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
     await db.delete(companies);
   });

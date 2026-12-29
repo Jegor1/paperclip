@@ -85,8 +85,8 @@ describe("open issue owner fallback", () => {
     const f = await fixture();
     const draft = await issueService(db).create(f.companyId, { title: "Project draft", status: "backlog" });
     const reopened = await issueService(db).update(draft.id, { status: "todo", projectId: f.project.id });
-    expect(reopened.assigneeAgentId).toBe(f.lead.id);
-    expect(reopened.status).toBe("todo");
+    expect(reopened!.assigneeAgentId).toBe(f.lead.id);
+    expect(reopened!.status).toBe("todo");
   });
 
   it("refuses to reopen a legacy draft assigned to a terminated agent", async () => {

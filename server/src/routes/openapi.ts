@@ -6927,6 +6927,38 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/{companyId}/issues/history-snapshot",
+  tags: ["activity"],
+  summary: "Task status history for a time window",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ from: z.string().datetime(), to: z.string().datetime(), projectId: z.string().guid().optional() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/history-window",
+  tags: ["activity"],
+  summary: "Export company history for a time window",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({
+      from: z.string().datetime(),
+      to: z.string().datetime(),
+      projectId: z.string().guid().optional(),
+      agentId: z.string().guid().optional(),
+      routineId: z.string().guid().optional(),
+      cursor: z.string().guid().optional(),
+      limit: z.coerce.number().int().min(1).max(200).optional(),
+    }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/audit/agent-actions",
   tags: ["activity"],
   summary: "List agent action audit entries",

@@ -283,7 +283,7 @@ export function blockedOrphanRepairService(db: Db, deps: { heartbeat: BlockedOrp
     return { queued, failed };
   }
 
-  async function run(options: { companyId?: string | null; apply: boolean }): Promise<BlockedOrphanRepairReport> {
+  async function run(options: { companyId?: string | null; apply: boolean; minBlockedMs?: number }): Promise<BlockedOrphanRepairReport> {
     const scanned = await scan(options.companyId, options.minBlockedMs ?? 0);
     const withPath = Object.values(scanned.withPathByKind).reduce((sum, n) => sum + (n ?? 0), 0);
     if (!options.apply) {

@@ -64,6 +64,9 @@ describePostgres("issue history snapshot route", () => {
       companyId: company.id, name: `Agent ${i}`, role: "engineer", status: "active" as const,
       adapterType: "process", adapterConfig: {}, runtimeConfig: {},
     }))).returning();
+    await db.insert(companyMemberships).values([allowed!, denied!].map((agent) => ({
+      companyId: company.id, principalType: "agent", principalId: agent.id, status: "active", membershipRole: "member",
+    })));
     await db.insert(principalPermissionGrants).values({
       companyId: company.id, principalType: "agent", principalId: allowed!.id,
       permissionKey: "audit:view_issue_history", scope: null, grantedByUserId: null,
@@ -82,7 +85,7 @@ describePostgres("issue history snapshot route", () => {
 
     const url = `/api/companies/${company.id}/issues/history-snapshot?from=2026-12-26T21:00:00Z&to=2026-12-27T07:00:00Z`;
     const ok = await request(await createApp(db, {
-      type: "agent", agentId: allowed!.id, companyId: company.id, runId: null, source: "agent_jwt",
+      type: "agent", agentId: allowed!.id, companyId: company.id, runId: undefined, source: "agent_jwt",
     })).get(url);
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
     expect(ok.body.items).toHaveLength(1);
@@ -91,11 +94,11 @@ describePostgres("issue history snapshot route", () => {
     expect(ok.body.items[0].lastProgressAt).toBeTruthy();
 
     const no = await request(await createApp(db, {
-      type: "agent", agentId: denied!.id, companyId: company.id, runId: null, source: "agent_jwt",
+      type: "agent", agentId: denied!.id, companyId: company.id, runId: undefined, source: "agent_jwt",
     })).get(url);
     expect(no.status).toBe(403);
     const audit = await request(await createApp(db, {
-      type: "agent", agentId: allowed!.id, companyId: company.id, runId: null, source: "agent_jwt",
+      type: "agent", agentId: allowed!.id, companyId: company.id, runId: undefined, source: "agent_jwt",
     })).get(`/api/companies/${company.id}/audit/agent-actions`);
     expect(audit.status).toBe(403);
   });
