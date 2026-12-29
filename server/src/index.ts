@@ -74,7 +74,7 @@ import {
 } from "./services/native-runtime/native-workspace-sync-retention.js";
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
-import { configureVerificaWriterFromEnv } from "./services/verifica-store.js";
+import { assertVerificaBoundary, configureVerificaWriterFromEnv } from "./services/verifica-store.js";
 import { registerFastResponseWork } from "./services/fast-responses.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
@@ -866,6 +866,7 @@ async function startServerWithDatabaseTeardown(
   }
   // Verifica separata: il server usa il socket del demone crea-task e non apre la connessione esclusiva.
   configureVerificaWriterFromEnv();
+  await assertVerificaBoundary(db as any);
 
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and

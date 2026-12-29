@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { normalizeVerificaText } from "./issue-verification.js";
+import { assertApprovedChange } from "./verifica-approval-check.js";
 import type { VerificaWriter } from "./verifica-store.js";
 
 function rowsOf(result: unknown): Array<Record<string, unknown>> {
@@ -27,6 +28,7 @@ export function createSqlVerificaWriter(writerDb: Db): VerificaWriter {
         ? "uguale" : "diversa";
     },
     async updateApproved(input) {
+      await assertApprovedChange(writerDb, input);
       const result = await writerDb.execute(sql`
         update verifica.issue_verifiche
         set testo = ${normalizeVerificaText(input.testo)}, origine = 'modifica-approvata', approvazione_id = ${input.approvalId}

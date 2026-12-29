@@ -69,6 +69,40 @@ export async function readStoredVerifica(db: Db, issueId: string): Promise<Store
   }
 }
 
+/** Storico append-only delle modifiche di descrizione e Verifica di un task, dalla più vecchia (AGE-6934). */
+export async function readStoricoVerifica(db: Db, issueId: string): Promise<Array<Record<string, unknown>>> {
+  if (typeof (db as { execute?: unknown }).execute !== "function") return [];
+  try {
+    const result = await db.execute(sql`
+      select id, campo, operazione, prima, dopo, attore_dichiarato as "attoreDichiarato",
+        db_session_user as "dbSessionUser", registrata_il as "registrataIl"
+      from verifica.revisioni where issue_id = ${issueId} order by id`);
+    return rowsOf(result).map((row) => ({ ...row, id: Number(row.id), registrataIl: iso(row.registrataIl) }));
+  } catch (error) {
+    if (READ_FALLBACK_CODES.has(pgCode(error) ?? "")) return [];
+    throw error;
+  }
+}
+
+/**
+ * Con la scrittura esclusiva accesa il server non parte se il confine nel DB è aperto o non installato
+ * (verifica.stato_confine, messa da irrigidisci.sql) (AGE-6934). Senza socket non controlla niente.
+ */
+export async function assertVerificaBoundary(db: Db, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  if (!env.PAPERCLIP_CREA_TASK_SOCKET?.trim()) return;
+  let rows: Array<Record<string, unknown>>;
+  try {
+    rows = rowsOf(await db.execute(sql`select controllo, ok, dettaglio from verifica.stato_confine(session_user)`));
+  } catch (error) {
+    throw new Error(`Avvio rifiutato (AGE-6934): confine della Verifica non installato (${(error as Error).message}).`);
+  }
+  const ko = rows.filter((row) => row.ok !== true);
+  if (rows.length === 0 || ko.length > 0) {
+    throw new Error("Avvio rifiutato (AGE-6934): confine della Verifica incompleto: "
+      + ko.map((row) => `${String(row.controllo)} ${String(row.dettaglio ?? "")}`.trim()).join("; "));
+  }
+}
+
 /** Il task con la descrizione allineata alla Verifica autorevole (la riga in tabella vince sulla sezione salvata). */
 export async function withAuthoritativeVerifica<T extends { id: string; description: string | null }>(
   db: Db,

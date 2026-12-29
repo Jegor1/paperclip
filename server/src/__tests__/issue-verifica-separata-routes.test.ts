@@ -21,7 +21,7 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { parseVerifica } from "../services/issue-verification.js";
 import { issueService } from "../services/issues.js";
-import { configureVerificaWriterFromEnv, setVerificaWriter, type VerificaWriter } from "../services/verifica-store.js";
+import { assertVerificaBoundary, configureVerificaWriterFromEnv, setVerificaWriter, type VerificaWriter } from "../services/verifica-store.js";
 import { createSqlVerificaWriter } from "../services/verifica-sql-writer.js";
 import { createVerificaSocketServer } from "../services/verifica-socket.js";
 import {
@@ -49,6 +49,7 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     await db.execute(sql.raw("create role paperclip_crea_task login password 'prova'"));
     await db.execute(sql.raw("grant usage on schema verifica to paperclip_crea_task"));
     await db.execute(sql.raw("grant select, insert, update on verifica.issue_verifiche to paperclip_crea_task"));
+    await db.execute(sql.raw("grant select on public.issues, public.approvals, public.issue_approvals to paperclip_crea_task"));
     const url = new URL(tempDb.connectionString);
     url.username = "paperclip_crea_task";
     url.password = "prova";
@@ -221,11 +222,15 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
       description: "Solo il lavoro, senza condizioni." });
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, runId));
     expect(await storedRows(issue.id)).toHaveLength(0);
+    expect((await request(app).get(`/api/issues/${issue.id}/verifica`).expect(200)).body.verifica.presente).toBe(false);
     const first = await request(app).post(`/api/issues/${issue.id}/verifica`).send({ testo: VERIFICA });
     expect(first.status, JSON.stringify(first.body)).toBe(201);
     expect(first.body.verifica).toMatchObject({ testo: VERIFICA, fonte: "tabella", origine: "crea-task" });
     expect((await storedRows(issue.id))[0]).toMatchObject({ scritta_da_db: "paperclip_crea_task" });
     expect(parseVerifica(await storedDescription(issue.id)).text).toBe(VERIFICA);
+    const revisioni = await db.execute(sql`select campo, operazione, dopo from verifica.revisioni where issue_id = ${issue.id} and campo = 'verifica'`);
+    expect(revisioni).toMatchObject([{ campo: "verifica", operazione: "INSERT", dopo: VERIFICA }]);
+    await request(app).patch(`/api/issues/${issue.id}`).send({ description: `Solo il lavoro.\n\n## Verifica\n\n- una condizione diversa nel file tests/x.py\n` }).expect(403);
     await request(app).post(`/api/issues/${issue.id}/verifica`).send({ testo: "- un'altra condizione lunga abbastanza" }).expect(409);
   });
 
@@ -260,6 +265,36 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     expect(await storedRows(issueId)).toHaveLength(1);
   });
 
+  it("PATCH done chiude un task storico senza Verifica solo con PROVA verificabili", async () => {
+    const { companyId, agentId, runId, app } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Storico", status: "todo", priority: "medium",
+      description: "Controllare la versione e documentare il risultato.", assigneeAgentId: agentId,
+      createdAt: new Date("2026-11-24T23:59:59.999Z") });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
+    const res = await request(app).patch(`/api/issues/${issueId}`).send({ status: "done",
+      comment: "PROVA 1: `curl versione.php` risponde 0.4.8 e il risultato è in docs/verifica-task.md" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.status).toBe("done");
+    expect(await storedRows(issueId)).toHaveLength(0);
+  });
+
+  it("PATCH done rifiuta prove assenti, negative o duplicate e task nuovi senza Verifica", async () => {
+    const { companyId, agentId, runId, app } = await seed();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Storico senza prove", status: "todo", priority: "medium",
+      description: "Controllare la versione e documentare il risultato.", assigneeAgentId: agentId,
+      createdAt: new Date("2026-11-24T23:59:59.999Z") });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId));
+    const url = `/api/issues/${issueId}`;
+    await request(app).patch(url).send({ status: "done" }).expect(422);
+    await request(app).patch(url).send({ status: "done", comment: "PROVA 1: `curl versione.php` fallito con errore 500 sul server" }).expect(422);
+    const proof = "PROVA 1: `curl versione.php` risponde 0.4.8 e il risultato è in docs/verifica-task.md";
+    await request(app).patch(url).send({ status: "done", comment: `${proof}\n${proof}` }).expect(422);
+    await db.update(issues).set({ createdAt: new Date("2026-11-25T00:00:00.000Z") }).where(eq(issues.id, issueId));
+    await request(app).patch(url).send({ status: "done", comment: proof }).expect(422);
+  });
+
   it("la modifica approvata passa dalla connessione esclusiva e lascia la revisione", async () => {
     const { issue, board } = await seed();
     const nuova = "- versione.php risponde 0.4.9 per macOS e Windows\n- il test X passa e fallisce sul codice di prima";
@@ -275,6 +310,34 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     expect(parseVerifica(await storedDescription(issue.id)).text).toBe(nuova);
     const revisioni = await db.execute(sql`select count(*)::int as n from verifica.revisioni where issue_id = ${issue.id} and campo = 'verifica'`);
     expect(revisioni[0]).toMatchObject({ n: 2 });
+  });
+
+  it("il demone rifiuta una modifica senza richiesta approvata, con testo diverso o ripetuta (AGE-12202)", async () => {
+    const { issue, board } = await seed();
+    const nuova = "- versione.php risponde 0.4.9 per macOS e Windows";
+    const scrivi = (approvalId: string, testo = nuova) => realWriter.updateApproved({ issueId: issue.id, testo, approvalId });
+    await expect(scrivi(randomUUID())).rejects.toThrow(/inesistente/);
+    const richiesta = await request(board).post(`/api/issues/${issue.id}/verifica/richieste`)
+      .send({ proposta: nuova, motivo: "La release è passata a 0.4.9 e la 0.4.8 non esce più" });
+    await expect(scrivi(richiesta.body.id)).rejects.toThrow(/non è approvata/);
+    await request(board).post(`/api/issues/${issue.id}/verifica/richieste/${richiesta.body.id}/decisione`)
+      .send({ decisione: "approva", motivazione: "Il cambio di versione è documentato nel rilascio" }).expect(200);
+    await expect(scrivi(richiesta.body.id, "- un testo che nessuno ha approvato mai")).rejects.toThrow(/non è quello approvato/);
+    await expect(scrivi(richiesta.body.id)).rejects.toThrow(/Verifica attuale/);
+    expect((await storedRows(issue.id))[0]).toMatchObject({ testo: nuova });
+  });
+
+  it("GET /verifica/storico dà le versioni di descrizione e Verifica (AGE-6934)", async () => {
+    const { issue, board } = await seed();
+    const res = await request(board).get(`/api/issues/${issue.id}/verifica/storico`).expect(200);
+    const verifiche = res.body.revisioni.filter((r: { campo: string }) => r.campo === "verifica");
+    expect(verifiche).toHaveLength(1);
+    expect(verifiche[0]).toMatchObject({ operazione: "INSERT", dopo: VERIFICA, dbSessionUser: "paperclip_crea_task" });
+  });
+
+  it("con il socket il server non parte se il confine non è installato (AGE-6934)", async () => {
+    await expect(assertVerificaBoundary(db, {})).resolves.toBeUndefined();
+    await expect(assertVerificaBoundary(db, { PAPERCLIP_CREA_TASK_SOCKET: "/run/x.sock" })).rejects.toThrow(/Avvio rifiutato/);
   });
 
   it("una decisione Verifica attraversa il socket Unix e aggiorna la tabella", async () => {
