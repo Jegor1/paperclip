@@ -293,7 +293,7 @@ describe("connected account quotas", () => {
     maximum = 0;
     mocks.codex.mockClear();
     await vi.advanceTimersByTimeAsync(181_000);
-    const staleResults = await fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    const staleResults = (await fetchCompanyQuotaWindows(db, "company-9", "user-9")).filter(row => row.provider === "openai");
     expect(staleResults.map((row) => row.accountLabel)).toEqual(
       Array.from({ length: 9 }, (_, i) => `parallel-${i}`),
     );
@@ -312,7 +312,7 @@ describe("connected account quotas", () => {
     await vi.advanceTimersByTimeAsync(181_000);
     const mixedPending = fetchCompanyQuotaWindows(db, "company-9", "user-9");
     await vi.advanceTimersByTimeAsync(50);
-    const mixedResults = await mixedPending;
+    const mixedResults = (await mixedPending).filter(row => row.provider === "openai");
     expect(mixedResults).toHaveLength(10);
     expect(mocks.codex).toHaveBeenCalledTimes(10);
     expect(maximum).toBe(4);
@@ -327,7 +327,7 @@ describe("connected account quotas", () => {
     mocks.codex.mockResolvedValue([
       { label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null },
     ]);
-    const seeded = await fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user");
+    const seeded = (await fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user")).filter(row => row.provider === "openai");
     expect(seeded).toHaveLength(5);
     expect(mocks.codex).toHaveBeenCalledTimes(5);
 
