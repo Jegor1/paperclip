@@ -2925,6 +2925,19 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       outcome: "restored",
       resolutionNote: "Execution workspace branch record reconciled from \"feature/recorded\" to \"feature/current\".",
     });
+
+    // The automatic path must retain its action until the retried run settles.
+    await db.update(executionWorkspaces).set({ branchName: "feature/recorded", name: "feature/recorded" })
+      .where(eq(executionWorkspaces.id, executionWorkspaceId));
+    await insertBoardWorkspaceRecovery(companyId, issueId, fingerprint);
+    const automatic = await svc.reconcileExecutionWorkspaceBranch(executionWorkspaceId, {
+      mode: "forward", deferRecoveryResolution: true,
+      actor: { actorType: "system", actorId: "workspace_recovery", agentId: null, runId: randomUUID() },
+    });
+    expect(automatic.workspace.branchName).toBe("feature/current");
+    expect(automatic.recoveryAction).toBeNull();
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(actions.filter((action) => action.status === "active")).toHaveLength(1);
   }, 20_000);
 
   it("refuses branch reconcile on an unmanaged worktree before any git runs when the managed sandbox is required", async () => {

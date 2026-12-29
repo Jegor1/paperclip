@@ -579,6 +579,9 @@ import {
   readQueuedCommentsIssueContext,
 } from "../services/issue-queued-comment-queue.js";
 
+// Agent id of the "Sbloccatore" agent; override with PAPERCLIP_UNBLOCKER_AGENT_ID.
+const DEFAULT_UNBLOCKER_AGENT_ID = "bbb4ae45-26b6-48d2-ad9c-51cc096e0f45";
+
 const MAX_ISSUE_COMMENT_LIMIT = 500;
 const updateIssueRouteSchema = updateIssueSchema.extend({
   interrupt: z.boolean().optional(),
@@ -8104,8 +8107,12 @@ export function issueRoutes(
       ) {
         return true;
       }
-      const actorAgent = await agentsSvc.getById(actorAgentId);
-      if (actorAgent?.companyId === issue.companyId && actorAgent.name === "Sbloccatore") return true;
+      // AGE-12100: identify the unblocker by its stable agent id, never by its (non-unique) display name.
+      const unblockerAgentId = process.env.PAPERCLIP_UNBLOCKER_AGENT_ID?.trim() || DEFAULT_UNBLOCKER_AGENT_ID;
+      if (actorAgentId === unblockerAgentId) {
+        const actorAgent = await agentsSvc.getById(actorAgentId);
+        if (actorAgent?.companyId === issue.companyId) return true;
+      }
     }
     if (input.source === "issue_update" && issue.assigneeUserId == null &&
         input.reassignmentTargetAgentId && input.reassignmentTargetAgentId !== issue.assigneeAgentId) {
@@ -8165,6 +8172,7 @@ export function issueRoutes(
       executionState?: unknown;
     },
     reassignmentTargetAgentId?: string | null,
+    activeRecoveryAction?: Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>> | null,
   ) {
     if (req.actor.type !== "agent") return;
     const actorAgentId = req.actor.agentId;
@@ -8173,16 +8181,22 @@ export function issueRoutes(
     const isSourceOwner = issue.assigneeAgentId === actorAgentId;
     const isExecutionParticipant =
       activeExecutionParticipantAgentId(issue) === actorAgentId;
+    // An unassigned source has no assignee to anchor the management grant:
+    // its recovery owner is the only agent authority available for repair.
+    const recoveryOwnerAgentId =
+      !issue.assigneeAgentId && !issue.assigneeUserId ? activeRecoveryAction?.ownerAgentId ?? null : null;
+    const isRecoveryOwner = recoveryOwnerAgentId === actorAgentId;
+    const authorityTargetAgentId = issue.assigneeAgentId ?? recoveryOwnerAgentId;
     const hasPolicyGrant = Boolean(
-      issue.assigneeAgentId &&
+      authorityTargetAgentId &&
       (await hasActiveCheckoutManagementOverride(
         actorAgentId,
         issue.companyId,
-        issue.assigneeAgentId,
+        authorityTargetAgentId,
       )),
     );
     let delegatedReassignmentAllowed = false;
-    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant &&
+    if (!isSourceOwner && !isExecutionParticipant && !isRecoveryOwner && !hasPolicyGrant &&
         issue.assigneeUserId == null && reassignmentTargetAgentId &&
         reassignmentTargetAgentId !== issue.assigneeAgentId) {
       const decision = await access.decide({ actor: req.actor, action: "tasks:break_delegation_cycle",
@@ -8194,7 +8208,7 @@ export function issueRoutes(
         delegatedReassignmentAllowed = true;
       }
     }
-    if (!isSourceOwner && !isExecutionParticipant && !hasPolicyGrant && !delegatedReassignmentAllowed) {
+    if (!isSourceOwner && !isExecutionParticipant && !isRecoveryOwner && !hasPolicyGrant && !delegatedReassignmentAllowed) {
       throw forbidden(
         "Recovery ownership does not authorize this source issue mutation",
         {
@@ -12549,7 +12563,7 @@ export function issueRoutes(
               recoveryAction: activeRecoveryAction,
             });
           } else {
-            await requireRecoverySourceMutationAuthority(req, lockedIssue);
+            await requireRecoverySourceMutationAuthority(req, lockedIssue, null, activeRecoveryAction);
           }
 
           if (workspaceRetry?.selection) {
@@ -17494,7 +17508,7 @@ export function issueRoutes(
               typeof updateFields.status === "string" &&
               updateFields.status !== existing.status));
         if (recoveryRestrictedSourceMutationRequested) {
-          await requireRecoverySourceMutationAuthority(req, existing, delegatedReassignmentTarget);
+          await requireRecoverySourceMutationAuthority(req, existing, delegatedReassignmentTarget, activeRecoveryActionBeforeUpdate);
         }
       }
       // Cancelling a blocked issue bypasses the resume gate above, so only the
@@ -19896,17 +19910,16 @@ export function issueRoutes(
         if (becameBlockerResolved) {
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
           for (const dependent of dependents) {
-            if (dependent.status === "blocked") {
-              // A dependent that cannot be updated (e.g. stale execution
-              // workspace) must not crash the server: log and still wake.
-              try {
-                await svc.update(dependent.id, { status: "todo" });
-              } catch (err) {
-                logger.warn(
-                  { err, dependentIssueId: dependent.id },
-                  "failed to move resolved dependent back to todo",
-                );
-              }
+            // A pending unblock owner, interaction or approval keeps the dependent blocked and unwoken.
+            // A dependent that cannot be updated (e.g. stale execution workspace) must not
+            // crash the server: log and still wake.
+            try {
+              if (!(await svc.resumeReadyBlockedDependent(dependent.id))) continue;
+            } catch (err) {
+              logger.warn(
+                { err, dependentIssueId: dependent.id },
+                "failed to move resolved dependent back to todo",
+              );
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -20076,6 +20089,11 @@ export function issueRoutes(
               onError: (failedId, err) => logger.warn({ err, issueId: failedId }, "chain resume failed for one task"),
               targets,
               agentStatus: async (agentId) => statuses.get(agentId) ?? null,
+              isReady: async (issueId) => {
+                const readiness = await svc.getDependencyReadiness(issueId);
+                return readiness.isDependencyReady && readiness.blockerIssueIds.length > 0;
+              },
+              setTodo: (issueId) => svc.resumeReadyBlockedDependent(issueId),
               addComment: (issueId, body) =>
                 svc.addComment(issueId, body, {}, { authorType: "system" }),
             });
@@ -24280,17 +24298,16 @@ export function issueRoutes(
             currentIssue.id,
           );
           for (const dependent of dependents) {
-            if (dependent.status === "blocked") {
-              // A dependent that cannot be updated (e.g. stale execution
-              // workspace) must not crash the server: log and still wake.
-              try {
-                await svc.update(dependent.id, { status: "todo" });
-              } catch (err) {
-                logger.warn(
-                  { err, dependentIssueId: dependent.id },
-                  "failed to move resolved dependent back to todo",
-                );
-              }
+            // A pending unblock owner, interaction or approval keeps the dependent blocked and unwoken.
+            // A dependent that cannot be updated (e.g. stale execution workspace) must not
+            // crash the server: log and still wake.
+            try {
+              if (!(await svc.resumeReadyBlockedDependent(dependent.id))) continue;
+            } catch (err) {
+              logger.warn(
+                { err, dependentIssueId: dependent.id },
+                "failed to move resolved dependent back to todo",
+              );
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,

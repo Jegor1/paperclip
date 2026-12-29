@@ -37,6 +37,7 @@ const mockIssueService = vi.hoisted(() => ({
   listAttachments: vi.fn(),
   listComments: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
+  resumeReadyBlockedDependent: vi.fn(async () => true),
   remove: vi.fn(),
   removeAttachment: vi.fn(),
   update: vi.fn(),
@@ -2223,6 +2224,70 @@ describe("agent issue mutation checkout ownership", () => {
     expect(db.update).not.toHaveBeenCalled();
   });
 
+  it("lets the unblocker agent release a board-owned deliberate-wait recovery (AGE-10652)", async () => {
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
+    );
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      kind: "deliberate_wait_without_target",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: ownerAgentId,
+    });
+    mockAgentService.getById.mockImplementation(async (id: string) =>
+      id === peerAgentId ? { id, companyId, name: "Sbloccatore" } : { id, companyId, name: "Altro" },
+    );
+    process.env.PAPERCLIP_UNBLOCKER_AGENT_ID = peerAgentId;
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...makeIssue({ status: "blocked" }),
+      ...patch,
+    }));
+
+    try {
+      const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "todo" });
+      expect(res.status, JSON.stringify(res.body)).not.toBe(403);
+    } finally {
+      delete process.env.PAPERCLIP_UNBLOCKER_AGENT_ID;
+    }
+  });
+
+  it("rejects a homonymous agent named Sbloccatore that is not the configured unblocker (AGE-10652)", async () => {
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
+    );
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      kind: "deliberate_wait_without_target",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: ownerAgentId,
+    });
+    mockAgentService.getById.mockImplementation(async (id: string) => ({ id, companyId, name: "Sbloccatore" }));
+
+    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "todo" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+  });
+
+  it("still rejects an unrelated peer on a board-owned deliberate-wait recovery (AGE-10652)", async () => {
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId, assigneeUserId: null }),
+    );
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      kind: "deliberate_wait_without_target",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: ownerAgentId,
+    });
+    mockAgentService.getById.mockImplementation(async (id: string) => ({ id, companyId, name: "Altro" }));
+
+    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "todo" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+  });
+
   it("keeps a committed blocked PATCH successful when the notification marker write fails", async () => {
     const existing = makeIssue({
       status: "in_progress",
@@ -2316,9 +2381,13 @@ describe("agent issue mutation checkout ownership", () => {
       id === peerAgentId ? { id, companyId, name: "Sbloccatore" } : { id, companyId, name: "Altro" },
     );
 
-    const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "todo" });
-
-    expect(res.status, JSON.stringify(res.body)).not.toBe(403);
+    process.env.PAPERCLIP_UNBLOCKER_AGENT_ID = peerAgentId;
+    try {
+      const res = await request(await createApp(peerActor())).patch(`/api/issues/${issueId}`).send({ status: "todo" });
+      expect(res.status, JSON.stringify(res.body)).not.toBe(403);
+    } finally {
+      delete process.env.PAPERCLIP_UNBLOCKER_AGENT_ID;
+    }
   });
 
   it("still rejects an unrelated peer on a board-owned stranded recovery (AGE-11253)", async () => {
@@ -2382,6 +2451,86 @@ describe("agent issue mutation checkout ownership", () => {
     expect(res.body.details?.code).toBe("recovery_source_authority_required");
     expect(mockIssueService.update).not.toHaveBeenCalled();
     expect(mockIssueRecoveryActionService.resolveActiveForIssue).not.toHaveBeenCalled();
+  });
+
+  it("lets the recovery owner assign an unassigned source and clears its recovery", async () => {
+    const source = makeIssue({ status: "todo", assigneeAgentId: null });
+    mockIssueService.getById.mockResolvedValue(source);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...source,
+      ...patch,
+    }));
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      ownerAgentId,
+    });
+    mockAgentService.resolveByReference.mockResolvedValue({
+      ambiguous: false,
+      agent: makeAgent(peerAgentId),
+    });
+
+    const res = await request(await createApp(ownerActor()))
+      .patch(`/api/issues/${issueId}`)
+      .send({ assigneeAgentId: peerAgentId });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({ status: "todo", assigneeAgentId: peerAgentId, activeRecoveryAction: null });
+    expect(mockIssueRecoveryActionService.resolveActiveForIssue).toHaveBeenCalledWith(
+      expect.objectContaining({ actionId: recoveryActionId, status: "cancelled" }),
+    );
+  });
+
+  it("lets a manager of the recovery owner assign an unassigned source", async () => {
+    const source = makeIssue({ status: "todo", assigneeAgentId: null });
+    mockIssueService.getById.mockResolvedValue(source);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...source,
+      ...patch,
+    }));
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      ownerAgentId,
+    });
+    mockAgentService.resolveByReference.mockResolvedValue({
+      ambiguous: false,
+      agent: makeAgent(ownerAgentId),
+    });
+    mockAccessService.decide.mockImplementation(async (input: { action: string; resource?: { assigneeAgentId?: string } }) => ({
+      allowed: input.action !== "tasks:manage_active_checkouts" || input.resource?.assigneeAgentId === ownerAgentId,
+      action: input.action,
+      reason: "allow_explicit_grant",
+      explanation: "Manager grant for recovery owner.",
+    }));
+
+    const res = await request(await createApp(peerActor()))
+      .patch(`/api/issues/${issueId}`)
+      .send({ assigneeAgentId: ownerAgentId });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({ status: "todo", assigneeAgentId: ownerAgentId });
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "tasks:manage_active_checkouts",
+      resource: expect.objectContaining({ assigneeAgentId: ownerAgentId }),
+    }));
+  });
+
+  it("rejects an unrelated agent assigning an unassigned recovery source", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue({ status: "todo", assigneeAgentId: null }));
+    mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue({
+      id: recoveryActionId,
+      ownerAgentId,
+    });
+    mockAgentService.resolveByReference.mockResolvedValue({
+      ambiguous: false,
+      agent: makeAgent(peerAgentId),
+    });
+
+    const res = await request(await createApp(peerActor()))
+      .patch(`/api/issues/${issueId}`)
+      .send({ assigneeAgentId: peerAgentId });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
   it("rejects a recovery owner completing an independently agent-owned source issue", async () => {

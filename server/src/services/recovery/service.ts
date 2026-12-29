@@ -33,6 +33,7 @@ import {
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
 } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
+import { executionWorkspaceService, inspectExecutionWorkspaceBranchForReconcile } from "../execution-workspaces.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -73,6 +74,7 @@ import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
 import { continuationAllowance } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
+import { isLegacyStrandedRecoveryAction, LEGACY_STRANDED_WAKE_POLICY, reconcileLegacyStrandedDeadline } from "./legacy-stranded-deadline.js";
 import { providerQuotaBackoffMs } from "../provider-quota-backoff.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -139,6 +141,7 @@ import {
   budgetPolicies,
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
+  executionWorkspaces,
   issueAttachments,
   issueComments,
   issueApprovals,
@@ -337,6 +340,7 @@ const latestIssueRunStatement = preparedStatement((db: Db) =>
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
       runnerProfileJson: heartbeatRuns.runnerProfileJson,
       runtimeMode: heartbeatRuns.runtimeMode,
+      nativePreDispatchEvidence: sql<boolean>`(${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'bootstrap' and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb)`,
       controllerBootId: heartbeatRuns.controllerBootId,
     })
     .from(heartbeatRuns)
@@ -610,6 +614,9 @@ const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON =
   "execution_review_participant_recovery";
 const STRANDED_BOARD_ESCALATION_POLICY = "board_escalation_no_takeover_v1";
 const EXTERNAL_CHAT_WAIT_RECOVERY_SOURCE = "issue.external_chat_wait_recovery";
+const WORKSPACE_BRANCH_REPAIR_MAX_ATTEMPTS = 3;
+const WORKSPACE_BRANCH_REPAIR_TIMEOUT_MS = 30 * 60 * 1000;
+const WORKSPACE_BRANCH_REPAIR_RETRY_DELAY_MS = 60 * 1000;
 const DISPOSITION_REPAIR_IDEMPOTENCY_INDEX =
   "agent_wakeup_requests_disposition_repair_idempotency_uq";
 const RESOLVED_DEPENDENCY_WAKE_BACKSTOP_CANDIDATE_LIMIT = 500;
@@ -688,6 +695,7 @@ type LatestIssueRun =
       runnerProfileJson?: unknown;
       runtimeMode?: string | null;
       controllerBootId?: string | null;
+      nativePreDispatchEvidence?: boolean;
     })
   | null;
 type SuccessfulLatestIssueRun = NonNullable<LatestIssueRun> & {
@@ -982,6 +990,8 @@ function isTerminalIssueRun(latestRun: LatestIssueRun) {
 
 const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
   "adapter_failed",
+  "acpx_turn_failed",
+  "process_lost",
   "codex_transient_upstream",
   "codex_harness_crash",
   "claude_transient_upstream",
@@ -1302,6 +1312,16 @@ export function classifyContinuationFailure(
   };
 }
 
+function nativeFailureMayBeRetried(latestRun: LatestIssueRun) {
+  if (latestRun?.runtimeMode !== "native") return true;
+  if (latestRun.nativePreDispatchEvidence === true) return true;
+  const recovery = parseObject(parseObject(latestRun.resultJson).executionRecovery);
+  // A terminal native run can have committed provider work. Only a recorded
+  // bootstrap failure proves that dispatch never began; replaying any other
+  // native failure could execute the task twice.
+  return recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
+}
+
 function successfulRunHandoffRecoveryEvidence(
   latestRun: LatestIssueRun,
 ): SuccessfulRunHandoffRecoveryEvidence | null {
@@ -1611,6 +1631,7 @@ export function recoveryService(
         status: heartbeatRuns.status,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
+        nativePreDispatchEvidence: sql<boolean>`(${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'bootstrap' and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb)`,
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
@@ -1653,6 +1674,8 @@ export function recoveryService(
         status: heartbeatRuns.status,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
+        runtimeMode: heartbeatRuns.runtimeMode,
+        nativePreDispatchEvidence: sql<boolean>`(${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'bootstrap' and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb)`,
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
         livenessState: heartbeatRuns.livenessState,
@@ -2982,7 +3005,7 @@ export function recoveryService(
       ) {
         // Failure recovery shares the durable incident budget and delay. It
         // cannot fall through into the productive-work continuation queue.
-        if (predecessor.runtimeMode === "native") return null;
+        if (predecessor.runtimeMode === "native" && !nativeFailureMayBeRetried(predecessor)) return null;
         if (await legacyExecutionNeedsReconciliationWithEvidence(db, predecessor)) {
           await terminalizeLegacyExecution({
             db,
@@ -3860,8 +3883,19 @@ export function recoveryService(
     });
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+    const isWorkspaceBranchRepair = recoveryCause === "workspace_validation_failed" &&
+      readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence";
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
+    const existingBranchRepair = isWorkspaceBranchRepair
+      ? await actions.getActiveForIssue(input.issue.companyId, input.issue.id)
+      : null;
+    const existing = await actions.getActiveForIssue(input.issue.companyId, input.issue.id);
+    if (
+      existing &&
+      parseObject(existing.wakePolicy).type === LEGACY_STRANDED_WAKE_POLICY &&
+      existing.evidence.latestRunId === input.latestRun?.id
+    ) return existing;
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -3872,7 +3906,7 @@ export function recoveryService(
       supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
-      ownerType: isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
+      ownerType: isProviderQuotaWait || isEnvironmentProviderWait || isWorkspaceBranchRepair ? "system" : "board",
       ownerAgentId: null,
       ownerUserId: null,
       previousOwnerAgentId: input.issue.assigneeAgentId,
@@ -3896,6 +3930,8 @@ export function recoveryService(
       },
       evidenceOnCreate: isProviderQuotaWait || isEnvironmentProviderWait
         ? {}
+        : isWorkspaceBranchRepair
+          ? { routingPolicy: "bounded_workspace_branch_repair_v1" }
         : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction:
         isClaudeCodeVersionFailure(input.latestRun)
@@ -3913,7 +3949,7 @@ export function recoveryService(
                 : recoveryCause === "workspace_validation_failed"
                   ? readWorkspaceValidationPayload(input.latestRun)?.reason ===
                     "git_worktree_branch_incoherence"
-                    ? "The task's workspace no longer matches its branch, so the agent did not start. Press Retry to start it again."
+                    ? "The task workspace no longer matches its branch (git worktree branch incoherence). Paperclip will restore the verified git worktree branch and retry the same agent; if it cannot do so safely, the agent's lead takes over the repair."
                     : readWorkspaceValidationPayload(input.latestRun)
                           ?.reason ===
                         "git_worktree_base_materialization_failed"
@@ -3926,7 +3962,9 @@ export function recoveryService(
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
                       : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
-      wakePolicy: isProviderQuotaWait
+      wakePolicy: isWorkspaceBranchRepair
+        ? { type: "bounded_workspace_branch_repair", retryAgentId: routing.returnOwnerAgentId }
+        : isProviderQuotaWait
         ? {
             type: "monitor_only",
             reason: recoveryCause,
@@ -3941,7 +3979,9 @@ export function recoveryService(
       monitorPolicy: isProviderQuotaWait
         ? { type: "wait_recovery", retryAgentId: routing.returnOwnerAgentId }
         : null,
-      maxAttempts: null,
+      maxAttempts: isWorkspaceBranchRepair ? WORKSPACE_BRANCH_REPAIR_MAX_ATTEMPTS : null,
+      timeoutAt: isWorkspaceBranchRepair ? new Date(now.getTime() + WORKSPACE_BRANCH_REPAIR_TIMEOUT_MS) : null,
+      ...(isWorkspaceBranchRepair ? { attemptCount: existingBranchRepair?.attemptCount ?? 0 } : {}),
       lastAttemptAt: now,
     });
 
@@ -4830,6 +4870,7 @@ export function recoveryService(
     if (
       wakePolicyType !== "bounded_recovery_owner" &&
       wakePolicyType !== "bounded_owner_disposition_repair" &&
+      !isLegacyStrandedRecoveryAction(action) &&
       action.ownerType !== "board"
     ) {
       return { kind: "ignore" };
@@ -4843,6 +4884,216 @@ export function recoveryService(
       return { kind: "skip" };
     }
     return { kind: "reconcile", wakePolicy, wakePolicyType };
+  }
+
+  async function sourceHasNewPathOutsideRecoveryAction(
+    action: typeof issueRecoveryActions.$inferSelect,
+  ) {
+    const [run, wake] = await Promise.all([
+      db
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, action.companyId),
+            inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+            sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${action.sourceIssueId}`,
+            sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId', '') <> ${action.id}`,
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+      db
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(
+          and(
+            eq(agentWakeupRequests.companyId, action.companyId),
+            inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+            sql`coalesce(${agentWakeupRequests.payload} ->> 'issueId', ${agentWakeupRequests.payload} ->> 'taskId') = ${action.sourceIssueId}`,
+            sql`coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> ${action.id}`,
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    ]);
+    return Boolean(run || wake);
+  }
+
+  async function reconcileWorkspaceBranchRepair(action: typeof issueRecoveryActions.$inferSelect) {
+    const validation = parseObject(parseObject(action.evidence).workspaceValidation);
+    if (action.kind !== "workspace_validation" || action.cause !== "workspace_validation_failed" ||
+      validation.reason !== "git_worktree_branch_incoherence") return null;
+    if (action.status === "escalated" && action.recoveryIssueId) return "skipped" as const;
+
+    const [issue] = await db.select().from(issues).where(and(
+      eq(issues.companyId, action.companyId), eq(issues.id, action.sourceIssueId),
+    ));
+    if (!issue || !issue.assigneeAgentId || issue.assigneeUserId) return "skipped" as const;
+    const evidence = parseObject(action.evidence);
+    const repair = parseObject(evidence.workspaceBranchRepair);
+    const attempts = Math.max(0, Math.floor(asNumber(repair.attempts, 0)));
+    const timeoutAt = action.timeoutAt ?? new Date(Date.now() + WORKSPACE_BRANCH_REPAIR_TIMEOUT_MS);
+
+    if (repair.phase !== "awaiting_run") {
+      const [latestRun, outsidePath] = await Promise.all([
+        getLatestIssueRun(issue.companyId, issue.id),
+        sourceHasNewPathOutsideRecoveryAction(action),
+      ]);
+      if (outsidePath || (latestRun && latestRun.id !== evidence.latestRunId)) {
+        await recoveryActionsSvc.resolveActiveForIssue({ companyId: action.companyId,
+          sourceIssueId: issue.id, actionId: action.id, status: "resolved", outcome: "restored",
+          resolutionNote: "new_source_execution_path" });
+        return "resolved" as const;
+      }
+    }
+
+    const escalateToLead = async (reason: string, usedAttempts = attempts) => {
+      const owner = await getAgent(issue.assigneeAgentId!);
+      const lead = owner?.reportsTo ? await getAgent(owner.reportsTo) : null;
+      if (!lead || lead.companyId !== issue.companyId) {
+        logger.warn({ issueId: issue.id, actionId: action.id }, "workspace recovery lead unavailable");
+        return "skipped" as const;
+      }
+      const recoveryIssue = await issuesSvc.create(issue.companyId, {
+        title: `Repair execution workspace for ${issue.identifier}`,
+        description: [
+          `Automatic workspace branch recovery for ${issue.identifier} ended: ${reason}.`,
+          `Recovery action: ${action.id}. Source issue: ${issue.identifier}.`,
+          "Inspect the failed run and workspace, preserve task files, repair the workspace, then explicitly resume the source issue.",
+          "",
+          "## Verifica",
+          "- The source workspace is coherent and the original assignee has a live execution path.",
+        ].join("\n"),
+        status: "todo", priority: "high", parentId: issue.id,
+        projectId: issue.projectId, goalId: issue.goalId,
+        assigneeAgentId: lead.id, originKind: "stranded_issue_recovery",
+        originId: issue.id, originFingerprint: `workspace_branch_repair:${action.id}`,
+        billingCode: issue.billingCode,
+        idempotencyKey: `workspace_branch_repair_lead:${action.id}`,
+      });
+      const [escalated] = await db.update(issueRecoveryActions).set({
+        status: "escalated", ownerType: "agent", ownerAgentId: lead.id,
+        recoveryIssueId: recoveryIssue.id, wakePolicy: null, monitorPolicy: null,
+        maxAttempts: WORKSPACE_BRANCH_REPAIR_MAX_ATTEMPTS,
+        timeoutAt, nextAction: `Lead: inspect and repair the source execution workspace (${reason}).`,
+        attemptCount: usedAttempts,
+        evidence: { ...evidence, workspaceBranchRepair: { ...repair, attempts: usedAttempts, phase: "escalated", reason } },
+        updatedAt: new Date(),
+      }).where(and(eq(issueRecoveryActions.id, action.id),
+        inArray(issueRecoveryActions.status, ["active", "escalated"]))).returning();
+      if (!escalated) return "skipped" as const;
+      await issuesSvc.addComment(issue.id,
+        `Automatic workspace recovery stopped after ${usedAttempts}/${WORKSPACE_BRANCH_REPAIR_MAX_ATTEMPTS} attempts (${reason}). Escalated to the assignee's lead on ${recoveryIssue.identifier}.`,
+        {}, { authorType: "system" });
+      await deps.enqueueWakeup(lead.id, {
+        source: "automation", triggerDetail: "system", reason: "workspace_recovery_escalated",
+        idempotencyKey: `workspace_branch_repair_lead:${action.id}`,
+        payload: withRecoveryContext({ issueId: recoveryIssue.id, recoveryActionId: action.id }, "normal_model"),
+        requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: withRecoveryContext({ issueId: recoveryIssue.id, taskId: recoveryIssue.id,
+          recoveryActionId: action.id, wakeReason: "workspace_recovery_escalated" }, "normal_model"),
+      });
+      return "escalated" as const;
+    };
+
+    if (repair.phase === "awaiting_run" && typeof repair.runId === "string") {
+      const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+        resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, repair.runId),
+      ));
+      if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return "skipped" as const;
+      if (run && (run.errorCode !== "workspace_validation_failed" ||
+        parseObject(parseObject(run.resultJson).workspaceValidation).reason !== "git_worktree_branch_incoherence")) {
+        await recoveryActionsSvc.resolveActiveForIssue({ companyId: action.companyId,
+          sourceIssueId: issue.id, actionId: action.id, status: "resolved", outcome: "restored",
+          resolutionNote: `workspace_retry_settled:${run.status}` });
+        return "resolved" as const;
+      }
+      if (run) {
+        await db.update(issueRecoveryActions).set({
+          evidence: { ...evidence, workspaceBranchRepair: { ...repair, phase: "pending" } }, updatedAt: new Date(),
+        }).where(eq(issueRecoveryActions.id, action.id));
+      }
+    }
+    if (attempts >= WORKSPACE_BRANCH_REPAIR_MAX_ATTEMPTS || Date.now() >= timeoutAt.getTime()) {
+      return escalateToLead(attempts >= WORKSPACE_BRANCH_REPAIR_MAX_ATTEMPTS ? "attempt_budget_exhausted" : "timeout");
+    }
+    if (repair.phase === "repairing" && action.lastAttemptAt &&
+      Date.now() - action.lastAttemptAt.getTime() < WORKSPACE_BRANCH_REPAIR_RETRY_DELAY_MS) return "skipped" as const;
+    if (action.lastAttemptAt && attempts > 0 &&
+      Date.now() - action.lastAttemptAt.getTime() < WORKSPACE_BRANCH_REPAIR_RETRY_DELAY_MS) return "skipped" as const;
+    if (await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc))
+      return "skipped" as const;
+    if (!["blocked", "todo"].includes(issue.status)) return "skipped" as const;
+    const workspaceId = readNonEmptyString(validation.persistedExecutionWorkspaceId) ??
+      readNonEmptyString(validation.executionWorkspaceId) ??
+      readNonEmptyString(parseObject(validation.managedGitWorktreeBranch).executionWorkspaceId);
+    if (!workspaceId || issue.executionWorkspaceId !== workspaceId) return escalateToLead("workspace_binding_changed");
+
+    const nextAttempt = attempts + 1;
+    const [claimed] = await db.update(issueRecoveryActions).set({
+      status: "active", ownerType: "system", ownerAgentId: null,
+      maxAttempts: WORKSPACE_BRANCH_REPAIR_MAX_ATTEMPTS, timeoutAt,
+      attemptCount: nextAttempt, lastAttemptAt: new Date(),
+      wakePolicy: { type: "bounded_workspace_branch_repair", retryAgentId: issue.assigneeAgentId },
+      evidence: { ...evidence, workspaceBranchRepair: { attempts: nextAttempt, phase: "repairing" } },
+      updatedAt: new Date(),
+    }).where(and(eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "active"),
+      eq(issueRecoveryActions.attemptCount, action.attemptCount),
+      eq(issueRecoveryActions.ownerType, action.ownerType))).returning();
+    if (!claimed) return "skipped" as const;
+
+    try {
+      const [workspace] = await db.select().from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, issue.companyId), eq(executionWorkspaces.id, workspaceId),
+      ));
+      if (!workspace || workspace.sourceIssueId !== issue.id || workspace.providerType !== "git_worktree") {
+        return await escalateToLead("workspace_record_unavailable", nextAttempt);
+      }
+      const inspection = await inspectExecutionWorkspaceBranchForReconcile(workspace);
+      if (inspection.cleanliness === "unknown") throw new Error("workspace_git_status_unavailable");
+      const mode = inspection.toBranch === inspection.fromBranch ? null :
+        inspection.cleanliness === "dirty" ? "quarantine_restore" :
+        inspection.cleanliness === "clean" &&
+        (inspection.ancestryVerdict === "ancestor" ||
+          (inspection.fromBranchRefStatus === "missing" && inspection.toBranchRefStatus === "resolved"))
+          ? "forward" : null;
+      if (!mode && inspection.toBranch !== inspection.fromBranch) {
+        return await escalateToLead("unsafe_branch_divergence", nextAttempt);
+      }
+      if (mode) await executionWorkspaceService(db).reconcileExecutionWorkspaceBranch(workspaceId, {
+        mode, reason: "Bounded automatic recovery after workspace branch validation failure",
+        actor: { actorType: "system", actorId: "workspace_recovery", agentId: null,
+          runId: readNonEmptyString(evidence.latestRunId) },
+        deferRecoveryResolution: true,
+      });
+      await issuesSvc.update(issue.id, { status: "todo" });
+      const queued = await deps.enqueueWakeup(issue.assigneeAgentId, {
+        source: "automation", triggerDetail: "system", reason: "workspace_branch_repaired",
+        idempotencyKey: `workspace_branch_repair:${action.id}:${nextAttempt}`,
+        payload: withRecoveryContext({ issueId: issue.id, recoveryActionId: action.id }, "normal_model"),
+        requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: withRecoveryContext({ issueId: issue.id, taskId: issue.id,
+          recoveryActionId: action.id, wakeReason: "workspace_branch_repaired",
+          retryReason: "workspace_branch_repaired" }, "normal_model"),
+      });
+      if (!queued) throw new Error("retry_not_queued");
+      await db.update(issueRecoveryActions).set({
+        evidence: { ...evidence, workspaceBranchRepair: { attempts: nextAttempt,
+          phase: "awaiting_run", runId: queued.id, mode: mode ?? "already_coherent" } },
+        updatedAt: new Date(),
+      }).where(eq(issueRecoveryActions.id, action.id));
+      return "requeued" as const;
+    } catch (error) {
+      logger.warn({ errorType: error instanceof Error ? error.name : "unknown",
+        issueId: issue.id, actionId: action.id }, "workspace branch repair attempt failed");
+      await db.update(issueRecoveryActions).set({
+        evidence: { ...evidence, workspaceBranchRepair: { attempts: nextAttempt, phase: "pending",
+          reason: "repair_or_retry_failed" } }, updatedAt: new Date(),
+      }).where(eq(issueRecoveryActions.id, action.id));
+      return "skipped" as const;
+    }
   }
 
   // AGE-7180: owner, internal deadline and reportsTo escalation for
@@ -4999,6 +5250,17 @@ export function recoveryService(
         }
         continue;
       }
+
+      const workspaceBranchRepair = await reconcileWorkspaceBranchRepair(action);
+      if (workspaceBranchRepair) {
+        if (workspaceBranchRepair === "requeued") result.requeued += 1;
+        else if (workspaceBranchRepair === "escalated") result.escalated += 1;
+        else if (workspaceBranchRepair === "resolved") result.resolved += 1;
+        else result.skipped += 1;
+        if (workspaceBranchRepair !== "skipped") result.issueIds.push(issue.id);
+        continue;
+      }
+
       if (disposition.kind === "ignore") {
         continue;
       }
@@ -5132,6 +5394,35 @@ export function recoveryService(
             continue;
           }
         }
+      }
+
+      if (isLegacyStrandedRecoveryAction(action)) {
+        try {
+          const outcome = await reconcileLegacyStrandedDeadline(db, action, issue, {
+            isAgentInvokable: async (agentId) => isAgentInvokable(await getAgent(agentId)),
+            wakeOwner: (agentId, { action: current, level }) => deps.enqueueWakeup(agentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "source_scoped_recovery_action",
+              idempotencyKey: `legacy_stranded_recovery:${current.id}:${level}`,
+              payload: withRecoveryContext({ issueId: issue.id, recoveryActionId: current.id,
+                recoveryCause: current.cause, recoveryOwnerLevel: level }, "status_only"),
+              requestedByActorType: "system",
+              requestedByActorId: null,
+              contextSnapshot: withRecoveryContext({ issueId: issue.id, taskId: issue.id,
+                recoveryActionId: current.id, recoveryCause: current.cause, recoveryOwnerLevel: level,
+                wakeReason: "source_scoped_recovery_action" }, "status_only"),
+            }),
+          });
+          if (outcome === "woken") result.requeued += 1;
+          else if (outcome === "escalated") result.escalated += 1;
+          else result.skipped += 1;
+          if (outcome !== "skipped") result.issueIds.push(issue.id);
+        } catch (error) {
+          logger.error({ error, actionId: action.id, issueId: issue.id }, "legacy stranded recovery reconciliation failed");
+          result.skipped += 1;
+        }
+        continue;
       }
 
       if (action.ownerType === "board") continue;
@@ -6201,6 +6492,8 @@ export function recoveryService(
     if (
       !keepOwnerStatus &&
       sourceAssigneeAgent?.reportsTo &&
+      // AGE-11252: a branch repair retries the assignee first and reaches the lead only if it fails.
+      parseObject(recoveryAction.wakePolicy).type !== "bounded_workspace_branch_repair" &&
       (recoveryCause === "workspace_validation_failed" || recoveryCause === "configuration_incomplete")
     ) {
       // AGE-11875: the one case that may block must still reach a decision maker.
@@ -8715,6 +9008,29 @@ export function recoveryService(
               previousStatus: "in_progress",
               latestRun,
               notice: nonRetryableContinuationNotice(),
+            });
+            if (updated) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              recordSkip("recovery_write_not_applied");
+            }
+            continue;
+          }
+
+          // A native run that may have reached the provider is never replayed.
+          if (!preparationRetry && !sweepOwnsFailure && !nativeFailureMayBeRetried(latestRun)) {
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: "in_progress",
+              latestRun,
+              notice: {
+                body:
+                  `Paperclip cannot safely replay the failed native run (\`${classification.errorCode ?? "unknown"}\`) because provider work may have started. ` +
+                  "The original assignee is preserved for an explicit recovery decision.",
+                title: "Native run needs recovery decision",
+                tone: "danger",
+              },
             });
             if (updated) {
               result.escalated += 1;

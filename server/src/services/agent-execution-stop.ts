@@ -7,6 +7,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { isStaleContinuationCancelledBeforeDispatch } from "./stale-continuation-stop.js";
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -108,6 +109,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
       if (!full) return "legacy_stop_unproven";
       if ((full.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
           !(full.executionStage === "settled" && !await runUsedConversationAdapter(db, full)) &&
+          !await isStaleContinuationCancelledBeforeDispatch(db, full) &&
           !await isCancelledNativeStartup(db, full, coordinators.find(row => row.runId === run.id))) return "legacy_stop_unproven";
     }
   }

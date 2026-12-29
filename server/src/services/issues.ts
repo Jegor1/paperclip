@@ -246,6 +246,7 @@ import { assertBlockedHasPath } from "./blocked-path.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { isAgentPositivelyLowTrust, teamContainsStandardTrustAgents } from "./low-trust-privacy.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { logger } from "../middleware/logger.js";
 import { wakeCancelledBlockerDependents } from "./issue-blocker-cancelled-wakeups.js";
 import { parseObject } from "../adapters/utils.js";
@@ -11919,6 +11920,52 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     ) => {
       return listIssueReviewAttentionMap(dbOrTx, companyId, issueRows, options);
     },
+
+    resumeReadyBlockedDependent: async (dependentIssueId: string) => db.transaction(async (tx) => {
+      const [dependent] = await tx
+        .select({
+          id: issues.id, companyId: issues.companyId, status: issues.status,
+          unblockDescriptor: issues.unblockDescriptor,
+        })
+        .from(issues)
+        .where(eq(issues.id, dependentIssueId))
+        .for("update");
+      if (!dependent || ["backlog", "done", "cancelled"].includes(dependent.status)) return false;
+      const readiness = await listIssueDependencyReadinessMap(tx, dependent.companyId, [dependentIssueId]);
+      const state = readiness.get(dependentIssueId);
+      if (!state?.isDependencyReady || state.blockerIssueIds.length === 0) return false;
+      if (dependent.status !== "blocked") return true;
+      // Closed blockers are only one gate. A manual unblock owner, a pending
+      // interaction or a pending approval keeps the task blocked and unwoken,
+      // and leaving `blocked` would erase the unblock descriptor.
+      if (dependent.unblockDescriptor) return false;
+      const [pendingInteraction] = await tx
+        .select({ id: issueThreadInteractions.id })
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, dependent.companyId),
+          eq(issueThreadInteractions.issueId, dependent.id),
+          eq(issueThreadInteractions.status, "pending"),
+          activeIssueInteractionCondition(),
+        ))
+        .limit(1);
+      if (pendingInteraction) return false;
+      const [pendingApproval] = await tx
+        .select({ id: approvals.id })
+        .from(issueApprovals)
+        .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+        .where(and(
+          eq(issueApprovals.companyId, dependent.companyId),
+          eq(issueApprovals.issueId, dependent.id),
+          eq(approvals.status, "pending"),
+        ))
+        .limit(1);
+      if (pendingApproval) return false;
+      const updated = await issueService(tx as unknown as Db).update(dependentIssueId, {
+        status: "todo", companyGuard: dependent.companyId,
+      });
+      return updated?.status === "todo";
+    }),
 
     listWakeableBlockedDependents: async (blockerIssueId: string) => {
       const blockerIssue = await db
