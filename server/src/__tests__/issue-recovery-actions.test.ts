@@ -2576,7 +2576,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
           cleanliness: "dirty",
         }),
       }),
-      nextAction: expect.stringContaining("git worktree branch incoherence"),
+      nextAction: expect.stringContaining("restore the verified git worktree branch"),
       wakePolicy: expect.objectContaining({ type: "bounded_workspace_branch_repair" }),
     });
 
@@ -2667,7 +2667,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         persistedExecutionWorkspaceId: randomUUID() } },
       nextAction: "Repair the branch", wakePolicy: { type: "board_escalation" },
     });
-    const enqueueWakeup = vi.fn(async () => null);
+    const enqueueWakeup = vi.fn(async (_agentId: string, _request: { reason: string }) => null);
     const recovery = recoveryService(db, { enqueueWakeup });
 
     await recovery.reconcileStrandedAssignedIssues();

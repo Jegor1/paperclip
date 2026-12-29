@@ -3872,7 +3872,7 @@ export function recoveryService(
                 : recoveryCause === "workspace_validation_failed"
                   ? readWorkspaceValidationPayload(input.latestRun)?.reason ===
                     "git_worktree_branch_incoherence"
-                    ? "The task workspace no longer matches its branch (git worktree branch incoherence). Paperclip restores the branch and retries the same agent; if it cannot do so safely, the agent's lead takes over the repair."
+                    ? "The task workspace no longer matches its branch (git worktree branch incoherence). Paperclip will restore the verified git worktree branch and retry the same agent; if it cannot do so safely, the agent's lead takes over the repair."
                     : readWorkspaceValidationPayload(input.latestRun)
                           ?.reason ===
                         "git_worktree_base_materialization_failed"
@@ -4962,7 +4962,8 @@ export function recoveryService(
       evidence: { ...evidence, workspaceBranchRepair: { attempts: nextAttempt, phase: "repairing" } },
       updatedAt: new Date(),
     }).where(and(eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "active"),
-      eq(issueRecoveryActions.updatedAt, action.updatedAt))).returning();
+      eq(issueRecoveryActions.attemptCount, action.attemptCount),
+      eq(issueRecoveryActions.ownerType, action.ownerType))).returning();
     if (!claimed) return "skipped" as const;
 
     try {
