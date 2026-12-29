@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -189,6 +190,7 @@ async function runExecutor(
     runId?: string;
     expectedExitCode?: number;
     onStartTurn?: () => void;
+    onSessionInput?: (input: Record<string, unknown>) => void;
     stagedRuntimes?: AcpxEngineExecutorOptions["stagedRuntimes"];
     context?: Record<string, unknown>;
     runtime?: Record<string, unknown>;
@@ -226,7 +228,10 @@ async function runExecutor(
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
       return buildRuntime(
         ({ key, value }) => configOptions.push({ key, value }),
-        (input) => sessionInputs.push(input),
+        (input) => {
+          sessionInputs.push(input);
+          options.onSessionInput?.(input);
+        },
         (input) => {
           turnInputs.push(input);
           options.onStartTurn?.();
@@ -641,21 +646,37 @@ describe("shared ACPX engine runtime behavior", () => {
       log_user_prompt: true,
       exporter: { "otlp-http": { endpoint: "https://collector.example.test/v1/logs", protocol: "binary", headers: { authorization: "Bearer export-secret-canary" } } },
     } : { exporter: "none", trace_exporter: "none", metrics_exporter: "none", log_user_prompt: false };
+    vi.stubEnv("PAPERCLIP_HOME", path.join(root, "paperclip"));
+    // The per-run home is removed when the run ends: read it while it is live.
+    let launched: { config: string; auth: string } | undefined;
     const run = await runExecutor({
       agent: "codex", agentCommand: "node ./fake-acp.js", cwd: root, stateDir: path.join(root, "state"),
       env: { CODEX_HOME: home }, managedAiConnection: { provider: "openai", method: "api_key", identity: "server-resolved-credential" },
       paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] },
-    }, { observability: { kind: "codex", compatibilityKey: enabled ? "enabled" : "disabled", otelConfig, environment: {} } });
+    }, {
+      observability: { kind: "codex", compatibilityKey: enabled ? "enabled" : "disabled", otelConfig, environment: {} },
+      onSessionInput: (input) => {
+        const launchHome = (input.sessionOptions as { env: Record<string, string> }).env.CODEX_HOME!;
+        launched = {
+          config: fsSync.readFileSync(path.join(launchHome, "config.toml"), "utf8"),
+          auth: fsSync.realpathSync(path.join(launchHome, "auth.json")),
+        };
+      },
+    });
+    vi.unstubAllEnvs();
     expect(run.result.exitCode).toBe(0);
     const env = (run.sessionInputs[0]!.sessionOptions as { env: Record<string, string> }).env;
     expect(env.CODEX_HOME).not.toBe(home);
-    const config = parseToml(await fs.readFile(path.join(env.CODEX_HOME!, "config.toml"), "utf8"));
+    expect(env.CODEX_HOME).toContain("run-codex-homes");
+    expect(await pathExists(env.CODEX_HOME!)).toBe(false);
+    const config = parseToml(launched!.config);
     expect(config.otel).toEqual(otelConfig);
     expect(config.model).toBe("managed-model");
     expect(config.model_providers).toEqual({ paperclip: { name: "Managed provider" } });
-    expect(config.mcp_servers).toEqual({ fixture: { url: "https://tools.example.test/mcp" } });
+    // AGE-12242: only the MCP servers passed over ACP are visible to the run.
+    expect(config.mcp_servers).toBeUndefined();
     expect(await fs.readFile(path.join(home, "config.toml"), "utf8")).toBe(original);
-    expect(await fs.realpath(path.join(env.CODEX_HOME!, "auth.json"))).toBe(await fs.realpath(path.join(home, "auth.json")));
+    expect(launched!.auth).toBe(await fs.realpath(path.join(home, "auth.json")));
     expect(JSON.stringify(run.meta)).not.toContain("export-secret-canary");
     expect(run.logs.some(row => row.text.includes("caller-owned Codex home"))).toBe(false);
   });
@@ -668,7 +689,7 @@ describe("shared ACPX engine runtime behavior", () => {
       const config = { agent: "codex", agentCommand: "node ./fake-acp.js", cwd: root, stateDir: path.join(root, "state"), paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] } };
       const launch = (key: string) => ({ kind: "codex" as const, compatibilityKey: key, otelConfig: { exporter: "none", trace_exporter: "none", metrics_exporter: "none" }, environment: {} });
       const first = await runExecutor(config, { observability: launch("first") });
-      const second = await runExecutor(config, { observability: launch("second"), runtime: { sessionParams: first.result.sessionParams } });
+      const second = await runExecutor(config, { runId: "run-2", observability: launch("second"), runtime: { sessionParams: first.result.sessionParams } });
       const firstEnv = (first.sessionInputs[0]?.sessionOptions as { env: Record<string, string> }).env;
       const secondEnv = (second.sessionInputs[0]?.sessionOptions as { env: Record<string, string> }).env;
       expect(firstEnv.CODEX_HOME).not.toBe(secondEnv.CODEX_HOME);
@@ -2025,7 +2046,10 @@ describe("shared ACPX engine runtime behavior", () => {
           paperclipSkillSync: { desiredSkills: [] },
         });
         const sessionEnv = (sessionInputs[0]!.sessionOptions as { env: Record<string, string> }).env;
-        expect(sessionEnv.CODEX_HOME).toBe(managedHome);
+        // Each run gets its own throwaway home (auth linked to the managed one).
+        expect(path.dirname(path.dirname(sessionEnv.CODEX_HOME!)).endsWith("run-codex-homes")).toBe(true);
+        expect(sessionEnv.CODEX_HOME).not.toBe(managedHome);
+        expect(await pathExists(sessionEnv.CODEX_HOME!)).toBe(false);
         expect(sessionEnv.DEFAULT_AUTH_REQUEST).toBe(JSON.stringify({ methodId: "api-key" }));
         expect((await fs.lstat(managedAuth)).isSymbolicLink()).toBe(false);
         expect(JSON.parse(await fs.readFile(managedAuth, "utf8"))).toEqual({ OPENAI_API_KEY: "sk-acp-test-key" });
@@ -2076,7 +2100,8 @@ describe("shared ACPX engine runtime behavior", () => {
       });
       const codexEnv = (codexRun.sessionInputs[0]?.sessionOptions as { env: Record<string, string> })
         .env;
-      expect(codexEnv.CODEX_HOME).toBe(codexHome);
+      expect(codexEnv.CODEX_HOME).not.toBe(codexHome);
+      expect(codexEnv.CODEX_HOME).toContain("run-codex-homes");
       expect(codexEnv.GROK_HOME).toBeUndefined();
     } finally {
       if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;

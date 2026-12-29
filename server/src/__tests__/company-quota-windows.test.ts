@@ -7,7 +7,9 @@ const mocks = vi.hoisted(() => ({
   codex: vi.fn(),
   claude: vi.fn(),
   adapters: vi.fn(),
+  warn: vi.fn(),
 }));
+vi.mock("../middleware/logger.js", () => ({ logger: { warn: mocks.warn, info: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
 vi.mock("../services/ai-connections.js", () => ({
   aiConnectionService: () => ({
     quotaAccounts: mocks.accounts,
@@ -99,7 +101,7 @@ describe("connected account quotas", () => {
   });
   it("keeps two accounts for the same provider separate", async () => {
     mocks.accounts.mockResolvedValue([account("first"), account("second")]);
-    const result = await fetchCompanyQuotaWindows(db, "company-3", "user-3");
+    const result = (await fetchCompanyQuotaWindows(db, "company-3", "user-3")).filter(row => row.provider === "openai");
     expect(result).toHaveLength(2);
     expect(result[0].accountKey).not.toBe(result[1].accountKey);
   });
@@ -279,7 +281,7 @@ describe("connected account quotas", () => {
     });
     const pending = fetchCompanyQuotaWindows(db, "company-9", "user-9");
     await vi.advanceTimersByTimeAsync(50);
-    const results = await pending;
+    const results = (await pending).filter(row => row.provider === "openai");
     expect(maximum).toBe(4);
     expect(results.map((row) => row.accountLabel)).toEqual(
       Array.from({ length: 9 }, (_, i) => `parallel-${i}`),
@@ -291,7 +293,7 @@ describe("connected account quotas", () => {
     maximum = 0;
     mocks.codex.mockClear();
     await vi.advanceTimersByTimeAsync(181_000);
-    const staleResults = await fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    const staleResults = (await fetchCompanyQuotaWindows(db, "company-9", "user-9")).filter(row => row.provider === "openai");
     expect(staleResults.map((row) => row.accountLabel)).toEqual(
       Array.from({ length: 9 }, (_, i) => `parallel-${i}`),
     );
@@ -310,7 +312,7 @@ describe("connected account quotas", () => {
     await vi.advanceTimersByTimeAsync(181_000);
     const mixedPending = fetchCompanyQuotaWindows(db, "company-9", "user-9");
     await vi.advanceTimersByTimeAsync(50);
-    const mixedResults = await mixedPending;
+    const mixedResults = (await mixedPending).filter(row => row.provider === "openai");
     expect(mixedResults).toHaveLength(10);
     expect(mocks.codex).toHaveBeenCalledTimes(10);
     expect(maximum).toBe(4);
@@ -325,7 +327,7 @@ describe("connected account quotas", () => {
     mocks.codex.mockResolvedValue([
       { label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null },
     ]);
-    const seeded = await fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user");
+    const seeded = (await fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user")).filter(row => row.provider === "openai");
     expect(seeded).toHaveLength(5);
     expect(mocks.codex).toHaveBeenCalledTimes(5);
 
@@ -576,5 +578,42 @@ describe("connected account quotas", () => {
     expect(rejected[0].ok).toBe(false);
     expect(rejected[0].errorFamily).toBe("authentication_required");
     expect(rejected[0].windows).toEqual([]);
+  });
+  it("AGE-10963: reports Claude explicitly when only another provider is connected", async () => {
+    mocks.accounts.mockResolvedValue([account("only-codex")]);
+    const result = await fetchCompanyQuotaWindows(db, "company-10963a", "user");
+    const claude = result.find(row => row.provider === "anthropic");
+    expect(claude).toMatchObject({ ok: false, errorFamily: "credentials_unavailable", windows: [] });
+    expect(result.find(row => row.provider === "openai")?.ok).toBe(true);
+  });
+  it("AGE-10963: logs the error family and a redacted diagnostic for a Claude 403", async () => {
+    mocks.accounts.mockResolvedValue([account("claude-scope", "anthropic")]);
+    mocks.credential.mockResolvedValue("claude-private-oauth");
+    mocks.claude.mockRejectedValue(new Error("anthropic usage api returned 403"));
+    const [result] = await fetchCompanyQuotaWindows(db, "company-10963b", "user");
+    expect(result).toMatchObject({ provider: "anthropic", ok: false, errorFamily: "permission_denied" });
+    const call = mocks.warn.mock.calls.find(([, msg]) => msg === "Connected account quota unavailable");
+    expect(call?.[0]).toMatchObject({ provider: "anthropic", errorFamily: "permission_denied" });
+    expect(String(call?.[0].diagnostic)).toContain("403");
+    expect(JSON.stringify(mocks.warn.mock.calls)).not.toContain("claude-private-oauth");
+  });
+  it("AGE-10963: logs a disconnected account instead of failing silently", async () => {
+    mocks.accounts.mockResolvedValue([account("claude-off", "anthropic", "needs_reauthorization")]);
+    const [result] = await fetchCompanyQuotaWindows(db, "company-10963c", "user");
+    expect(result.errorFamily).toBe("credentials_unavailable");
+    const call = mocks.warn.mock.calls.find(([, msg]) => msg === "Connected account quota unavailable");
+    expect(call?.[0]).toMatchObject({ provider: "anthropic", errorFamily: "credentials_unavailable", connectionStatus: "needs_reauthorization" });
+  });
+  it("AGE-10963: a timed-out Claude read carries an error family and is logged", async () => {
+    vi.useFakeTimers();
+    mocks.accounts.mockResolvedValue([account("claude-slow", "anthropic")]);
+    mocks.credential.mockResolvedValue("claude-private-oauth");
+    mocks.claude.mockImplementation((_t: string, signal: AbortSignal) => new Promise((_r, reject) =>
+      signal.addEventListener("abort", () => reject(new Error("aborted")))));
+    const pending = fetchCompanyQuotaWindows(db, "company-10963d", "user");
+    await vi.advanceTimersByTimeAsync(20_001);
+    const [result] = await pending;
+    expect(result).toMatchObject({ ok: false, errorFamily: "provider_unavailable" });
+    expect(mocks.warn.mock.calls.some(([obj]) => obj?.timedOut === true && obj?.provider === "anthropic")).toBe(true);
   });
 });

@@ -40,6 +40,15 @@ const CREDENTIAL_REJECTED_ERROR_FAMILIES = new Set([
 
 const accountRequests = new Map<string, AccountQuotaCacheEntry>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
+const QUOTA_PROVIDERS = ["anthropic", "openai"] as const;
+
+/** AGE-10963: every failed read names its family in the server log, never silently. */
+function logQuotaFailure(fields: { companyId: string; accountKey?: string; provider: string; errorFamily: string;
+  diagnostic?: string; connectionStatus?: string; timedOut?: boolean; authenticationFailed?: boolean }) {
+  const { diagnostic, ...rest } = fields;
+  logger.warn({ ...rest, ...(diagnostic ? { diagnostic: redactDiagnosticText(diagnostic).slice(0, 500) } : {}) },
+    "Connected account quota unavailable");
+}
 
 type QueuedQuotaProbe = {
   priority: "foreground" | "background";
@@ -135,11 +144,13 @@ function setAccountCacheEntry(cacheKey: string, entry: AccountQuotaCacheEntry) {
 export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId: string): Promise<ProviderQuotaResult[]> {
   const service = aiConnectionService(db);
   const accounts = await service.quotaAccounts(companyId, userId);
-  if (!accounts.length) {
-    return ["anthropic", "openai"].map(provider => ({ provider, ok: false,
+  // AGE-10963: a provider without a subscription account gets an explicit result,
+  // otherwise its card silently has no quota when only the other one is connected.
+  const unconnected = QUOTA_PROVIDERS.filter(provider => !accounts.some(row => row.summary.provider === provider))
+    .map((provider): ProviderQuotaResult => ({ provider, ok: false,
       accountKey: `unconnected:${companyId}:${provider}`, source: "managed-connection",
       errorFamily: "credentials_unavailable", error: "Connect a subscription account in AI connections to view its quota.", windows: [] }));
-  }
+  if (!accounts.length) return unconnected;
   // Resolve revision metadata before consulting the cache, so rotation and
   // revocation cannot serve windows associated with an old credential.
   const secretIds = accounts.flatMap(row => row.grant.credentialSecretRefs.map(ref => ref.secretId));
@@ -163,6 +174,8 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
         || (revision.definitionId && (revision.definitionStatus !== "active" || revision.definitionDeletedAt !== null)));
     });
     if (row.summary.status !== "connected" || definitionUnavailable) {
+      logQuotaFailure({ companyId, accountKey, provider: base.provider, errorFamily: "credentials_unavailable",
+        connectionStatus: definitionUnavailable ? "secret_unavailable" : String(row.summary.status) });
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
     const key = `${userId}:${accountKey}`;
@@ -186,6 +199,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
             try { auth = JSON.parse(value); } catch { throw new Error("credentials_unavailable"); }
             const token = auth.tokens?.access_token ?? auth.accessToken;
             if (typeof token !== "string" || !token) {
+              logQuotaFailure({ companyId, accountKey, provider: probeBase.provider, errorFamily: "credentials_unavailable", diagnostic: "stored credential has no access token" });
               return { ...probeBase, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
             }
             const read = (auth: { tokens?: { access_token?: string; account_id?: string | null }; accessToken?: string; accountId?: string | null }) =>
@@ -228,13 +242,16 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           const invalid = message === "authentication_required" || (credentialResolved && /\b401\b|refresh_token_(?:reused|expired|invalidated)/i.test(message));
           const errorFamily = missing ? "credentials_unavailable" : invalid ? "authentication_required"
             : credentialResolved && /\b403\b/.test(message) ? "permission_denied" : "provider_unavailable";
-          logger.warn({ companyId, accountKey, provider: probeBase.provider, authenticationFailed: invalid }, "Connected account quota unavailable");
+          logQuotaFailure({ companyId, accountKey, provider: probeBase.provider, errorFamily, authenticationFailed: invalid, diagnostic: message });
           return { ...probeBase, ok: false, windows: [], error: publicError,
             errorFamily };
         }
       })());
-      return withQuotaTimeout(probeBase.provider, result, () => controller.abort()).then(quota => {
-        const observation = { ...probeBase, ...quota, ...(quota.ok ? {} : { error: publicError }) };
+      return withQuotaTimeout(probeBase.provider, result, () => {
+        controller.abort();
+        logQuotaFailure({ companyId, accountKey, provider: probeBase.provider, errorFamily: "provider_unavailable", timedOut: true });
+      }).then(quota => {
+        const observation = { ...probeBase, ...quota, ...(quota.ok ? {} : { error: publicError, errorFamily: quota.errorFamily ?? "provider_unavailable" }) };
         const completedAt = Date.now();
         if (observation.ok && observation.accountKey !== accountKey) {
           if (accountRequests.get(key) === targetEntry) accountRequests.delete(key);
@@ -309,6 +326,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       () => startAccountProbe(entry, false),
       "foreground",
       () => {
+        logQuotaFailure({ companyId, accountKey, provider: base.provider, errorFamily: "provider_unavailable", timedOut: true });
         const timeoutObservation: ProviderQuotaResult = {
           ...base,
           ok: false,
@@ -339,7 +357,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       results[index] = await readAccount(accounts[index]);
     }
   }));
-  return results;
+  return [...results, ...unconnected];
 }
 
 /** AGE-7565: seven-day plan-quota history for the managed accounts this board user can see. */
