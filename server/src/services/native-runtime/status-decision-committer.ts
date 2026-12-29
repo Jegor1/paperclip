@@ -2688,6 +2688,7 @@ export async function commitNativeStatusDecision(input: {
         ? { nativeChildCompletionDecisionId: childCompletionDecisionId }
         : {};
       for (const dependent of dependents) {
+        if (!(await issueSvc.resumeReadyBlockedDependent(dependent.id))) continue;
         const isCompletedChildParent = parent?.id === dependent.id;
         const idempotencyKey = isCompletedChildParent
           ? `issue_children_completed:${dependent.id}:${input.issueId}${childCompletionRevision}`

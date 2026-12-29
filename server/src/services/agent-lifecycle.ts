@@ -31,6 +31,7 @@ import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { environmentChangeRequiresAgentSetup, pluginEnvironmentRequiresAgent } from "./plugin-environment-driver.js";
 import { isProviderApiSetupDraft } from "./native-runtime/provider-api-placement.js";
+import { transferUnavailableAgentTasks } from "./unavailable-agent-tasks.js";
 
 export { scheduleAgentLifecycle, processAgentLifecycle } from "../modules/agent-lifecycle/index.js";
 export type { LifecycleDriver, LifecycleAgent } from "../modules/agent-lifecycle/index.js";
@@ -63,6 +64,12 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     },
     async beforeStatusChange(tx, companyId, agentId, before, after) {
       await notifyAttentionRetentionWork(tx, { companyId });
+      if (before !== after && (after === "paused" || after === "terminated")) {
+        // A paused or archived company stops every agent: that is not one agent being unavailable,
+        // and moving tasks while the others are being paused would pile them on the last one.
+        const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
+        if (company?.status === "active") await transferUnavailableAgentTasks(tx, companyId, agentId);
+      }
       if (before !== after) {
         await notifyStrandedAgentStatus(tx, { companyId, agentId });
         await notifyAgentStatusDispatch(tx, { companyId, agentId });

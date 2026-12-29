@@ -5162,6 +5162,8 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
       }),
     ]);
     expect(wakeable[0]?.blockerIssueIds).toHaveLength(2);
+    expect(await svc.resumeReadyBlockedDependent(blockedIssueId)).toBe(true);
+    expect((await svc.getById(blockedIssueId))?.status).toBe("todo");
   });
 
   it("lists each blocked dependent of a cancelled blocker once and keeps the relation (AGE-7104)", async () => {

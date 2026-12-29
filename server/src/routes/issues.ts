@@ -19881,17 +19881,16 @@ export function issueRoutes(
         if (becameBlockerResolved) {
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
           for (const dependent of dependents) {
-            if (dependent.status === "blocked") {
-              // A dependent that cannot be updated (e.g. stale execution
-              // workspace) must not crash the server: log and still wake.
-              try {
-                await svc.update(dependent.id, { status: "todo" });
-              } catch (err) {
-                logger.warn(
-                  { err, dependentIssueId: dependent.id },
-                  "failed to move resolved dependent back to todo",
-                );
-              }
+            // A pending unblock owner, interaction or approval keeps the dependent blocked and unwoken.
+            // A dependent that cannot be updated (e.g. stale execution workspace) must not
+            // crash the server: log and still wake.
+            try {
+              if (!(await svc.resumeReadyBlockedDependent(dependent.id))) continue;
+            } catch (err) {
+              logger.warn(
+                { err, dependentIssueId: dependent.id },
+                "failed to move resolved dependent back to todo",
+              );
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -20061,6 +20060,11 @@ export function issueRoutes(
               onError: (failedId, err) => logger.warn({ err, issueId: failedId }, "chain resume failed for one task"),
               targets,
               agentStatus: async (agentId) => statuses.get(agentId) ?? null,
+              isReady: async (issueId) => {
+                const readiness = await svc.getDependencyReadiness(issueId);
+                return readiness.isDependencyReady && readiness.blockerIssueIds.length > 0;
+              },
+              setTodo: (issueId) => svc.resumeReadyBlockedDependent(issueId),
               addComment: (issueId, body) =>
                 svc.addComment(issueId, body, {}, { authorType: "system" }),
             });
@@ -24256,17 +24260,16 @@ export function issueRoutes(
             currentIssue.id,
           );
           for (const dependent of dependents) {
-            if (dependent.status === "blocked") {
-              // A dependent that cannot be updated (e.g. stale execution
-              // workspace) must not crash the server: log and still wake.
-              try {
-                await svc.update(dependent.id, { status: "todo" });
-              } catch (err) {
-                logger.warn(
-                  { err, dependentIssueId: dependent.id },
-                  "failed to move resolved dependent back to todo",
-                );
-              }
+            // A pending unblock owner, interaction or approval keeps the dependent blocked and unwoken.
+            // A dependent that cannot be updated (e.g. stale execution workspace) must not
+            // crash the server: log and still wake.
+            try {
+              if (!(await svc.resumeReadyBlockedDependent(dependent.id))) continue;
+            } catch (err) {
+              logger.warn(
+                { err, dependentIssueId: dependent.id },
+                "failed to move resolved dependent back to todo",
+              );
             }
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
