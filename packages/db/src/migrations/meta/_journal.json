@@ -2983,6 +2983,13 @@
       "when": 1797970303143,
       "tag": "0427_clipcity_ledger_append_only",
       "breakpoints": true
+    },
+    {
+      "idx": 428,
+      "version": "7",
+      "when": 1797970304143,
+      "tag": "0428_issue_last_comment_log_at",
+      "breakpoints": true
     }
   ]
 }

@@ -100,6 +100,8 @@ export const issues = pgTable(
     hiddenAt: timestamp("hidden_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    // Latest comment/activity-log time, kept by DB triggers (migration 0428); lets the list sort without per-row subqueries.
+    lastCommentLogAt: timestamp("last_comment_log_at", { withTimezone: true }),
   },
   (table) => ({
     visibilityCheck: check("issues_visibility_check", sql`${table.visibility} in ('open', 'private')`),
