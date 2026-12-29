@@ -22,6 +22,7 @@ describeEmbeddedPostgres("terminal blocker wake (AGE-11246)", () => {
   }, 30_000);
 
   afterEach(async () => {
+    await db.delete(agentWakeupRequests);
     await db.delete(issueRelations);
     await db.delete(issues);
     await db.delete(agents);
