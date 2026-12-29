@@ -17,7 +17,7 @@ import {
   queryActivityRetryExhaustionForRuns,
 } from "./activity-issue-queries.js";
 import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, or, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -49,6 +49,9 @@ export interface ActivityFilters {
   entityType?: string;
   entityId?: string;
   limit?: number;
+  after?: Date;
+  before?: Date;
+  offset?: number;
   readCondition?: SQL<boolean>;
   skillCondition?: SQL;
   dashboardUserId?: string | null;
@@ -566,6 +569,8 @@ export function activityService(db: Db) {
     if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
     if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+    if (filters.after) conditions.push(gte(activityLog.createdAt, filters.after));
+    if (filters.before) conditions.push(lt(activityLog.createdAt, filters.before));
     if (joinsIssues) {
       conditions.push(or(
         sql`${activityLog.entityType} != 'issue'`,
@@ -585,8 +590,8 @@ export function activityService(db: Db) {
         from ${activityLog}
         ${optionalIssuesJoinSql}
         where ${and(...conditions)}
-        order by ${activityLog.createdAt} desc
-        limit ${limitLiteral}
+        order by ${activityLog.createdAt} desc, ${activityLog.id} desc
+        limit ${limitLiteral} offset ${filters.offset ?? 0}
       ) inner_matched
     ) as matched`;
   }

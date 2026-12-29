@@ -20,7 +20,7 @@ Nessuna migrazione di schema: si usano colonne esistenti.
 | `wakePolicy.type` | `deadline_escalation` dopo un'escalation per deadline |
 | `nextAction` | testo esplicito per il nuovo owner: scegliere una disposizione (terminale, bloccata con `Blocked by`, monitorata, in attesa tipizzata) |
 
-Finestra: `DELIBERATE_WAIT_DEADLINE_MS` = 2 ore (parametro del monitor).
+Finestra: `DELIBERATE_WAIT_DEADLINE_MS` = 15 minuti dalla classificazione (`createdAt`), non dall'istante del retry (AGE-12513; era 2 ore). Una deadline armata a `createdAt + finestra` già passata porta a escalation subito, anche con run in coda.
 
 ## Monitor (server)
 
@@ -28,7 +28,7 @@ Finestra: `DELIBERATE_WAIT_DEADLINE_MS` = 2 ore (parametro del monitor).
 
 1. sorgente `done`/`cancelled` → risolta (`source_terminal`);
 2. percorso valido sul sorgente (esecuzione attiva o attesa durevole) → risolta `restored` (`target_valid`), nessun cambio di owner;
-3. deadline assente e `timeoutAt` futuro → **si arma** `internalDeadlineAt = max(timeoutAt, now) + finestra`;
+3. deadline assente e `timeoutAt` futuro → **si arma** `internalDeadlineAt = createdAt + finestra` (AGE-12513);
 4. run di retry `running`, oppure `queued`/`scheduled_retry` con scadenza futura → attesa; run `queued` oltre la scadenza, `cancelled`, `failed`, `succeeded` senza disposizione → non sono percorsi;
 5. deadline scaduta (o assente su owner board = migrazione) → **escalation**.
 

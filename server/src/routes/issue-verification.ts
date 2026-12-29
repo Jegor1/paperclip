@@ -297,6 +297,7 @@ export function registerIssueVerificationRoutes(
       entityType: "issue",
       entityId: issue.id,
       details: {
+        issueIdentifier: issue.identifier,
         approvalId: result.approval.id,
         approvatore: decisione.approvatore,
         motivazione: decisione.motivazione,

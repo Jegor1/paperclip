@@ -1243,6 +1243,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
               status: "todo",
               priority: "medium",
               responsibleUserId: "responsible-user",
+              // Open work always has an owner (AGE-8474).
+              assigneeUserId: "responsible-user",
               issueNumber: 1,
               identifier: `${issuePrefix}-1`,
             },
@@ -8755,13 +8757,22 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const openChildInProgressId = randomUUID();
     const doneChildId = randomUUID();
 
+    // Open work needs an owner (AGE-8474) and a blocker cannot be human-owned (AGE-8347) or parked in
+    // backlog: the unfinished sub-tasks are in review with a second agent, outside this sweep's dispatch.
+    const childOwnerId = randomUUID();
+    await db.insert(agents).values({
+      id: childOwnerId, companyId, name: "Sub-task owner", role: "engineer", status: "idle",
+      adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+
     await db.insert(issues).values([
       {
         id: openChildTodoId,
         companyId,
         parentId: issueId,
         title: "Sub-task still to do",
-        status: "todo",
+        status: "in_review",
+        assigneeAgentId: childOwnerId,
         priority: "medium",
         issueNumber: 10,
         identifier: `${issuePrefix}-10`,
@@ -8771,7 +8782,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         companyId,
         parentId: issueId,
         title: "Sub-task in progress",
-        status: "in_progress",
+        status: "in_review",
+        assigneeAgentId: childOwnerId,
         priority: "medium",
         issueNumber: 11,
         identifier: `${issuePrefix}-11`,

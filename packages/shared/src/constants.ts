@@ -1263,6 +1263,7 @@ export const PERMISSION_KEYS = [
   "tools:manage_profiles",
   "tools:view_audit",
   "audit:view_agent_actions",
+  "audit:view_issue_history",
   "commentary:view",
   "tools:use",
   "tools:manage_runtime",

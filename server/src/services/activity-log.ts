@@ -256,6 +256,7 @@ function buildActivityPublication(
   input: LogActivityInput,
   redactedDetails: Record<string, unknown> | null,
   responsibleUserId: string | null,
+  activityId: string | null,
 ): ActivityPublication {
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),
@@ -270,7 +271,26 @@ function buildActivityPublication(
     details: redactedDetails,
   };
   const pluginEventType = eventTypeForActivityAction(input.action);
-  const pluginEvent: PluginEvent | null = pluginEventType
+  const verificationApproved = input.action === "issue.verification_change_approved";
+  const pluginEvent: PluginEvent | null = verificationApproved
+    ? {
+        eventId: randomUUID(),
+        eventType: "activity.logged",
+        occurredAt: new Date().toISOString(),
+        actorId: input.actorId,
+        actorType: input.actorType,
+        entityId: input.entityId,
+        entityType: input.entityType,
+        companyId: input.companyId,
+        payload: {
+          action: input.action,
+          activityId,
+          entityId: input.entityId,
+          issueIdentifier: (redactedDetails as Record<string, unknown> | null)?.issueIdentifier ?? null,
+          details: redactedDetails,
+        },
+      }
+    : pluginEventType
     ? {
         eventId: randomUUID(),
         eventType: pluginEventType,
@@ -363,6 +383,7 @@ export async function persistActivity(
       input,
       prepared.redactedDetails,
       prepared.responsibleUserId,
+      activity?.id ?? null,
     ),
   };
 }
@@ -414,11 +435,12 @@ export async function logActivitiesBatch(
     insertBatch,
   );
 
-  for (const { input, redactedDetails, responsibleUserId } of preparedRows) {
+  for (const [index, { input, redactedDetails, responsibleUserId }] of preparedRows.entries()) {
     const publication = buildActivityPublication(
       input,
       redactedDetails,
       responsibleUserId,
+      insertedActivities[index]?.id ?? null,
     );
     if (postCommitPublications) {
       postCommitPublications.push(publication);

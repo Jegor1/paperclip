@@ -1,3 +1,4 @@
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -11,6 +12,7 @@ import {
   heartbeatRuns,
   issueCreateIdempotencyKeys,
   issues,
+  agentWakeupRequests,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -49,6 +51,7 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
     await db.delete(issueCreateIdempotencyKeys);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -74,6 +77,7 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
       issuePrefix: `D${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
       requireBoardApprovalForNewAgents: false,
     });
+    await seedDepartmentOwner(db, companyId);
     return companyId;
   }
 

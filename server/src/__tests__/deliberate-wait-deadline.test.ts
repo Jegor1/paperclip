@@ -147,6 +147,36 @@ describeEmbeddedPostgres("deliberate wait deadline monitor", () => {
     expect(new Date((row.evidence as { internalDeadlineAt: string }).internalDeadlineAt).getTime()).toBeGreaterThan(FUTURE.getTime());
   });
 
+  it("AGE-12513: escalates a queued retry 15 minutes after classification even if the retry is scheduled later", async () => {
+    const s = await seed();
+    const runId = await seedRun(s.companyId, s.workerId, "queued");
+    const action = await seedAction(s, {
+      wakePolicy: { type: "bounded_owner_disposition_repair", scheduledRunId: runId },
+      timeoutAt: FUTURE, createdAt: new Date(NOW.getTime() - 16 * 60 * 1000),
+    });
+    expect((await sweep(s)).escalated).toBe(1);
+    const row = await reload(action.id);
+    expectEscalatedTo(row, s.managerId);
+    expect(new Date((row.evidence as { internalDeadlineAt: string }).internalDeadlineAt).getTime())
+      .toBe(NOW.getTime() + 15 * 60 * 1000);
+  });
+
+  it("AGE-12513: arms a fresh action at classification + 15 minutes and does not escalate before", async () => {
+    const s = await seed();
+    const runId = await seedRun(s.companyId, s.workerId, "queued");
+    const created = new Date(NOW.getTime() - 5 * 60 * 1000);
+    const action = await seedAction(s, {
+      wakePolicy: { type: "bounded_owner_disposition_repair", scheduledRunId: runId },
+      timeoutAt: FUTURE, createdAt: created,
+    });
+    const result = await sweep(s);
+    expect(result.escalated).toBe(0);
+    const row = await reload(action.id);
+    expect(row.ownerAgentId).toBe(s.workerId);
+    expect(new Date((row.evidence as { internalDeadlineAt: string }).internalDeadlineAt).getTime())
+      .toBe(created.getTime() + 15 * 60 * 1000);
+  });
+
   it("resolves instead of escalating when the source has a valid target", async () => {
     const s = await seed();
     const action = await seedAction(s);
