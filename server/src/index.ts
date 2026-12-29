@@ -79,6 +79,8 @@ import { assertVerificaBoundary, configureVerificaWriterFromEnv } from "./servic
 import { registerFastResponseWork } from "./services/fast-responses.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
+import { registerClipcityEconomyWork } from "./services/clipcity-economy-scheduler.js";
+import type { VerifiedPerformanceReader } from "./services/clipcity-performance.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
 import {
   coordinationDeadlinesService,
@@ -159,6 +161,7 @@ import {
   reconcilePendingMigrationHistory,
   authUsers,
   companies,
+  plugins,
   companyMemberships,
   instanceUserRoles,
   closeLivenessDb,
@@ -176,6 +179,7 @@ import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
+import { startClipcityLiveState } from "./services/clipcity-state.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
@@ -1682,6 +1686,22 @@ async function startServerWithDatabaseTeardown(
   server.on("close", accountingWorker.stop);
   const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
   server.on("close", personCommentWaitWorker.stop);
+  if (config.heartbeatSchedulerEnabled) {
+    const readVerifiedPerformance: VerifiedPerformanceReader = async (companyId, key, params) => {
+      const [registry] = await db.select({ id: plugins.id }).from(plugins)
+        .where(and(eq(plugins.pluginKey, "agenzia.registro-valutazioni"), eq(plugins.status, "ready"))).limit(1);
+      if (!registry) throw new Error("Verified evaluation registry is unavailable");
+      return pluginWorkerManager.call(registry.id, "getData", {
+        key, companyId, params: { ...params, companyId }, renderEnvironment: null,
+      });
+    };
+    const economyWorker = registerClipcityEconomyWork(db, deliveryWork, readVerifiedPerformance);
+    trackHeartbeatSchedulerWork(economyWorker.ready);
+    // Stato vivo degli edifici: un solo processo lo ricalcola, quello che ha lo scheduler.
+    const stopClipcityLiveState = startClipcityLiveState(db as any, (err, companyId) => logger.warn({ err, companyId }, "building state round failed"));
+    server.on("close", stopClipcityLiveState);
+    server.on("close", () => { void economyWorker.stop(); });
+  }
   skillSourceSync.start(deliveryWork);
   trackHeartbeatSchedulerWork(registerLocalSkillWork(deliveryWork, companySkillService(db)).ready);
   idleDeadlineOwners.skills = bindIdleDeadlineOwner(skillSourceSync.reconciliationSnapshot, readIdleSkillSourceSchedule,

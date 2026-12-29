@@ -24,7 +24,9 @@ import {
   type ObjectKind,
   type RoadKind,
   type Zone,
+  validateMove,
 } from "./clipcity-generator/index.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 
 /** One city per company (contract v2, `GET /city`). Coordinates are grid (col, row) of the shared iso system. */
 export interface CityObjectPayload {
@@ -312,6 +314,31 @@ export function clipcityService(db: Db, options: ClipcityServiceOptions = {}) {
     });
   }
 
+  /**
+   * PATCH /objects/:id (US5, FR-022): moves one object. Same rules as the generator (`validateMove`); the object ends
+   * `locked` and `layout_version` goes up by one, all in one transaction. Roads are never changed by a move.
+   */
+  async function moveObject(companyId: string, objectUuid: string, anchorCol: number, anchorRow: number, layoutVersion: number) {
+    await getOrCreateCity(companyId);
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${citySeed(companyId)}, 0))`);
+      const current = await load(tx, companyId);
+      if (!current) throw notFound("City not found");
+      if (current.layoutVersion !== layoutVersion) throw conflict("Layout version is stale", { layoutVersion: current.layoutVersion });
+      const target = current.objects.find((o) => o.id === objectUuid);
+      if (!target) throw notFound("Object not found");
+      const result = validateMove(layoutFromPayload(current), stableId(target), anchorCol, anchorRow);
+      if (!result.ok) throw unprocessable(`Move refused: ${result.reason}`, { reason: result.reason });
+      await tx.update(clipcityObjects).set({ anchorCol, anchorRow, locked: true }).where(eq(clipcityObjects.id, objectUuid));
+      const [city] = await tx
+        .update(clipcityCities)
+        .set({ layoutVersion: sql`${clipcityCities.layoutVersion} + 1`, updatedAt: new Date() })
+        .where(eq(clipcityCities.id, current.city.id))
+        .returning({ layoutVersion: clipcityCities.layoutVersion });
+      return { object: { ...target, anchorCol, anchorRow, locked: true }, roadsAdded: [] as RoadPayload[], roadsRemoved: [] as RoadPayload[], layoutVersion: city!.layoutVersion };
+    });
+  }
+
   /** GET /tiles: objects whose footprint touches the tile and road segments with an end inside it. */
   async function getTile(companyId: string, tileCol: number, tileRow: number, size = TILE_SIZE): Promise<TilePayload> {
     const { city } = await getOrCreateCity(companyId);
@@ -343,5 +370,5 @@ export function clipcityService(db: Db, options: ClipcityServiceOptions = {}) {
     return { tile: { col: tileCol, row: tileRow, size }, objects, roads };
   }
 
-  return { getOrCreateCity, getTile, inventory: (companyId: string) => inventory(db, companyId) };
+  return { getOrCreateCity, getTile, moveObject, inventory: (companyId: string) => inventory(db, companyId) };
 }
