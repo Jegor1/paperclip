@@ -4187,6 +4187,13 @@
       "when": 1798064167159,
       "tag": "0599_company_require_issue_verification",
       "breakpoints": true
+    },
+    {
+      "idx": 600,
+      "version": "7",
+      "when": 1798545708602,
+      "tag": "0600_clipcity_legal_corpus",
+      "breakpoints": true
     }
   ]
 }
