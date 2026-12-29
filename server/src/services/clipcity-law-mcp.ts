@@ -13,8 +13,8 @@ export function isLawyerRole(role: string | null): boolean {
   return role !== null && /^(lawyer|attorney|counsel)$/i.test(role.trim());
 }
 
-export function lawSearchToolDefinitions(role: string | null) {
-  return isLawyerRole(role) ? [LAW_SEARCH_TOOL] : [];
+export function lawSearchToolDefinitions(role: string | null, workMode: string) {
+  return isLawyerRole(role) && ["standard", "skill_test"].includes(workMode) ? [LAW_SEARCH_TOOL] : [];
 }
 
 export async function runLawSearchTool<T>(input: {

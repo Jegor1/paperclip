@@ -4,13 +4,18 @@ import type { Db } from "@paperclipai/db";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  workMode: "standard",
+  context: vi.fn(),
   role: "lawyer" as string | null,
   seed: vi.fn(async (_companyId: string) => {}),
   search: vi.fn(async () => ({ laws: [{ id: "law" }], cityRules: [{ id: "rule" }], precedents: [{ id: "precedent" }] })),
   settle: vi.fn(async () => {}),
 }));
 
-vi.mock("../services/project-tool-context.js", () => ({ projectToolContext: async () => ({ run: { companyId: "c1", agentId: "a1" }, issue: { workMode: "standard", createdByAgentId: "r1" } }) }));
+vi.mock("../services/project-tool-context.js", () => ({ projectToolContext: (...args: unknown[]) => {
+  mocks.context(...args);
+  return { run: { companyId: "c1", agentId: "a1" }, issue: { workMode: mocks.workMode, createdByAgentId: "r1" } };
+} }));
 vi.mock("../services/project-tools.js", () => ({ projectToolDefinitions: () => [], callProjectTool: vi.fn() }));
 vi.mock("../services/clipcity-law-repository.js", () => ({
   clipcityLawRole: async () => mocks.role,
@@ -27,7 +32,7 @@ const app = express();
 app.use(express.json());
 app.use(projectToolRoutes({} as Db));
 
-beforeEach(() => { mocks.role = "lawyer"; mocks.seed.mockClear(); mocks.search.mockClear(); mocks.settle.mockReset(); mocks.settle.mockResolvedValue(undefined); });
+beforeEach(() => { mocks.role = "lawyer"; mocks.workMode = "standard"; mocks.context.mockClear(); mocks.seed.mockClear(); mocks.search.mockClear(); mocks.settle.mockReset(); mocks.settle.mockResolvedValue(undefined); });
 
 describe("T073 MCP endpoint", () => {
   it("lists and executes law_search with separate law, city-rule, and precedent results", async () => {
@@ -40,6 +45,7 @@ describe("T073 MCP endpoint", () => {
     expect(mocks.seed).toHaveBeenCalledWith({}, "c1", expect.any(Function));
     expect(mocks.search).toHaveBeenCalledWith({ companyId: "c1", agentId: "a1", query: "fine" });
     expect(mocks.settle).toHaveBeenCalledWith({ companyId: "c1", lawyerAgentId: "a1", requesterAgentId: "r1", query: "fine" });
+    expect(mocks.context).toHaveBeenCalledWith({} as Db, undefined, true, "Law search");
   });
 
   it("refuses to disclose search results if the charge is rejected", async () => {
@@ -57,5 +63,16 @@ describe("T073 MCP endpoint", () => {
     const called = await request(app).post("/mcp/project-tools").send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "law_search", arguments: { query: "fine" } } });
     expect(called.body.result.isError).toBe(true);
     expect(mocks.seed).not.toHaveBeenCalled();
+  });
+
+  it.each(["ask", "plan"])("hides and rejects law_search in %s without seeding or charging", async (mode) => {
+    mocks.workMode = mode;
+    const listed = await request(app).post("/mcp/project-tools").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(listed.body.result.tools).toEqual([]);
+    const called = await request(app).post("/mcp/project-tools").send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "law_search", arguments: { query: "fine" } } });
+    expect(called.body.result.isError).toBe(true);
+    expect(mocks.seed).not.toHaveBeenCalled();
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(mocks.settle).not.toHaveBeenCalled();
   });
 });

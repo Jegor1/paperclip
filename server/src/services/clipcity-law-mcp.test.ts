@@ -3,9 +3,12 @@ import { lawSearchToolDefinitions, runLawSearchTool } from "./clipcity-law-mcp.j
 
 describe("T073 law_search MCP", () => {
   it("lists law_search only for an active lawyer", () => {
-    expect(lawSearchToolDefinitions("lawyer").map((tool) => tool.name)).toEqual(["law_search"]);
-    expect(lawSearchToolDefinitions("engineer")).toEqual([]);
-    expect(lawSearchToolDefinitions(null)).toEqual([]);
+    expect(lawSearchToolDefinitions("lawyer", "standard").map((tool) => tool.name)).toEqual(["law_search"]);
+    expect(lawSearchToolDefinitions("lawyer", "skill_test").map((tool) => tool.name)).toEqual(["law_search"]);
+    expect(lawSearchToolDefinitions("lawyer", "ask")).toEqual([]);
+    expect(lawSearchToolDefinitions("lawyer", "plan")).toEqual([]);
+    expect(lawSearchToolDefinitions("engineer", "standard")).toEqual([]);
+    expect(lawSearchToolDefinitions(null, "standard")).toEqual([]);
   });
 
   it("rejects unauthorized calls before seeding or embedding", async () => {
