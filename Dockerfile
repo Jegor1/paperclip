@@ -268,11 +268,14 @@ ARG PAPERCLIP_RUNNER_IMAGE_PUBLICATION=""
 # file does. The last commands sort the tree into the layers of the two final
 # stages. `dist` is what the Runner's own build writes: its large files change
 # with the Runner's source, so they stay with the content that does.
+# Docker preserves checkout modes. Normalize the pinned files that Antigravity
+# reads with strict ownership checks before building the provider pack.
 RUN set -eu; \
     revision="${PAPERCLIP_RUNNER_SOURCE_REVISION:-${PAPERCLIP_BUILD_COMMIT}}"; \
     publication="${PAPERCLIP_RUNNER_IMAGE_PUBLICATION}"; \
     case "$publication" in ""|1) ;; *) echo "ERROR: PAPERCLIP_RUNNER_IMAGE_PUBLICATION must be 1 or unset" >&2; exit 1 ;; esac; \
     if [ -n "$publication" ] && [ -z "$revision" ]; then echo "ERROR: a publication build needs PAPERCLIP_RUNNER_SOURCE_REVISION" >&2; exit 1; fi; \
+    chmod 0644 packages/paperclip-runner/antigravity-distributions.json packages/paperclip-runner/scripts/patch-antigravity-runtime.admission.py; \
     find packages/paperclip-runner/runner packages/paperclip-runner/protocol -type f -exec touch -d @0 {} +; \
     touch -d @0 packages/paperclip-runner/rust-toolchain.toml packages/paperclip-runner/acpx-profiles.json packages/paperclip-runner/antigravity-distributions.json; \
     pnpm install --frozen-lockfile --filter '@paperclipai/paperclip-runner...' || { \
