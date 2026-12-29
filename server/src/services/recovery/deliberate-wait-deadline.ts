@@ -249,16 +249,17 @@ export async function sweepDeliberateWaitDeadlines(
     }
     const armedDeadline = readDate(asRecord(action.evidence).internalDeadlineAt);
     const timeoutAt = action.timeoutAt ?? null;
-    // AGE-12513: a retry scheduled later does not extend the wait: the window runs from classification
-    // (createdAt). A retry that has just come due (timeoutAt = retryAt) has not had time to start: it gets
-    // one window from its due time before it counts as expired. Only the persisted deadline is exact.
+    // The first repair window starts at classification, including actions armed
+    // before the 15-minute policy was introduced. Later owners get their own window.
+    const firstRepair = asRecord(action.wakePolicy).type === "bounded_owner_disposition_repair";
+    const classificationDeadline = new Date(action.createdAt.getTime() + windowMs);
     const retryStillAhead = Boolean(timeoutAt && timeoutAt.getTime() > now.getTime());
-    const deadline = armedDeadline ?? timeoutAt;
-    const effectiveDeadline = armedDeadline ??
-      (timeoutAt ? new Date((retryStillAhead ? action.createdAt : timeoutAt).getTime() + windowMs) : null);
+    const effectiveDeadline = firstRepair
+      ? armedDeadline && armedDeadline.getTime() < classificationDeadline.getTime() ? armedDeadline : classificationDeadline
+      : armedDeadline ?? (timeoutAt ? new Date((retryStillAhead ? action.createdAt : timeoutAt).getTime() + windowMs) : null);
     if (effectiveDeadline && effectiveDeadline.getTime() > now.getTime()) {
-      if (!armedDeadline) {
-        const armedAt = retryStillAhead ? effectiveDeadline : new Date(now.getTime() + windowMs);
+      if (!armedDeadline || armedDeadline.getTime() > effectiveDeadline.getTime()) {
+        const armedAt = firstRepair ? effectiveDeadline : retryStillAhead ? effectiveDeadline : new Date(now.getTime() + windowMs);
         const [armed] = await db.update(issueRecoveryActions).set({
           evidence: { ...asRecord(action.evidence), internalDeadlineAt: armedAt.toISOString() },
         }).where(sameState(action)).returning({ id: issueRecoveryActions.id });
@@ -270,7 +271,7 @@ export async function sweepDeliberateWaitDeadlines(
     // Overdue (or a legacy row with no deadline at all). A run that is really
     // executing keeps its owner; queued, cancelled and finished runs are not targets.
     if ((await scheduledRunStatus(db, action)) === "running") { result.waiting += 1; continue; }
-    const reason = deadline ? "deadline_expired" : "deadline_missing";
+    const reason = effectiveDeadline ? "deadline_expired" : "deadline_missing";
     if (await escalateDeliberateWaitAction(db, { action, issue, reason }, options)) {
       result.escalated += 1;
       result.issueIds.push(issue.id);
