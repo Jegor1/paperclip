@@ -739,7 +739,7 @@ function explainGitWorktreeBranchReconcileInspection(input: {
   return `Paperclip could not determine whether "${input.toBranch}" is forward of "${input.fromBranch}".`;
 }
 
-async function inspectExecutionWorkspaceBranchForReconcile(
+export async function inspectExecutionWorkspaceBranchForReconcile(
   workspace: Pick<ExecutionWorkspace, "id" | "sourceIssueId" | "cwd" | "providerRef" | "branchName">,
 ): Promise<ExecutionWorkspaceBranchReconcileInspection> {
   const fromBranch = readNullableString(workspace.branchName);
@@ -5868,6 +5868,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         reason?: string | null;
         actor: ExecutionWorkspaceBranchReconcileActor;
         alternateRecoveryFingerprints?: string[] | null;
+        /** Keep the recovery action open until the repaired workspace's retry settles. */
+        deferRecoveryResolution?: boolean;
       },
     ): Promise<ExecutionWorkspaceBranchReconcileResult> => {
       const existingRow = await db
@@ -5877,6 +5879,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         .then((rows) => rows[0] ?? null);
       if (!existingRow) throw notFound("Execution workspace not found");
       if (existingRow.providerType === "plugin") throw conflict("Branch repair belongs to the workspace storage plugin");
+      if (input.actor.actorType === "system" && input.actor.actorId === "workspace_recovery"
+        && await workspaceHasActiveRun(existingRow)) {
+        throw conflict("Execution workspace still has an active run");
+      }
 
       const existing = toExecutionWorkspace(existingRow);
       if (!existing.sourceIssueId) {
@@ -5937,7 +5943,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const allowActiveWorkspace =
         input.mode === "forward" &&
         input.actor.actorType === "system" &&
-        input.actor.actorId === "workspace_runtime" &&
+        (input.actor.actorId === "workspace_runtime" || input.actor.actorId === "workspace_recovery") &&
         Boolean(input.actor.runId);
       return db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
@@ -6068,7 +6074,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           updatedRow = branchUpdatedRow;
         }
 
-        let recoveryAction = await recoveryActionsSvc.resolveActiveForIssue(
+        let recoveryAction = input.deferRecoveryResolution ? null : await recoveryActionsSvc.resolveActiveForIssue(
           {
             companyId: lockedWorkspace.companyId,
             sourceIssueId: lockedWorkspace.sourceIssueId,
@@ -6083,7 +6089,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           },
           tx,
         );
-        if (!recoveryAction) {
+        if (!recoveryAction && !input.deferRecoveryResolution) {
           for (const alternateFingerprint of input.alternateRecoveryFingerprints ?? []) {
             if (!alternateFingerprint || alternateFingerprint === inspection.fingerprint) continue;
             recoveryAction = await recoveryActionsSvc.resolveActiveForIssue(
