@@ -6,8 +6,10 @@
  * `getAdapterDisplay()`.
  */
 import type { ComponentType } from "react";
+import { agentHarnessName } from "@paperclipai/shared";
 import {
   Bot,
+  Cloud,
   Code,
   Gem,
   Moon,
@@ -17,6 +19,7 @@ import {
   Cpu,
 } from "lucide-react";
 import { OpenCodeLogoIcon } from "@/components/OpenCodeLogoIcon";
+import { pendingAgentSetupDisplayAdapter } from "@/lib/agent-setup-choice";
 
 // ---------------------------------------------------------------------------
 // Type suffix parsing
@@ -60,6 +63,9 @@ export interface AdapterDisplayInfo {
 }
 
 const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
+  antigravity_runtime: { label: "Google Antigravity", description: "Antigravity through Paperclip Runner", icon: Gem, hideFromVisualSelection: true },
+  copilot_runtime: { label: "GitHub Copilot", description: "Copilot through Paperclip Runner", icon: Code, hideFromVisualSelection: true },
+  kimi_runtime: { label: "Kimi Code (Runner)", description: "Kimi Code through Paperclip Runner", icon: Moon, hideFromVisualSelection: true },
   acpx_local: {
     label: "ACPX (retired)",
     description: "Retired standalone ACPX adapter",
@@ -82,9 +88,8 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
   },
   paperclip_runner: {
     label: "Paperclip Runner",
-    description: "Experimental Rust runner with a Codex provider",
+    description: "Native Rust runner for Paperclip agents",
     icon: Cpu,
-    experimental: true,
   },
   gemini_local: {
     label: "Gemini CLI",
@@ -128,9 +133,21 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     icon: MousePointer2,
   },
   // Display-only choice: persisted as paperclip_runner with provider openai_dot.
+  azure_foundry: {
+    label: "Microsoft Foundry",
+    description: "Custom agent hosted in Microsoft Foundry",
+    icon: Cloud,
+  },
+  grok_bot: { label: "Grok Bot", icon: Bot, description: "An existing external Bot in Grok" },
   openai_dot: {
     label: "OpenAI Dot",
     description: "Your Dot in ChatGPT",
+    icon: Bot,
+    experimental: true,
+  },
+  muse: {
+    label: "Muse — Personal agent",
+    description: "Your personal Muse at muse.ai",
     icon: Bot,
     experimental: true,
   },
@@ -205,6 +222,34 @@ export function getAdapterDisplay(type: string): AdapterDisplayInfo {
     description: suffix ? `External ${suffix} adapter` : "External adapter",
     icon: Cpu,
   };
+}
+
+export function agentDisplayAdapterType(agent: { adapterType: string; adapterConfig: Record<string, unknown>; pauseReason?: unknown; metadata?: unknown }): string {
+  const pendingSetup = pendingAgentSetupDisplayAdapter(agent);
+  if (pendingSetup) return pendingSetup;
+  if (agent.adapterType !== "paperclip_runner") return agent.adapterType;
+  const config = agent.adapterConfig ?? {};
+  if (
+    config.provider === "openai_dot" ||
+    config.provider === "grok_bot" ||
+    config.provider === "muse" ||
+    config.provider === "azure_foundry"
+  ) {
+    return config.provider;
+  }
+  const harness = agentHarnessName(agent.adapterType, config);
+  return [
+    "codex_local",
+    "claude_local",
+    "opencode_local",
+    "pi_local",
+    "grok_local",
+    "kimi_local",
+    "cursor",
+    "cursor_cloud",
+    "antigravity_runtime",
+    "copilot_runtime",
+  ].includes(harness) ? harness : agent.adapterType;
 }
 
 export function isKnownAdapterType(type: string): boolean {

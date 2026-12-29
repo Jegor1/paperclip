@@ -1,0 +1,1 @@
+- [x] T1 test rossi · [x] T2 guardia promozione orfane · [x] T3 guardia sweeper · [ ] T4 test/typecheck su agenzia-build · [ ] T5 PR verso develop

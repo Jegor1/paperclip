@@ -12,6 +12,7 @@ function fakeReader(dueRuns: DueRetryRun[] = []): ScheduledRetryReader & { evalu
   const evaluateCalls: unknown[] = [];
   return {
     evaluateCalls,
+    async nextScheduledRetryAt() { return null; },
     async evaluateScheduledRetryGate(input) {
       evaluateCalls.push(input);
       return { allowed: true };
@@ -124,6 +125,34 @@ describe("createPromoteDueScheduledRetries", () => {
   });
 });
 
+describe("createPromoteDueScheduledRetries isolation", () => {
+  it("a throwing retry is deferred with backoff and does not block the next one", async () => {
+    const reader = fakeReader([
+      { runId: "bad", companyId: "company-1" },
+      { runId: "good", companyId: "company-1" },
+    ]);
+    const deferFailedRetry = vi.fn(async () => undefined);
+    const onError = vi.fn();
+    const writer = fakeWriter({
+      async promoteOrCancelDueRetry(input) {
+        if (input.runId === "bad") throw new Error("boom");
+        return { outcome: "promoted", postCommitEffects: [] };
+      },
+      deferFailedRetry,
+    });
+    const result = await createPromoteDueScheduledRetries({
+      reader,
+      promoteScheduledRetry: createPromoteScheduledRetry({ writer }),
+      writer,
+      onError,
+    })({ cutoff: null });
+
+    expect(result.runIds).toEqual(["good"]);
+    expect(deferFailedRetry).toHaveBeenCalledWith(expect.objectContaining({ runId: "bad", companyId: "company-1" }));
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ runId: "bad" }), expect.any(Error));
+  });
+});
+
 describe("createCancelStaleQueuedRun", () => {
   it("delegates the complete read-decide-cancel operation to the writer", async () => {
     const cancelStaleQueuedRun = vi.fn(async () => ({
@@ -161,10 +190,13 @@ describe("createDispatchResolvedInteractionIfCurrent", () => {
       runId: "run-1",
       companyId: "company-1",
       expectedStatus: "running",
+      reservationId: "reservation-1",
+      enforceContinuationOwnership: false,
       dispatch,
     });
 
     expect(result.dispatched).toBe(true);
     expect(writer.dispatchCalls).toHaveLength(1);
+    expect(writer.dispatchCalls[0]).toMatchObject({ enforceContinuationOwnership: false });
   });
 });

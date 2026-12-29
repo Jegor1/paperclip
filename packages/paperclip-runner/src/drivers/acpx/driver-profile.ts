@@ -9,13 +9,15 @@ import { providerFamilyCapabilities } from "../../provider-events.js";
 import {
   ACPX_DRIVER_KIND,
   QUALIFIED_ACPX_VERSION,
+  QUALIFIED_ACPX_PROFILES,
   resolveQualifiedAcpxProfile,
   type QualifiedAcpxAgent,
 } from "./qualified-profiles.js";
 
 import { ACPX_CAPABILITY_PROFILES } from "./capability-profiles.js";
+import { GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_STEERING_AGENTS } from "./generated-sidecar-contract.js";
 
-const ACPX_AGENTS = ["claude", "codex", "grok", "pi", "cursor", "copilot"] as const;
+const ACPX_AGENTS = ["claude", "codex", "grok", "pi", "cursor", "copilot", "kimi", "antigravity"] as const;
 const ACPX_PERMISSION_MODES = [
   "approve-all",
   "approve-paperclip",
@@ -35,22 +37,31 @@ export function acpxCapabilities(
   agent: QualifiedAcpxAgent,
   negotiated?: NativeTurnControlCapabilities | null,
 ): NativeSessionCapabilities {
-  const controls = agent === "pi" ? negotiated : null;
   const profile = ACPX_CAPABILITY_PROFILES[agent];
+  const steering = negotiated?.steering === true && GENERATED_ACPX_STEERING_AGENTS.includes(agent);
+  if (QUALIFIED_ACPX_PROFILES[agent].qualificationStatus === "pending") return {
+    resume: false, toolRefreshOnResume: false, typedEvents: false, steering: false, queuedFollowUp: false,
+    interruption: false, structuredResult: false, read: false, reconciliation: false, usage: false,
+    dynamicTools: false, runtimeRequestResolution: false, runtimeRequestHandoff: false, goals: false, threadLineage: false,
+    unsupported: ["qualification_pending"],
+  };
   return {
     resume: profile.recovery === "session-load",
+    ...(profile.toolCatalog && { toolCatalog: structuredClone(profile.toolCatalog) }),
     toolRefreshOnResume: profile.recovery === "session-load" && profile.toolRefreshOnResume === true,
     typedEvents: true,
     typedEventFamilies: providerFamilyCapabilities({
       plan: profile.plans === "semantic-only" ? "unsupported" : "available",
       tool_execution: "available",
+      // Claude Agent/Task calls, Antigravity invoke_subagent / swarm helpers, and Grok spawn_subagent map to delegation.
+      ...(agent === "claude" || agent === "antigravity" || agent === "grok" ? { delegation: "available" as const } : {}),
       model_identity: "available",
       review: agent === "grok" ? "unsupported" : "available",
       provider_notice: agent === "grok" ? "unsupported" : "available",
       artifact: "policy_disabled",
     }),
-    steering: controls?.steering === true,
-    queuedFollowUp: controls?.queuedFollowUp === true,
+    steering,
+    queuedFollowUp: negotiated?.queuedFollowUp === true && GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.includes(agent),
     interruption: true,
     structuredResult: true,
     read: true,
@@ -61,22 +72,23 @@ export function acpxCapabilities(
     runtimeRequestHandoff: true,
     goals: false,
     threadLineage: false,
-    unsupported: [...(controls?.steering ? [] : ["steering"]), "goals", "threadLineage"],
+    unsupported: [...(steering ? [] : ["steering"]), "goals", "threadLineage"],
   };
 }
 
 export function acpxDriverDescriptor(
   agent: QualifiedAcpxAgent,
 ): HarnessDriverDescriptor {
+  const pending = QUALIFIED_ACPX_PROFILES[agent].qualificationStatus === "pending";
   return {
     kind: ACPX_DRIVER_KIND,
     displayName: `${displayAgent(agent)} via ACPX`,
     version: QUALIFIED_ACPX_VERSION,
     protocolVersion: "acp/v1",
     runtimeContextCapabilities: {
-      instructions: "native",
-      skills: "native",
-      mcp: "native",
+      instructions: pending ? "unsupported" : "native",
+      skills: pending ? "unsupported" : "native",
+      mcp: pending ? "unsupported" : "native",
     },
     capabilities: acpxCapabilities(agent),
   };
@@ -105,11 +117,11 @@ export function validateAcpxDriverConfig(
     return invalid(
       "agent",
       "invalid_agent",
-      "ACPX agent must be claude, codex, grok, cursor, copilot, or pi.",
+      "ACPX agent must be claude, codex, grok, cursor, copilot, kimi, pi, or antigravity.",
     );
   }
   if (ACPX_CAPABILITY_PROFILES[agent].qualification !== "qualified") {
-    return invalid("agent", "qualification_pending", `${ACPX_CAPABILITY_PROFILES[agent].displayName} requires local and Daytona qualification before use.`);
+    return invalid("agent", "qualification_pending", `${ACPX_CAPABILITY_PROFILES[agent].displayName} requires native Runner acceptance before use.`);
   }
   const model = text(config.model);
   try {

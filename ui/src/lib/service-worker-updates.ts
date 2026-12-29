@@ -14,7 +14,8 @@
  *   once so the fresh shell actually replaces the running bundle — but only
  *   while the tab is hidden, so an update landing mid-session never yanks
  *   the page out from under the user; a takeover while visible defers the
- *   reload to the next time the tab is hidden. First-ever installs skip the
+ *   reload to the next time the tab is hidden or the user opens another page
+ *   in the app, whichever comes first. First-ever installs skip the
  *   reload entirely: an uncontrolled page is already running the code the
  *   server just handed it.
  */
@@ -26,6 +27,9 @@ export function startServiceWorkerUpdates(
     documentRef?: Document;
     reload?: () => void;
     updateIntervalMs?: number;
+    canReload?: () => boolean;
+    subscribeReloadSafety?: (listener: () => void) => () => void;
+    subscribeNavigation?: (listener: () => void) => () => void;
   } = {},
 ): () => void {
   const container =
@@ -49,8 +53,12 @@ export function startServiceWorkerUpdates(
   let wasControlled = Boolean(container.controller);
   let reloaded = false;
   let reloadPending = false;
-  const applyUpdate = () => {
+  const applyUpdate = (navigated = false) => {
     if (reloaded) return;
+    if ((documentRef.visibilityState !== "hidden" && !navigated) || options.canReload?.() === false) {
+      reloadPending = true;
+      return;
+    }
     reloaded = true;
     reload();
   };
@@ -66,6 +74,12 @@ export function startServiceWorkerUpdates(
     }
   };
   container.addEventListener("controllerchange", onControllerChange);
+  const unsubscribeReloadSafety = options.subscribeReloadSafety?.(() => {
+    if (reloadPending) applyUpdate();
+  });
+  const unsubscribeNavigation = options.subscribeNavigation?.(() => {
+    if (reloadPending) applyUpdate(true);
+  });
 
   let registration: ServiceWorkerRegistration | undefined;
   const checkForUpdates = () => {
@@ -97,5 +111,7 @@ export function startServiceWorkerUpdates(
     container.removeEventListener("controllerchange", onControllerChange);
     documentRef.removeEventListener("visibilitychange", onVisibilityChange);
     clearInterval(intervalId);
+    unsubscribeReloadSafety?.();
+    unsubscribeNavigation?.();
   };
 }

@@ -1,4 +1,4 @@
-// Vendored from Jegor1/clipcity packages/generator/src/rng.ts @ 7f2e67e. Do not edit here: change it in clipcity and copy it again.
+// Vendored from Jegor1/clipcity packages/generator/src/rng.ts @ 7b41c7c. Do not edit here: change it in clipcity and copy it again.
 /** Deterministic PRNG: the seed string is hashed (FNV-1a) into a mulberry32 state. */
 export function hashSeed(seed: string): number {
   let h = 0x811c9dc5;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   companyPrefixFromOnboardingPath,
+  isOnboardingOverlayVisible,
   isOnboardingPath,
   isOnboardingWizardActive,
   onboardingStepForCompany,
@@ -8,7 +9,6 @@ import {
   shouldRedirectCompanylessRouteToOnboarding,
   shouldRouteAgentlessCompanyToOnboarding,
   ONBOARDING_AGENT_STEP,
-  ONBOARDING_MISSION_STEP,
 } from "./onboarding-route";
 
 describe("isOnboardingPath", () => {
@@ -102,6 +102,29 @@ describe("isOnboardingWizardActive", () => {
     expect(
       isOnboardingWizardActive({ onboardingOpen: true, routeDismissed: true }),
     ).toBe(true);
+  });
+});
+
+describe("isOnboardingOverlayVisible", () => {
+  it("is true on onboarding routes until dismissed", () => {
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: false, onboardingRouteDismissed: false, pathname: "/onboarding" }),
+    ).toBe(true);
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: false, onboardingRouteDismissed: false, pathname: "/PAP/onboarding" }),
+    ).toBe(true);
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: false, onboardingRouteDismissed: true, pathname: "/PAP/onboarding" }),
+    ).toBe(false);
+  });
+
+  it("is true when opened as a modal on any route and false otherwise", () => {
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: true, onboardingRouteDismissed: false, pathname: "/PAP/dashboard" }),
+    ).toBe(true);
+    expect(
+      isOnboardingOverlayVisible({ onboardingOpen: false, onboardingRouteDismissed: false, pathname: "/PAP/dashboard" }),
+    ).toBe(false);
   });
 });
 
@@ -277,24 +300,6 @@ describe("resolveRouteOnboardingOptions — the agent step", () => {
     ).toEqual({ initialStep: ONBOARDING_AGENT_STEP, companyId: "c1" });
   });
 
-  it("takes no mission input, so no goal state can route around the agent step", () => {
-    // Three cases used to live here — mission present, absent, and in flight —
-    // and two of them routed to the mission step. The resolver no longer
-    // accepts the input at all, which is what collapses them into one: there is
-    // no value a caller could pass that reaches a different step.
-    //
-    // Asserted on the accepted keys rather than by example, because the
-    // property being defended is that nothing can be passed. A test that tried
-    // would not fail, it would not compile.
-    const resolved = resolveRouteOnboardingOptions({
-      pathname: "/PC1/onboarding",
-      companyPrefix: "PC1",
-      companies,
-    });
-    expect(resolved).toEqual({ initialStep: ONBOARDING_AGENT_STEP, companyId: "c1" });
-    expect(resolved!.initialStep).not.toBe(ONBOARDING_MISSION_STEP);
-  });
-
   it("never resolves into the create wizard on a managed stack", () => {
     // POST /companies is a 403 floor on Cloud-managed stacks — a create wizard
     // there is a dead end wearing a form. A managed stack holds exactly one
@@ -346,19 +351,5 @@ describe("resolveRouteOnboardingOptions — the agent step", () => {
 describe("onboardingStepForCompany", () => {
   it("opens an existing company on the agent step", () => {
     expect(onboardingStepForCompany()).toBe(ONBOARDING_AGENT_STEP);
-  });
-
-  it("never opens on the mission step, whatever the company's goals say", () => {
-    // This used to branch on whether the company had a mission, and a company
-    // without one was sent to ask for it first. Onboarding stopped asking — the
-    // mission is collected later, in the tenant app — but the branch outlived
-    // the question, and because Cloud's naming screen had dropped its own
-    // mission field, *every* Cloud-created company arrived looking mission-less
-    // and took the detour.
-    //
-    // There is no argument left to vary, which is the point: the assertion is
-    // that the mission step is unreachable from here rather than merely
-    // unlikely.
-    expect(onboardingStepForCompany()).not.toBe(ONBOARDING_MISSION_STEP);
   });
 });

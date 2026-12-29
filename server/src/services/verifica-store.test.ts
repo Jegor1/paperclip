@@ -1,33 +1,56 @@
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { assertCredentialIsolated } from "./verifica-store.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { configureVerificaWriterFromEnv, getVerificaWriter, setVerificaWriter } from "./verifica-store.js";
+import { readIsolatedVerificaUrl } from "../verifica-writer-daemon.js";
 
-// AGE-5951: la credenziale di crea-task vale solo se gli agenti non la leggono.
-describe("assertCredentialIsolated", () => {
+const dirs: string[] = [];
+afterEach(() => {
+  setVerificaWriter(null);
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("credenziale del demone crea-task", () => {
   const uid = process.getuid?.() ?? 0;
   function credFile(mode: number) {
-    const file = join(mkdtempSync(join(tmpdir(), "crea-task-")), "url");
+    const dir = mkdtempSync(join(tmpdir(), "crea-task-"));
+    dirs.push(dir);
+    const file = join(dir, "url");
     writeFileSync(file, "postgres://x");
     chmodSync(file, mode);
     return file;
   }
 
-  it("rifiuta il server che gira con l'utente degli agenti", () => {
-    expect(() => assertCredentialIsolated(credFile(0o400), {}, { uid, username: "agenzia" })).toThrow(/stesso utente degli agenti/);
-    expect(() => assertCredentialIsolated(credFile(0o400), { PAPERCLIP_AGENTI_UTENTE: "robot" }, { uid, username: "robot" }))
-      .toThrow(/stesso utente degli agenti/);
+  it("rifiuta il demone che gira con l'utente degli agenti", () => {
+    expect(() => readIsolatedVerificaUrl(credFile(0o400), {}, { uid, username: "agenzia" })).toThrow(/utente degli agenti/);
+    expect(() => readIsolatedVerificaUrl(credFile(0o400), { PAPERCLIP_AGENTI_UTENTE: "robot" }, { uid, username: "robot" }))
+      .toThrow(/utente degli agenti/);
   });
 
   it("rifiuta un file leggibile dal gruppo o da altri, o di un altro utente", () => {
-    expect(() => assertCredentialIsolated(credFile(0o440), {}, { uid, username: "paperclip" })).toThrow(/0400 o 0600/);
-    expect(() => assertCredentialIsolated(credFile(0o604), {}, { uid, username: "paperclip" })).toThrow(/0400 o 0600/);
-    expect(() => assertCredentialIsolated(credFile(0o400), {}, { uid: uid + 1, username: "paperclip" })).toThrow(/0400 o 0600/);
+    expect(() => readIsolatedVerificaUrl(credFile(0o440), {}, { uid, username: "paperclip" })).toThrow(/0400 o 0600/);
+    expect(() => readIsolatedVerificaUrl(credFile(0o604), {}, { uid, username: "paperclip" })).toThrow(/0400 o 0600/);
+    expect(() => readIsolatedVerificaUrl(credFile(0o400), {}, { uid: uid + 1, username: "paperclip" })).toThrow(/0400 o 0600/);
   });
 
-  it("accetta un file 0400 o 0600 del server, con un utente diverso da quello degli agenti", () => {
-    expect(() => assertCredentialIsolated(credFile(0o400), {}, { uid, username: "paperclip" })).not.toThrow();
-    expect(() => assertCredentialIsolated(credFile(0o600), {}, { uid, username: "paperclip" })).not.toThrow();
+  it("legge solo nel processo del demone con file privato", () => {
+    expect(readIsolatedVerificaUrl(credFile(0o400), {}, { uid, username: "paperclip" })).toBe("postgres://x");
+    expect(readIsolatedVerificaUrl(credFile(0o600), {}, { uid, username: "paperclip" })).toBe("postgres://x");
+  });
+});
+
+describe("configurazione del server", () => {
+  it("usa il socket senza aprire il file URL di crea-task", () => {
+    const socket = join(tmpdir(), "paperclip-crea-task.sock");
+    expect(configureVerificaWriterFromEnv({ PAPERCLIP_CREA_TASK_SOCKET: socket })).toBe(getVerificaWriter());
+    expect(getVerificaWriter()).not.toBeNull();
+    expect(() => configureVerificaWriterFromEnv({ PAPERCLIP_CREA_TASK_DATABASE_URL_FILE: "/file/inesistente" }))
+      .toThrow(/riservato al demone/);
+  });
+
+  it("fallisce esplicitamente senza socket quando la Verifica separata è obbligatoria", () => {
+    expect(() => configureVerificaWriterFromEnv({ PAPERCLIP_VERIFICA_SEPARATA: "obbligatoria" }))
+      .toThrow(/senza PAPERCLIP_CREA_TASK_SOCKET/);
   });
 });

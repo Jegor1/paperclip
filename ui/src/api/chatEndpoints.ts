@@ -1,5 +1,7 @@
+import type { SlackSetupOptions, SlackManagedProvisionInput, SlackManagedResult } from "@paperclipai/shared";
 import { api } from "./client";
 import type {
+  MicrosoftTeamsAppConfiguration,
   SlackAppConfiguration,
   SlackRegistrationInput,
   SlackRegistrationState,
@@ -35,6 +37,7 @@ export type ChatEndpointSetupAction =
   "configure" | "verify" | "pause" | "resume" | "reconnect" | "remove";
 
 export interface ChatEndpointResource {
+  executionDefaults?: import("@paperclipai/shared").ChatExecutionDefaults | null;
   metadata?: Record<string, unknown>;
   id: string;
   type: string;
@@ -57,6 +60,7 @@ export interface ChatIdentityLink {
   externalDetail?: string | null;
   paperclipUserId?: string | null;
   paperclipUserLabel?: string | null;
+  paperclipUserImage?: string | null;
   status: "linked" | "pending" | "revoked";
 }
 
@@ -94,12 +98,14 @@ export interface ChatIdentityLinkPreview {
   provider: ChatProvider;
   providerAccountLabel?: string | null;
   botLabel?: string | null;
+  botUsername?: string | null;
   externalLabel: string;
   externalDetail?: string | null;
   expiresAt: string;
 }
 
 export interface ChatEndpoint {
+  executionDefaults?: import("@paperclipai/shared").ChatExecutionDefaults | null;
   communicationInstructions?: string;
   publicationMode?: "automatic" | "explicit";
   externalExecutionPolicy?: "restricted" | "agent";
@@ -125,6 +131,7 @@ export interface ChatEndpoint {
   healthMessage?: string | null;
   lastError?: string | null;
   lastActivityAt?: string | null;
+  activatedAt?: string | null;
   resources?: ChatEndpointResource[];
   identityLinks?: ChatIdentityLink[];
   conversations?: ChatConversation[];
@@ -140,13 +147,18 @@ export interface ChatEndpoint {
     messagingEndpoint?: string | null;
     command?: string | null;
     slackApp?: SlackAppConfiguration;
-    slackSetupMethod?: "automatic" | "manual" | "existing";
+    teamsApp?: MicrosoftTeamsAppConfiguration;
+    slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
+    slackManagerError?: string;
     slackRegistration?: SlackRegistrationState;
     slackAvatar?: SlackAvatarState;
     slackAccount?: SlackAccountState;
     slackOAuthCallbackUri?: string | null;
     webhookVerifiedAt?: string | null;
+    telegramTransport?: "webhook" | "long_polling" | null;
+    credentialRotationId?: string | null;
     webhookSecretConfigured?: boolean;
+    botTokenConfigured?: boolean;
     callbackSurfaces?: {
       events: ChatCallbackSurfaceState;
       interactivity: ChatCallbackSurfaceState;
@@ -163,6 +175,7 @@ export interface ChatCallbackSurfaceState {
 
 export interface ChatEndpointSetupSecret {
   webhookSecret: string;
+  credentialRotationId?: string;
 }
 
 type ListResponse<T> =
@@ -202,7 +215,13 @@ export const chatEndpointsApi = {
     api.get<ChatEndpoint>(`/chat-endpoints/${endpointId}`),
   create: (
     companyId: string,
-    input: { provider: ChatProvider; assignedAgentId: string; slackApp?: SlackAppConfiguration },
+    input: {
+      provider: ChatProvider;
+      assignedAgentId: string;
+      slackApp?: SlackAppConfiguration;
+      slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
+      teamsApp?: MicrosoftTeamsAppConfiguration;
+    },
   ) => api.post<ChatEndpoint>(`/companies/${companyId}/chat-endpoints`, input),
   update: (
     endpointId: string,
@@ -216,6 +235,11 @@ export const chatEndpointsApi = {
       photon?: PhotonChannelConfiguration;
     },
   ) => api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/setup`, input),
+  sendSlackTestMessage: (endpointId: string, input: import("@paperclipai/shared").SlackTestMessageInput) =>
+    api.post<import("@paperclipai/shared").SlackTestMessageResult>(`/chat-endpoints/${endpointId}/slack/test-message`, input),
+  slackSetupOptions: (companyId: string) => api.get<SlackSetupOptions>(`/companies/${companyId}/chat-slack/setup-options`),
+  authorizeSlackManager: (endpointId: string) => api.post<import("@paperclipai/shared").SlackManagerAuthorization>(`/chat-endpoints/${endpointId}/slack/managed/authorize`, {}),
+  provisionManagedSlack: (endpointId: string, input: SlackManagedProvisionInput) => api.post<SlackManagedResult>(`/chat-endpoints/${endpointId}/slack/managed/provision`, input),
   createSlackApp: (endpointId: string, input: SlackRegistrationInput) =>
     api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/slack/registration`, input),
   installSlackApp: (endpointId: string) =>
@@ -232,6 +256,39 @@ export const chatEndpointsApi = {
   test: (endpointId: string) =>
     api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/test`, {}),
   finishSlackSetup: (endpointId: string) => api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/finish`, {}),
+  downloadMicrosoftTeamsAppPackage: async (
+    endpointId: string,
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const response = await fetch(
+      `/api/chat-endpoints/${encodeURIComponent(endpointId)}/microsoft-teams/app-package`,
+      {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "application/zip, application/json" },
+      },
+    );
+    if (!response.ok) {
+      let message = `Failed to download Teams app package (${response.status})`;
+      try {
+        const body = (await response.json()) as {
+          error?: unknown;
+          message?: unknown;
+        };
+        if (typeof body?.error === "string" && body.error.trim()) {
+          message = body.error;
+        } else if (typeof body?.message === "string" && body.message.trim()) {
+          message = body.message;
+        }
+      } catch {
+        // Retain generic HTTP status error when body is not JSON.
+      }
+      throw new Error(message);
+    }
+    const disposition = response.headers.get("content-disposition") ?? "";
+    const match = /filename="?([^";]+)"?/i.exec(disposition);
+    const filename = match?.[1]?.trim() || "paperclip-teams-app.zip";
+    return { blob: await response.blob(), filename };
+  },
   setupTestStatus: (endpointId: string) => api.get<{ messageReceivedAt: string | null }>(`/chat-endpoints/${endpointId}/test-status`),
   requestIdentityAccess: (token: string) => api.post<{ status: "member" | "pending_approval" }>("/chat-identity-links/request-access", { token }),
   listResources: async (endpointId: string) =>
@@ -242,7 +299,7 @@ export const chatEndpointsApi = {
     ),
   updateResources: (
     endpointId: string,
-    resources: Array<{ id: string; enabled: boolean }>,
+    resources: Array<{ id: string; enabled?: boolean; executionDefaults?: import("@paperclipai/shared").ChatExecutionDefaults | null }>,
   ) =>
     api.put<ChatEndpointResource[]>(`/chat-endpoints/${endpointId}/resources`, {
       resources,
