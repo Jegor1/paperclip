@@ -3263,6 +3263,7 @@ export function recoveryService(
         assigneeAgentId: issues.assigneeAgentId,
         projectId: issues.projectId,
         parentId: issues.parentId,
+        executionState: issues.executionState,
       })
       .from(issues)
       .leftJoin(agents, eq(issues.assigneeAgentId, agents.id))
@@ -3286,6 +3287,18 @@ export function recoveryService(
     for (const candidate of candidates) {
       if (seen.has(candidate.id)) continue;
       seen.add(candidate.id);
+
+      // A review with neither an owner nor a pending participant belongs to
+      // reconcileStaleReviewWaits (AGE-7277): it asks for a verification after
+      // 48h and keeps the source as it is. Assigning it here would refresh
+      // updatedAt and restart that clock before the check could ever run.
+      if (!candidate.assigneeAgentId && candidate.status === "in_review") {
+        const reviewState = parseIssueExecutionState(candidate.executionState);
+        if (reviewState?.status !== "pending" || !reviewState.currentParticipant) {
+          skipped += 1;
+          continue;
+        }
+      }
 
       // Work still pointing at a terminated agent is left alone while another
       // lifecycle owns it: a board-owned recovery action (AGE-7227 escalation)
