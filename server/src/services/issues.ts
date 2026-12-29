@@ -435,6 +435,15 @@ export type IssuePostCommitAction =
       type: "wake_coordination_dependents";
       companyId: string;
       satisfiedRecordRequirementIds: string[];
+    }
+  | {
+      // Per-task workspace isolation (AGE-10967): queued by every transition
+      // into done/cancelled while `enablePerTaskWorkspaces` is on. The close
+      // releases the task's workspace directory: removed when clean, kept and
+      // flagged when it holds unsaved work.
+      type: "cleanup_per_task_workspace";
+      companyId: string;
+      issueId: string;
     };
 
 /** Execute side effects that must never run before the issue transaction commits. */
@@ -455,6 +464,17 @@ export async function executeIssuePostCommitActions(
   const cancelledRunIds = new Set<string>();
   const wokenBlockerIds = new Set<string>();
   for (const action of actions) {
+    if (action.type === "cleanup_per_task_workspace") {
+      try {
+        const { cleanupPerTaskWorkspaceOnClose } = await import("./task-workspace-isolation.js");
+        await cleanupPerTaskWorkspaceOnClose({ db, companyId: action.companyId, issueId: action.issueId });
+      } catch (err) {
+        // Best-effort: the periodic retention sweep retries what this pass
+        // could not finish. Never fail the already-committed close.
+        logger.warn({ err, issueId: action.issueId }, "per-task workspace close cleanup deferred to recovery");
+      }
+      continue;
+    }
     if (action.type === "wake_cancelled_blocker_dependents") {
       if (wokenBlockerIds.has(action.blockerIssueId)) continue;
       wokenBlockerIds.add(action.blockerIssueId);
@@ -14388,6 +14408,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
+      const perTaskWorkspacesEnabled = (
+        await instanceSettings.getExperimental()
+      ).enablePerTaskWorkspaces;
       if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
         if (!workspaceId) {
@@ -15214,6 +15237,18 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             }
           }
           if (updated.status === "done" || updated.status === "cancelled") {
+            // Per-task workspace isolation (AGE-10967): a closed task releases
+            // its workspace directory. Clean trees are removed; a tree with
+            // unsaved work is kept and flagged. Queued as a post-commit action
+            // so the filesystem cleanup never runs inside the issue transaction
+            // and never rolls back an already-committed close.
+            if (perTaskWorkspacesEnabled && existing.status !== updated.status) {
+              queuedPostCommitActions.push({
+                type: "cleanup_per_task_workspace",
+                companyId: updated.companyId,
+                issueId: updated.id,
+              });
+            }
             // Every terminal transition funnels through here, including direct
             // service callers (tree control, recovery)
             // that never touch the HTTP routes. Governed cards expire; ordinary

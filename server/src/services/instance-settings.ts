@@ -257,6 +257,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableIsolatedWorkspaces: parsed.data.enableIsolatedWorkspaces ?? false,
       remoteWorkspaceStorageEnabled: parsed.data.remoteWorkspaceStorageEnabled ?? true,
       enableIsolatedWorkspacesByDefault: parsed.data.enableIsolatedWorkspacesByDefault ?? false,
+      enablePerTaskWorkspaces: parsed.data.enablePerTaskWorkspaces ?? false,
       enableStreamlinedLeftNavigation: parsed.data.enableStreamlinedLeftNavigation ?? true,
       // Streamlined UI graduated from Experimental; ignore historical off values.
       enableStreamlinedUi: true,
@@ -334,6 +335,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       && "remoteWorkspaceStorageEnabled" in raw && raw.remoteWorkspaceStorageEnabled === false
     ),
     enableIsolatedWorkspacesByDefault: false,
+    enablePerTaskWorkspaces: false,
     enableStreamlinedLeftNavigation: true,
     enableStreamlinedUi: true,
     enableApps: true,

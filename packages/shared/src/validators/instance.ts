@@ -62,6 +62,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableIsolatedWorkspaces: z.boolean().default(false),
   remoteWorkspaceStorageEnabled: z.boolean().default(true),
   enableIsolatedWorkspacesByDefault: z.boolean().default(false),
+  enablePerTaskWorkspaces: z.boolean().default(false),
   enableStreamlinedLeftNavigation: z.boolean().default(true),
   // Deprecated compatibility key. Streamlined UI graduated from Experimental
   // and is always enabled; older stored rows, managed configs, and clients may

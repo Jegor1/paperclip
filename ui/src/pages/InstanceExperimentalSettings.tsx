@@ -264,6 +264,7 @@ export function InstanceExperimentalSettings() {
   const enableIsolatedWorkspaces = experimentalQuery.data?.enableIsolatedWorkspaces === true;
   const enableIsolatedWorkspacesByDefault =
     experimentalQuery.data?.enableIsolatedWorkspacesByDefault === true;
+  const enablePerTaskWorkspaces = experimentalQuery.data?.enablePerTaskWorkspaces === true;
   // Streamlined left navigation and Streamlined UI are now standard;
   // their experimental opt-outs were retired, so neither surfaces a toggle here.
   const enableConferenceRoomChat = experimentalQuery.data?.enableConferenceRoomChat === true;
@@ -650,6 +651,19 @@ export function InstanceExperimentalSettings() {
             settingKey="enableIsolatedWorkspacesByDefault"
             managed={managedKeys.enableIsolatedWorkspacesByDefault}
             ariaLabel="Toggle isolated workspaces by default experimental setting"
+          />
+        )}
+
+        {enableIsolatedWorkspaces && (
+          <ExperimentalToggleCard
+            title="Per-Task Workspaces"
+            description="Give every task its own workspace directory instead of the shared agent or project checkout, so two tasks of one agent can run in parallel without sharing files or branches. Closing a task removes its directory, or keeps and flags it when it holds unsaved work."
+            checked={enablePerTaskWorkspaces}
+            onCheckedChange={(checked) => toggleMutation.mutate({ enablePerTaskWorkspaces: checked })}
+            disabled={toggleMutation.isPending}
+            settingKey="enablePerTaskWorkspaces"
+            managed={managedKeys.enablePerTaskWorkspaces}
+            ariaLabel="Toggle per-task workspaces experimental setting"
           />
         )}
       </section>
