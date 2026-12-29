@@ -50,6 +50,7 @@ import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravi
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
+import { runCarriesProviderAuthEvidence } from "./ai-auth-failure.js";
 import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
@@ -1419,7 +1420,14 @@ export function aiConnectionService(db: Db) {
     agentId?: string;
     runStartedAt: Date;
     attribution: AiConnectionAttribution & { identity: string };
-  }) {
+  }): Promise<"kept" | void> {
+    // A run must prove the provider rejected the sign-in (tests of an
+    // environment call the provider themselves and pass no run).
+    if (input.runId) {
+      const [run] = await db.select({ error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+      if (!run || !runCarriesProviderAuthEvidence(run)) return "kept";
+    }
     return withAccountHomeSecretMutationLock(undefined, input.companyId, async () => {
       let recovered = false;
       await db.transaction(async (tx) => {

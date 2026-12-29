@@ -1,3 +1,4 @@
+import { isProviderAuthRejectionText } from "@paperclipai/adapter-utils/provider-auth-evidence";
 import { sql, type SQL } from "drizzle-orm";
 import { AI_PROVIDERS, AI_CONNECTION_CAPABILITIES, isAiConnectionCompatible, readProviderFailure, type AiConnectionBinding, type AiProvider } from "@paperclipai/shared";
 
@@ -58,6 +59,23 @@ export function isAiAuthenticationRepairable(run: AuthenticationFailure, provide
   const failedProvider = authenticationProvider(run);
   if (provider && failedProvider && provider !== failedProvider) return false;
   return Boolean(failedProvider) || isAiAuthenticationFailure(run.errorCode) || isAiConnectionConfigurationFailure(run);
+}
+
+/** Codes that only the provider's own token endpoint produces. */
+const PROVIDER_REJECTION_CODES = ["provider_invalid_credentials", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"];
+
+/**
+ * Whether a failed run proves the provider rejected the sign-in. An error code
+ * alone does not: a run that broke before reaching the provider must never
+ * revoke a working connection.
+ */
+export function runCarriesProviderAuthEvidence(run: AuthenticationFailure & { error?: string | null }): boolean {
+  const result = record(run.resultJson);
+  const failure = readProviderFailure(result?.providerFailure);
+  if (failure?.category === "authentication") return failure.provider !== "sandbox";
+  if (record(result?.terminalSessionFailure)?.category === "access") return true;
+  if (["create_runtime", "configure_session", "prepare_turn"].includes(String(result?.phase))) return false;
+  return PROVIDER_REJECTION_CODES.includes(run.errorCode ?? "") || isProviderAuthRejectionText(run.error);
 }
 
 /** Provider authentication signals only. Tool authorization and quotas need different repairs. */

@@ -1,4 +1,5 @@
 import { withoutServerEnvironmentMarker } from "../remote-command-environment.js";
+import { isProviderAuthRejectionText } from "../provider-auth-evidence.js";
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
 import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, readInstructionsFile, replaceFileWithinFolder } from "../folder-files.js";
 import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentForRuns } from "../host-process-policy.js";
@@ -3764,7 +3765,7 @@ function isAcpxConnectionCloseError(err: unknown): boolean {
   return disconnected.detailCode === "AGENT_DISCONNECTED" && disconnected.reason === "connection_close";
 }
 
-function classifyError(
+export function classifyError(
   err: unknown,
   phase?: AcpxExecutionPhase,
 ): Pick<AdapterExecutionResult, "errorCode" | "errorMeta"> {
@@ -3802,9 +3803,13 @@ function classifyError(
       errorMeta: { category: "runtime", ...baseMeta, retryable: true },
     };
   }
-  const lower = message.toLowerCase();
-  const authLike = lower.includes("auth") || lower.includes("login") || lower.includes("credential");
-  if (authLike) {
+  // Only a signal from the provider asks for a new sign-in, and only once the
+  // provider could have been contacted: a wrong verdict revokes the connection.
+  const providerContacted = phase !== "create_runtime" && phase !== "configure_session" && phase !== "prepare_turn";
+  const status = (err as { status?: unknown; statusCode?: unknown } | null)?.status
+    ?? (err as { statusCode?: unknown } | null)?.statusCode;
+  if (providerContacted && (status === 401
+    || isProviderAuthRejectionText(message) || isProviderAuthRejectionText(causeMessage))) {
     return {
       errorCode: "acpx_auth_required",
       errorMeta: { category: "auth", ...baseMeta },

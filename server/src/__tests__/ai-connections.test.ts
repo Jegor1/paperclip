@@ -1969,7 +1969,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await db.insert(issues).values({ id: issueId, companyId, title: "Fix provider login", status: "in_progress", assigneeAgentId: id });
     const account = await service.save(companyId, userId, { provider, method: "api_key", ownership: "personal", name: "Recovery account", apiKey: "fixture", agentIds: [id], allAgents: false }, "fixture-recovery-key");
     const runtime = await prepareManagedAiRuntime(db, { companyId, agentId: id, responsibleUserId: userId, adapterType, binding: selectedBinding, config: {} });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: id, status: "failed", errorCode: typed ? "native_session_interrupted" : "acpx_auth_required", responsibleUserId: userId,
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: id, status: "failed", errorCode: typed ? "native_session_interrupted" : "acpx_auth_required", responsibleUserId: userId, error: typed ? null : "API Error: 401 invalid bearer token",
       ...(typed ? { resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider, phase: "turn",
         category: "authentication", message: "Invalid API key", retryability: "requires_action" } } } : {}),
       contextSnapshot: { issueId, aiConnection: { ...runtime.attribution, identity: runtime.identity } } });
@@ -2016,6 +2016,30 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     // Reprocessing an old failure cannot invalidate the newly saved credential.
     await intents.requestForRunAuthFailure(runId);
     expect((await service.select({ companyId, agentId: id, userId, adapterType, binding: selectedBinding })).grant.status).toBe("active");
+  });
+
+  it("keeps the connection when a run failed before the provider was contacted (28/12 09:05)", async () => {
+    const userId = "db-error-not-auth", id = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    const selectedBinding = { provider: "anthropic", method: "subscription", mode: "responsible_user" } as const;
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+    await db.insert(agents).values({ id, companyId, name: "DB error", adapterType: "claude_local", runtimeConfig: { aiConnection: selectedBinding } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "DB error", status: "in_progress", assigneeAgentId: id });
+    const account = await service.save(companyId, userId, { provider: "anthropic", method: "subscription", ownership: "personal", name: userId, loginSessionId: "fixture", agentIds: [id], allAgents: false }, "fixture-long-lived");
+    const runtime = await prepareManagedAiRuntime(db, { companyId, agentId: id, responsibleUserId: userId, adapterType: "claude_local", binding: selectedBinding, config: {} });
+    await runtime.cleanup();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: id, status: "failed", errorCode: "claude_auth_required", responsibleUserId: userId,
+      error: `Failed query: select "id" from "issue_thread_interactions" where "kind" = 'connectionAuthorization'`,
+      resultJson: { phase: "prepare_turn", stopReason: "adapter_failed" },
+      contextSnapshot: { issueId, aiConnection: { ...runtime.attribution, identity: runtime.identity } } });
+    const grant = async () => (await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId)))[0];
+    await service.markAuthenticationFailed({ companyId, agentId: id, runId, runStartedAt: new Date(), attribution: { ...runtime.attribution, identity: runtime.identity } });
+    expect((await grant()).status).toBe("active");
+    expect(await connectionIntentService(db).requestForRunAuthFailure(runId)).toBeNull();
+    expect((await grant()).status).toBe("active");
+    // The same run with a real provider rejection does revoke.
+    await db.update(heartbeatRuns).set({ error: "API Error: 401 OAuth access token has expired", resultJson: { phase: "turn" } }).where(eq(heartbeatRuns.id, runId));
+    await service.markAuthenticationFailed({ companyId, agentId: id, runId, runStartedAt: new Date(), attribution: { ...runtime.attribution, identity: runtime.identity } });
+    expect((await grant()).status).toBe("needs_reauthorization");
   });
 
   it("offers a compatible connection for legacy auth failures without silently adopting it", async () => {

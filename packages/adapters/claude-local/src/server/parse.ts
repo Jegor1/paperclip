@@ -1,3 +1,7 @@
+// The login-prompt and token-failure markers are shared with the ACP engine and
+// the server. A model event can print these same words as ordinary prose, so
+// detectClaudeLoginRequired matches them only against a failed run's output.
+import { CLAUDE_AUTH_TOKEN_FAILURE_RE, CLAUDE_LOGIN_PROMPT_RE } from "@paperclipai/adapter-utils/provider-auth-evidence";
 import type { UsageSummary } from "@paperclipai/adapter-utils";
 import {
   asString,
@@ -7,14 +11,6 @@ import {
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
 
-const CLAUDE_LOGIN_PROMPT_RE =
-  /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
-
-// The token-failure markers. An assistant or model event can print these same
-// words as ordinary prose, so the detector matches them only against the parsed
-// terminal result fields of a failed run. See detectClaudeLoginRequired.
-const CLAUDE_AUTH_TOKEN_FAILURE_RE =
-  /(?:authentication[_\s-](?:failed|error)|failed\s+to\s+authenticate|invalid\s+bearer\s+token|(?:invalid|expired|revoked)[\s\S]{0,40}(?:bearer|oauth|access)\s+token|(?:bearer|oauth|access)\s+token[\s\S]{0,40}(?:is\s+)?(?:invalid|expired|revoked))/i;
 const URL_RE = /(https?:\/\/[^\s'"`<>()[\]{};,!?]+[^\s'"`<>()[\]{};,!.?:]+)/gi;
 
 const CLAUDE_TRANSIENT_UPSTREAM_RE =
