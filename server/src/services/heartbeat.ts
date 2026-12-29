@@ -2805,6 +2805,7 @@ export function heartbeatService(
           effectiveExecutionWorkspaceMode,
           requestedExecutionWorkspaceMode,
           useIsolatedTaskDirectory,
+          perTaskWorkspaceIsolation: experimentalInstanceSettings.enablePerTaskWorkspaces,
           nativeChatWorkspaceScope,
           projectExecutionWorkspacePolicy,
           issueExecutionWorkspaceSettings,

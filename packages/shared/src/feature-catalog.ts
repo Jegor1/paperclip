@@ -90,6 +90,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enablePerTaskWorkspaces: {
+    title: "Per-Task Workspaces",
+    description:
+      "Give every task its own workspace directory instead of the shared agent or project checkout, so two tasks of one agent can run in parallel without sharing files or branches. Requires Isolated Workspaces. Closing a task removes its directory, or keeps and flags it when it holds unsaved work.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableStreamlinedLeftNavigation: {
     title: "Streamlined Left Navigation",
     description: "Use the streamlined main sidebar navigation layout.",
