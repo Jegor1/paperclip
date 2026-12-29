@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { agents, environmentLeases, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, environmentLeases, executionWorkspaces, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { environmentService } from "../environments.js";
@@ -12,6 +12,7 @@ import { isGitWorkspaceExpirationEligible } from "../git-workspace-expiration.js
 import { instanceSettingsService } from "../instance-settings.js";
 import { cleanupExecutionWorkspaceArtifacts } from "../workspace-runtime.js";
 import { selectHeartbeatEnvironment } from "./environment-selection.js";
+import { assertNoExternalOverlapAndRunSlotFree } from "./run-slot-admission.js";
 import { prepareHeartbeatWorkspace, type HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import {
   database,
@@ -214,7 +215,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("one git worktree pe
     const second = await prepareHeartbeatWorkspace(db, value.input);
     await db.update(executionWorkspaces).set({ status: "archived" })
       .where(eq(executionWorkspaces.id, second.persistedExecutionWorkspace!.id));
-    await cleanup(value, first.persistedExecutionWorkspace!);
+    await expect(cleanup(value, first.persistedExecutionWorkspace!)).rejects.toMatchObject({ status: 409 });
     expect(await exists(first.executionWorkspace.cwd)).toBe(true);
     await finish(value);
     await cleanup(value, first.persistedExecutionWorkspace!);
@@ -244,4 +245,141 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("one git worktree pe
       expect(archive.archived).toBe(1);
       expect(await exists(cwd)).toBe(kept);
     }, 60_000);
+
+  async function namedAgent(companyId: string, name: string) {
+    const [agent] = await db.insert(agents).values({ companyId, name, status: "running", adapterType: "process",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 3 } } }).returning();
+    return agent;
+  }
+
+  it("gives agents whose names render alike separate worktrees", async () => {
+    const value = await setup();
+    const { input, issue } = value;
+    input.agent = await namedAgent(issue.companyId, "Merge & Deploy");
+    await newRun(input, input.agent.id, issue.id);
+    const owner = input.agent;
+    const first = await prepareHeartbeatWorkspace(db, input);
+    expect(first.executionWorkspace.branchName).toBe("agente/Merge-Deploy");
+
+    input.agent = await namedAgent(issue.companyId, "Merge Deploy");
+    await secondIssue(value);
+    const other = await prepareHeartbeatWorkspace(db, input);
+    expect(other.executionWorkspace.branchName).toBe(`agente/Merge-Deploy-${input.agent.id.slice(0, 8)}`);
+    expect(other.executionWorkspace.cwd).not.toBe(first.executionWorkspace.cwd);
+
+    input.agent = owner;
+    await newRun(input, owner.id, input.task.issueId!);
+    const again = await prepareHeartbeatWorkspace(db, input);
+    expect(again.executionWorkspace.cwd).toBe(first.executionWorkspace.cwd);
+  }, 60_000);
+
+  /** The agent commits `files`, then `merged` of them reach the base as one squashed commit. */
+  async function squashMerge(value: Fixture, files: string[], merged: string[]) {
+    const first = await prepareHeartbeatWorkspace(db, value.input);
+    const cwd = first.executionWorkspace.cwd;
+    for (const file of files) {
+      await writeFile(join(cwd, file), `${file}\n`);
+      await git(cwd, "add", file);
+      await git(cwd, "commit", "-m", `Add ${file}`);
+    }
+    for (const file of merged) {
+      await writeFile(join(value.source, file), `${file}\n`);
+      await git(value.source, "add", file);
+    }
+    await git(value.source, "commit", "-m", "Squashed pull request");
+    await git(value.source, "push", "origin", "main");
+    return { cwd, head: await git(cwd, "rev-parse", "HEAD"), base: await git(value.source, "rev-parse", "HEAD") };
+  }
+
+  it("starts the next task from the base after a squash merge", async () => {
+    const value = await setup();
+    const { cwd, base } = await squashMerge(value, ["one.txt", "two.txt"], ["one.txt", "two.txt"]);
+    await secondIssue(value);
+    await prepareHeartbeatWorkspace(db, value.input);
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(base);
+  }, 60_000);
+
+  it.each([["partly merged", ["one.txt"], false], ["dirty", ["one.txt", "two.txt"], true]] as const)(
+    "keeps a %s branch", async (_label, merged, dirty) => {
+      const value = await setup();
+      const { cwd, head } = await squashMerge(value, ["one.txt", "two.txt"], [...merged]);
+      if (dirty) await writeFile(join(cwd, "draft.txt"), "draft\n");
+      await secondIssue(value);
+      await prepareHeartbeatWorkspace(db, value.input);
+      expect(await git(cwd, "rev-parse", "HEAD")).toBe(head);
+    }, 60_000);
+
+  it.each([[PER_AGENT, true], ["task-{{issue.identifier}}", false]] as const)(
+    "with template %s admits one run per agent and project: %s", async (branchTemplate, serialised) => {
+      const value = await setup(branchTemplate);
+      const { input, issue } = value;
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3 } } })
+        .where(eq(agents.id, input.agent.id));
+      await db.update(projects).set({ executionWorkspacePolicy: { enabled: true,
+        workspaceStrategy: { type: "git_worktree", branchTemplate } } }).where(eq(projects.id, issue.projectId!));
+      const second = await secondIssue(value);
+      const [queued] = await db.insert(heartbeatRuns).values({ companyId: issue.companyId, agentId: input.agent.id,
+        issueId: second.id, scopeKind: "issue", status: "queued", runtimeMode: "legacy",
+        contextSnapshot: { issueId: second.id } }).returning();
+      // The fixture's first run is still running on the first task.
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.issueId, second.id));
+      await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, queued.id));
+      const admit = () => db.transaction(tx => assertNoExternalOverlapAndRunSlotFree(tx, queued));
+      if (serialised) await expect(admit()).rejects.toMatchObject({ name: "PerAgentWorktreeBusy" });
+      else await expect(admit()).resolves.toBeUndefined();
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.issueId, issue.id));
+      await expect(admit()).resolves.toBeUndefined();
+    }, 60_000);
+
+  async function liveNeighbour() {
+    const value = await setup("shared-branch");
+    const first = await prepareHeartbeatWorkspace(db, value.input);
+    const second = await secondIssue(value);
+    const other = await prepareHeartbeatWorkspace(db, value.input);
+    await finish(value);
+    await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() })
+      .where(eq(executionWorkspaces.id, other.persistedExecutionWorkspace!.id));
+    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, second.id));
+    const startRun = () => db.insert(heartbeatRuns).values({ companyId: second.companyId, agentId: value.input.agent.id,
+      issueId: second.id, scopeKind: "issue", status: "queued", runtimeMode: "legacy" }).then(() => undefined);
+    const status = () => db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, first.persistedExecutionWorkspace!.id)).then(rows => rows[0].status);
+    const endRuns = () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() });
+    return { cwd: first.executionWorkspace.cwd, startRun, status, endRuns };
+  }
+  const sweep = (options = {}) => executionWorkspaceService(db, { workspaceReaperCooldownDays: 0, ...options })
+    .sweepTerminalWorkspaces();
+
+  it("does not archive and forget a worktree with a queued run", async () => {
+    const { cwd, startRun, status, endRuns } = await liveNeighbour();
+    await startRun();
+    await sweep();
+    expect(await status()).toBe("active");
+    expect(await exists(cwd)).toBe(true);
+    await endRuns();
+    await sweep();
+    expect(await status()).toBe("archived");
+    expect(await exists(cwd)).toBe(false);
+  }, 60_000);
+
+  it("reopens the row when a run starts while the reaper is cleaning", async () => {
+    const { cwd, startRun, status, endRuns } = await liveNeighbour();
+    await sweep({ beforeTerminalWorkspaceCleanup: startRun });
+    expect(await status()).toBe("active");
+    expect(await exists(cwd)).toBe(true);
+    await endRuns();
+    await sweep();
+    expect(await exists(cwd)).toBe(false);
+  }, 60_000);
+
+  it("removes a directory two finished tasks shared", async () => {
+    const value = await setup("shared-branch");
+    const first = await prepareHeartbeatWorkspace(db, value.input);
+    await secondIssue(value);
+    await prepareHeartbeatWorkspace(db, value.input);
+    await finish(value);
+    await sweep();
+    await sweep();
+    expect(await exists(first.executionWorkspace.cwd)).toBe(false);
+  }, 60_000);
 });

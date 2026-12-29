@@ -1,5 +1,5 @@
 import { dedicatedAgentBaseEnvironment, dedicatedAgentLaunchEnabled, prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
-import { worktreeRetentionReason } from "./per-agent-worktree.js";
+import { isPerAgentBranchTemplate, readPerAgentWorktreeOwner, WORKTREE_IN_USE_CODE, worktreeRetentionReason } from "./per-agent-worktree.js";
 import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import { logger } from "../middleware/logger.js";
 import { formatCommandForDisplay } from "./workspace-command-display.js";
@@ -2678,7 +2678,34 @@ async function resolveAuthoritativeBaseRef(
 // files). This pulls an idle worktree forward to the freshest `origin/master`
 // after a long planning phase without ever destroying in-progress work. Only
 // remote-tracking bases are eligible; local-only bases keep warn-only drift.
+/**
+ * Different agent names can render to one branch ("Merge & Deploy", "Merge
+ * Deploy"). The repository records who took it first; a later agent gets its id
+ * appended, so two agents never share a tree.
+ */
+async function claimPerAgentBranch(repoRoot: string, branchName: string, agentId: string | null) {
+  if (!agentId) return branchName;
+  const key = `branch.${branchName}.paperclipagentid`;
+  const owner = await runGit(["config", "--local", "--get", key], repoRoot).catch(ifGitFails(() => ""));
+  if (owner.trim() === agentId) return branchName;
+  if (owner.trim()) return `${branchName.slice(0, 111)}-${agentId.slice(0, 8)}`;
+  await runGit(["config", "--local", key, agentId], repoRoot);
+  return branchName;
+}
+
+/** True when the base already holds every file the branch changed, as after a squash merge. */
+async function branchContentIsMerged(worktreePath: string, baseSha: string) {
+  const changed = async (from: string, to: string) =>
+    (await runGit(["diff", "--name-only", "--no-renames", "-z", from, to], worktreePath)).split("\0").filter(Boolean);
+  const forkPoint = (await runGit(["merge-base", baseSha, "HEAD"], worktreePath).catch(ifGitFails(() => ""))).trim();
+  if (!forkPoint) return false;
+  const differing = new Set(await changed("HEAD", baseSha));
+  return (await changed(forkPoint, "HEAD")).every((file) => !differing.has(file));
+}
+
 async function refreshUnstartedWorktreeToBase(input: {
+  /** A per-agent branch outlives its tasks and also restarts once its work is merged. */
+  perAgent?: boolean;
   repoRoot: string;
   worktreePath: string;
   branchName: string | null;
@@ -2703,7 +2730,10 @@ async function refreshUnstartedWorktreeToBase(input: {
     input.worktreePath,
   ).catch(ifGitFails(() => null));
   const commitsPastBase = commitsPastBaseRaw === null ? null : Number.parseInt(commitsPastBaseRaw, 10);
-  if (commitsPastBase === null || !Number.isFinite(commitsPastBase) || commitsPastBase > 0) {
+  if (commitsPastBase === null || !Number.isFinite(commitsPastBase)) {
+    return { refreshed: false, baseRefSha: null };
+  }
+  if (commitsPastBase > 0 && !(input.perAgent && await branchContentIsMerged(input.worktreePath, input.currentBaseRefSha))) {
     return { refreshed: false, baseRefSha: null };
   }
 
@@ -3587,6 +3617,7 @@ export async function realizeExecutionWorkspace(input: {
       repoRef: input.base.repoRef,
     });
     branchName = sanitizeBranchName(renderedBranch);
+    if (isPerAgentBranchTemplate(branchTemplate)) branchName = await claimPerAgentBranch(repoRoot, branchName, input.agent.id);
   }
   const configuredParentDir = asString(rawStrategy.worktreeParentDir, "");
   const worktreeParentDir = await permittedHostFolder(
@@ -3640,6 +3671,7 @@ export async function realizeExecutionWorkspace(input: {
           baseRef,
           currentBaseRefSha,
           recorder: input.recorder ?? null,
+          perAgent: isPerAgentBranchTemplate(rawStrategy.branchTemplate),
         })
       : { refreshed: false, baseRefSha: null };
     const baseDrift = await inspectExecutionWorkspaceBaseDrift({
@@ -4195,7 +4227,8 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
     const currentBaseRefSha = reuseBaseRef ? await resolveBaseRefSha(repoRoot, reuseBaseRef) : null;
     // An unstarted-worktree refresh can fast-forward the checked-out branch.
     // Never run it for an attached operator-owned ref.
-    const refresh = !savedCommit && realized.branchCreatedByRuntime && reuseBaseRef && currentBaseRefSha
+    const perAgent = readPerAgentWorktreeOwner(input.workspace.metadata) !== null;
+    const refresh = !savedCommit && (realized.branchCreatedByRuntime || perAgent) && reuseBaseRef && currentBaseRefSha
       ? await refreshUnstartedWorktreeToBase({
           repoRoot,
           worktreePath: reuseWorktreePath,
@@ -4203,6 +4236,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
           baseRef: reuseBaseRef,
           currentBaseRefSha,
           recorder: input.recorder ?? null,
+          perAgent,
         })
       : { refreshed: false, baseRefSha: null };
     const baseDrift = await inspectExecutionWorkspaceBaseDrift({
@@ -4518,6 +4552,10 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   // A worktree that an agent keeps, or that someone else uses, stays as it is:
   // no cleanup command, no removal, no branch deletion.
   const retention = await worktreeRetentionReason(input.db, input.workspace);
+  // Nobody else would come back for this directory, so the cleanup is not done.
+  if (retention === "active_run") {
+    throw conflict("Workspace still has active execution", { code: WORKTREE_IN_USE_CODE });
+  }
   if (retention) {
     return {
       cleanedPath: workspacePath,

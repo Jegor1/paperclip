@@ -1,6 +1,8 @@
 import path from "node:path";
-import { executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { agents, executionWorkspaces, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
+import { and, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
+import { HttpError } from "../errors.js";
 
 /** Workspace metadata of a worktree that belongs to an agent and outlives its tasks. */
 export const PER_AGENT_WORKTREE_METADATA_KEY = "perAgentWorktree";
@@ -42,10 +44,12 @@ export async function worktreeRetentionReason(
     eq(executionWorkspaces.companyId, workspace.companyId),
     or(inArray(executionWorkspaces.cwd, paths), inArray(executionWorkspaces.providerRef, paths)),
   );
+  // An open row is a reaper candidate of its own: it takes over the directory.
   const [shared] = await db
     .select({ id: executionWorkspaces.id })
     .from(executionWorkspaces)
-    .where(and(samePath, ne(executionWorkspaces.id, workspace.id), ne(executionWorkspaces.status, "archived")))
+    .where(and(samePath, ne(executionWorkspaces.id, workspace.id),
+      notInArray(executionWorkspaces.status, ["archived", "cleanup_failed"])))
     .limit(1);
   if (shared) return "shared_worktree";
   // Archived rows of this path can still have tasks bound to them.
@@ -64,4 +68,58 @@ export async function worktreeRetentionReason(
     .where(and(samePath, inArray(heartbeatRuns.status, ["queued", "running"])))
     .limit(1);
   return live ? "active_run" : null;
+}
+
+export const WORKTREE_IN_USE_CODE = "worktree_in_use";
+
+export class PerAgentWorktreeBusy extends HttpError {
+  constructor(readonly runId: string) {
+    super(409, "Another run of this agent is working in its worktree of this project.");
+    this.name = "PerAgentWorktreeBusy";
+  }
+}
+
+/**
+ * An agent has one worktree per project, so it runs one task of that project at
+ * a time. Call inside the claim transaction, under the agent's admission lock.
+ */
+export async function assertPerAgentWorktreeFree(
+  tx: Pick<Db, "select">,
+  run: { id: string; companyId: string; agentId: string; contextSnapshot: unknown },
+  replacedRunIds: string[],
+): Promise<void> {
+  const context = (run.contextSnapshot ?? {}) as { issueId?: unknown };
+  if (typeof context.issueId !== "string" || !isUuidLike(context.issueId)) return;
+  const [task] = await tx
+    .select({
+      projectId: issues.projectId,
+      settings: issues.executionWorkspaceSettings,
+      policy: projects.executionWorkspacePolicy,
+      adapterConfig: agents.adapterConfig,
+    })
+    .from(issues)
+    .innerJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, issues.companyId)))
+    .innerJoin(agents, and(eq(agents.id, run.agentId), eq(agents.companyId, issues.companyId)))
+    .where(and(eq(issues.id, context.issueId), eq(issues.companyId, run.companyId)));
+  if (!task?.projectId) return;
+  const template = [task.settings, task.policy, task.adapterConfig]
+    .map(source => (source as { workspaceStrategy?: { branchTemplate?: unknown } } | null)?.workspaceStrategy?.branchTemplate)
+    .find(value => typeof value === "string");
+  if (!isPerAgentBranchTemplate(template)) return;
+  const [running] = await tx
+    .select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .innerJoin(issues, and(
+      eq(issues.companyId, heartbeatRuns.companyId),
+      sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.issueId}::text)`,
+    ))
+    .where(and(
+      eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.status, "running"),
+      notInArray(heartbeatRuns.id, replacedRunIds),
+      eq(issues.projectId, task.projectId),
+    ))
+    .limit(1);
+  if (running) throw new PerAgentWorktreeBusy(running.id);
 }

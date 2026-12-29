@@ -217,7 +217,8 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, assertNoExternalOverlapAndRunSlotFree } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, buildReplacedRunIds } from "./run-slot-admission.js";
+import { assertPerAgentWorktreeFree, PerAgentWorktreeBusy } from "../per-agent-worktree.js";
 import {
   allowsIssueBlockerCancelledWake,
   ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
@@ -2795,6 +2796,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (slots) slots.full = true;
                 return { kind: "stale" as const, run: null };
               }
+              // Only this task waits; the agent's other projects stay claimable.
+              if (error instanceof PerAgentWorktreeBusy)
+                return { kind: "stale" as const, run: null, deferReason: "per_agent_worktree_busy" };
               throw error;
             })
         : null;
@@ -2993,6 +2997,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (error instanceof StaleClaimRollback || error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
             if (slots) slots.full = true;
+            return null;
+          }
+          if (error instanceof PerAgentWorktreeBusy) {
+            claimDeferReason = "per_agent_worktree_busy";
             return null;
           }
           throw error;
@@ -3941,6 +3949,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   ) {
     if (slotLimit === undefined) return assertNoExternalOverlapAndRunSlotFree(tx, run);
     await assertNoExternalOverlap(tx, run.companyId, run.agentId);
+    await assertPerAgentWorktreeFree(tx as unknown as Db, run, buildReplacedRunIds(run));
     const [row] = await (tx as unknown as Db)
       .select({ count: sql<number>`count(*)::int` })
       .from(heartbeatRuns)

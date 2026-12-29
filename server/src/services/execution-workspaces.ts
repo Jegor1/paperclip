@@ -19,7 +19,7 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAcces
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
-import { worktreeRetentionReason } from "./per-agent-worktree.js";
+import { WORKTREE_IN_USE_CODE, worktreeRetentionReason } from "./per-agent-worktree.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
   mayBeIsolatedTaskDirectoryWorkspace, readTaskDirectoryRetention, restoreIsolatedTaskDirectory, supersedeTaskDirectoryRestorePoint,
@@ -108,7 +108,7 @@ import type {
   IssueRecoveryAction,
 } from "@paperclipai/shared";
 import { deriveProjectUrlKey, WORKSPACE_OVERVIEW_LINKED_ISSUE_LIMIT } from "@paperclipai/shared";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {
   applyIssueExecutionPolicyTransition,
@@ -4767,6 +4767,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
           continue;
         }
+        // A run in this directory, from another task, keeps the row open so that
+        // a later sweep comes back for it.
+        if (await worktreeRetentionReason(db, workspace) === "active_run") {
+          result.skippedActiveRun += 1;
+          terminalWorkspaceDeadlines.delete(workspace.id);
+          continue;
+        }
         const closedAt = now();
         // Raise the lifecycle generation on archive. The cleanup below captures
         // this generation and re-checks it before it deletes the worktree, so a
@@ -4895,6 +4902,24 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           else if (!cleanup.cleaned) result.cleanupFailed += 1;
           else { result.archived += 1; await settleTerminalWorkspaceRetry(archived); }
         } catch (error) {
+          if (error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === WORKTREE_IN_USE_CODE) {
+            // The run started during the cleanup. No sweep revisits a closed
+            // local worktree row, so open it again.
+            await fenceLifecycleGenerationWrite({
+              workspaceId: archived.id,
+              expectedGeneration: capturedGeneration,
+              sweepOwned: true,
+              isWriteTarget: (fresh) => fresh.status === "archived",
+              onSkip: () => undefined,
+              write: async ({ tx }) => {
+                await tx.update(executionWorkspaces)
+                  .set({ status: workspace.status, closedAt: null, cleanupReason: null, updatedAt: now() })
+                  .where(eq(executionWorkspaces.id, archived.id));
+              },
+            });
+            result.skippedActiveRun += 1;
+            continue;
+          }
           result.cleanupFailed += 1;
           if (archived.providerType === "plugin" || remoteWorkspace) await backOffTerminalWorkspace(archived, terminalWorkspaceFailure(error));
           const failure = error instanceof Error ? error.message : String(error);

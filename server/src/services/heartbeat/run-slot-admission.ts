@@ -8,6 +8,7 @@ import {
   type ExternalAdmissionTransaction,
 } from "../../modules/external-agents/index.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
+import { assertPerAgentWorktreeFree } from "../per-agent-worktree.js";
 
 export class AgentRunSlotsFull extends Error {
   constructor(readonly agentId: string, readonly running: number, readonly limit: number) {
@@ -18,7 +19,7 @@ export class AgentRunSlotsFull extends Error {
 
 type ClaimingRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "retryOfRunId" | "contextSnapshot">;
 
-function buildReplacedRunIds(run: ClaimingRun): string[] {
+export function buildReplacedRunIds(run: ClaimingRun): string[] {
   const previousRunId = (run.contextSnapshot as Record<string, unknown> | null)?.previousRunId;
   return [run.id, run.retryOfRunId, typeof previousRunId === "string" ? previousRunId : null]
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
@@ -88,6 +89,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
     dotBindingId: row.dotBindingId ?? null,
     hasClaimed: Boolean(row.hasClaimed),
   });
+  await assertPerAgentWorktreeFree(tx, run, buildReplacedRunIds(run));
   if (row.agentLimit == null) return;
   const count = Number(row.runningCount ?? 0);
   const limit = Number(row.agentLimit);
