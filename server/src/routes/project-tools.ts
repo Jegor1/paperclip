@@ -9,6 +9,7 @@ import { clipcityLawRole, clipcityLawSearch, seedClipcityLegalCorpus } from "../
 import { createClipcityLegalEmbedder } from "../services/clipcity-law-embedding.js";
 import { lawSearchToolDefinitions, runLawSearchTool } from "../services/clipcity-law-mcp.js";
 import { settleClipcityLawSearch } from "../services/clipcity-law-payment.js";
+import { clipcityLawRequester } from "../services/clipcity-law-requester.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
 export function projectToolRoutes(db: Db, options: { embedLegal?: (text: string) => Promise<number[]> } = {}) {
@@ -30,10 +31,11 @@ export function projectToolRoutes(db: Db, options: { embedLegal?: (text: string)
     try {
       if (!definitions.some(tool => tool.name === params?.name)) throw forbidden("Tool is unavailable in this mode");
       if (params.name === "law_search") {
-        await projectToolContext(db, req.actor, true, "Law search");
+        const authorized = await projectToolContext(db, req.actor, true, "Law search");
+        const requesterAgentId = await clipcityLawRequester(db, authorized.run.companyId, authorized.issue, authorized.run.agentId);
         const result = await runLawSearchTool({
           role, companyId: context.run.companyId, agentId: context.run.agentId,
-          requesterAgentId: context.issue.createdByAgentId,
+          requesterAgentId,
           args: params.arguments ?? {},
           seed: (companyId) => seedClipcityLegalCorpus(db, companyId, embedLegal),
           search: searchLaw,

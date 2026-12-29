@@ -3,9 +3,10 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, applyPendingMigrations, clipcityCityRules, clipcityFines, clipcityLaws, clipcityPatrols,
-  clipcityPrecedents, companies, createDb, type Db,
+  clipcityPrecedents, companies, createDb, issues, type Db,
 } from "@paperclipai/db";
 import { clipcityLawSearch, seedClipcityLegalCorpus } from "./clipcity-law-repository.js";
+import { clipcityLawRequester } from "./clipcity-law-requester.js";
 
 const url = process.env.CLIPCITY_TEST_PGVECTOR_URL;
 const vector = () => [1, ...Array<number>(1535).fill(0)];
@@ -75,5 +76,19 @@ const vector = () => [1, ...Array<number>(1535).fill(0)];
     embed.mockClear();
     await expect(clipcityLawSearch(db, embed)({ companyId, agentId: engineerId, query: "fine" })).rejects.toThrow(/lawyer/i);
     expect(embed).not.toHaveBeenCalled();
+  });
+
+  it("uses the assigned parent task as payer for human-created and third-party-created lawyer tasks", async () => {
+    const [parent] = await db.insert(issues).values({ companyId, title: "Request legal advice", assigneeAgentId: engineerId }).returning();
+    const [coordinator] = await db.insert(agents).values({ companyId, name: "Coordinator", role: "manager" }).returning({ id: agents.id });
+    const children = await db.insert(issues).values([
+      { companyId, title: "Human-created lawyer task", parentId: parent!.id, assigneeAgentId: lawyerId, createdByUserId: "human" },
+      { companyId, title: "Third-party-created lawyer task", parentId: parent!.id, assigneeAgentId: lawyerId, createdByAgentId: coordinator!.id },
+    ]).returning();
+    for (const child of children) {
+      await expect(clipcityLawRequester(db, companyId, child, lawyerId)).resolves.toBe(engineerId);
+    }
+    const [unlinked] = await db.insert(issues).values({ companyId, title: "Unlinked lawyer task", assigneeAgentId: lawyerId, createdByAgentId: engineerId }).returning();
+    await expect(clipcityLawRequester(db, companyId, unlinked!, lawyerId)).rejects.toThrow(/verified task assignment/);
   });
 });
