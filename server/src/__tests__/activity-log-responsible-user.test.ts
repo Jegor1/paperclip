@@ -244,3 +244,74 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     expect(row?.responsibleUserId).toBe("key-user");
   });
 });
+
+describeEmbeddedPostgres("verification approval plugin event", () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-verification-plugin-event-");
+    db = createDb(tempDb.connectionString);
+  }, 20_000);
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  it("publishes the canonical issue identifier only for an approval in its company", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(companies).values([
+      { id: companyId, name: "Approval company", issuePrefix: "APP" },
+      { id: otherCompanyId, name: "Other company", issuePrefix: "OTH" },
+    ]);
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Verification change",
+      identifier: "APP-42",
+    });
+
+    const publications: ActivityPublication[] = [];
+    const approval = await logActivity(db, activityInput({
+      companyId,
+      actorType: "user",
+      actorId: "approver",
+      entityId: issueId,
+      action: "issue.verification_change_approved",
+      details: { approvalId: "approval-1", issueIdentifier: "OTH-99", richiedente: { agentId } },
+    }), publications);
+    expect(publications[0]?.pluginEvent).toMatchObject({
+      eventType: "activity.logged",
+      companyId,
+      entityId: issueId,
+      payload: {
+        action: "issue.verification_change_approved",
+        activityId: approval?.id,
+        entityId: issueId,
+        issueIdentifier: "APP-42",
+        details: { approvalId: "approval-1", issueIdentifier: "APP-42" },
+      },
+    });
+
+    await logActivity(db, activityInput({
+      companyId,
+      actorType: "user",
+      actorId: "approver",
+      entityId: issueId,
+      action: "issue.verification_change_rejected",
+    }), publications);
+    expect(publications[1]?.pluginEvent).toBeNull();
+
+    await logActivity(db, activityInput({
+      companyId: otherCompanyId,
+      actorType: "user",
+      actorId: "approver",
+      entityId: issueId,
+      action: "issue.verification_change_approved",
+      details: { issueIdentifier: "APP-42" },
+    }), publications);
+    expect(publications[2]?.pluginEvent).toBeNull();
+  });
+});
