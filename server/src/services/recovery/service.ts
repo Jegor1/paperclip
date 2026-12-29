@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { routeBoardRecoveryActionsToAgents } from "./board-recovery-routing.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -5087,6 +5088,8 @@ export function recoveryService(
       // longer schedules another agent-owned wake for them.
       result.skipped += 1;
     }
+    // AGE-12946: la proprietà board con un agente invocabile sul task passa all'agente.
+    await routeBoardRecoveryActionsToAgents(db, { companyId: opts?.companyId });
     const deadlines = await sweepDeliberateWaitDeadlines(db, deliberateWaitDeadlineOptions(opts?.companyId));
     result.escalated += deadlines.escalated;
     result.resolved += deadlines.covered + deadlines.resolved;

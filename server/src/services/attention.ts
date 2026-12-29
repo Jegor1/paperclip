@@ -107,6 +107,7 @@ import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interac
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { boardApprovalQueueCondition } from "../lib/board-approval-queue.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
+import { recoveryActionShouldLeaveBoard, terminalBlockerStaysWithBoard } from "./attention-agent-routing.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import {
   decisionRetentionService,
@@ -1906,10 +1907,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }
         }
 
+        // AGE-12946: a board-owned recovery whose task has an invokable agent
+        // path is not the board's card; the recovery sweep hands it to the agent.
+        const routingAgentRows = recoveryRows.some((row) => row.ownerType === "board")
+          ? companyAgentMap.size > 0 ? [...companyAgentMap.values()] : await loadCompanyAgents(readDb, companyId)
+          : [];
         for (const recovery of recoveryRows) {
           const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
           const sourceIssue = getExecutionIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
+          if (recoveryActionShouldLeaveBoard(recovery, sourceIssue, Boolean(sourceIssue.assigneeAgentId
+            && evaluateAgentInvokability(routingAgentRows.find((row) => row.id === sourceIssue.assigneeAgentId), routingAgentRows).invokable))) continue;
           // A board-owned recovery is an escalation. Assignment of the source
           // issue alone does not wake its agent or transfer recovery ownership.
           const isProviderLimit = recovery.cause === "native_provider_usage_limit";
@@ -2096,10 +2104,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const hasInvokableOwner = (agentId: string | null) => Boolean(agentId
           && evaluateAgentInvokability(terminalAgentRows.find((row) => row.id === agentId), terminalAgentRows).invokable);
         const boardTerminalCandidates = [...terminalCandidates].filter(([, candidate]) =>
-          candidate.terminalSummary.reviewPolicy === "human_only"
-          || Boolean(candidate.terminalSummary.assigneeUserId)
-          || !["todo", "in_progress"].includes(candidate.terminalSummary.status)
-          || !hasInvokableOwner(candidate.terminalSummary.assigneeAgentId));
+          terminalBlockerStaysWithBoard(candidate.terminalSummary, hasInvokableOwner(candidate.terminalSummary.assigneeAgentId)));
 
         for (const [terminalIssueId, candidate] of boardTerminalCandidates) {
           const dedupKey = `blocker:${terminalIssueId}`;
