@@ -15,6 +15,7 @@ import { conflict, HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeVerificaText, parseVerifica, replaceVerificaSection } from "./issue-verification.js";
 import { createSocketVerificaWriter } from "./verifica-socket.js";
+import { currentVerificaActorToken } from "./verifica-actor-context.js";
 
 export type StoredVerifica = {
   testo: string;
@@ -136,7 +137,7 @@ export type VerificaWriter = {
    * Prima scrittura (alla creazione, o su un task che non ce l'ha). Se la riga c'è già (task che ha la sua Verifica,
    * o riga rimasta da un tentativo il cui commit non è riuscito) non la tocca e dice se il testo è lo stesso.
    */
-  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
+  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null; actorToken?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
   /** Modifica approvata da un vendor diverso (o da Jegor). */
   updateApproved(input: { issueId: string; testo: string; approvalId: string }): Promise<void>;
 };
@@ -176,9 +177,14 @@ export async function writeFirstVerifica(input: {
   }
   let esito: "scritta" | "uguale" | "diversa";
   try {
-    esito = await writer.insert(input);
+    esito = await writer.insert({ ...input, actorToken: currentVerificaActorToken() });
   } catch (error) {
     logger.error({ err: error, issueId: input.issueId }, "Verifica non scritta da crea-task");
+    const status = (error as { status?: unknown }).status;
+    if (status === 401 || status === 403 || status === 429) {
+      throw new HttpError(status, "Il demone crea-task ha rifiutato la scrittura della Verifica: " + String((error as { code?: unknown }).code ?? "rifiutata") + ". Task non salvato.",
+        { code: "verifica_scrittura_rifiutata" });
+    }
     throw new HttpError(503, "La Verifica non è stata scritta con la connessione di crea-task: task non salvato. Riprova.",
       { code: "verifica_scrittura_fallita" });
   }

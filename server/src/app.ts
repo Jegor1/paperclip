@@ -1,4 +1,5 @@
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
+import { verificaActorContextMiddleware } from "./services/verifica-actor-context.js";
 import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
@@ -652,6 +653,7 @@ export async function createApp(
       ? serverTelemetry.resolveTelemetryRequestContextMiddleware()
       : null;
   if (telemetryRequestContext) app.use(telemetryRequestContext);
+  app.use(verificaActorContextMiddleware());
   const privateHostnameGateEnabled = shouldEnablePrivateHostnameGuard({
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,

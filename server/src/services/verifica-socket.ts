@@ -1,5 +1,6 @@
 import { createServer, request, type Server } from "node:http";
 import type { VerificaWriter } from "./verifica-store.js";
+import { VerificaDaemonError } from "./verifica-daemon.js";
 
 const MAX_BODY_BYTES = 1_048_576;
 const REQUEST_TIMEOUT_MS = 5_000;
@@ -53,14 +54,17 @@ export function createVerificaSocketServer(writer: VerificaWriter): Server {
       catch { sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
       if (req.url === "/v1/insert") {
         if (!isInsertInput(body)) { sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
-        sendJson(res, 200, { result: await writer.insert(body) });
+        const auth = /^bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "");
+        sendJson(res, 200, { result: await writer.insert({ ...body, actorToken: auth?.[1] ?? null }) });
       } else {
         if (!isUpdateInput(body)) { sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
         await writer.updateApproved(body);
         sendJson(res, 200, { result: "aggiornata" });
       }
-    } catch {
-      if (!res.headersSent) sendJson(res, 503, { error: "scrittura_fallita" });
+    } catch (error) {
+      if (res.headersSent) return;
+      if (error instanceof VerificaDaemonError) sendJson(res, error.status, { error: error.code });
+      else sendJson(res, 503, { error: "scrittura_fallita" });
     }
   });
   server.requestTimeout = REQUEST_TIMEOUT_MS;
@@ -68,11 +72,12 @@ export function createVerificaSocketServer(writer: VerificaWriter): Server {
   return server;
 }
 
-function callSocket(socketPath: string, path: string, body: InsertInput | UpdateInput): Promise<unknown> {
+function callSocket(socketPath: string, path: string, body: InsertInput | UpdateInput, token?: string | null): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const data = Buffer.from(JSON.stringify(body));
+    const { actorToken: _omit, ...wire } = body as InsertInput;
+    const data = Buffer.from(JSON.stringify(wire));
     const req = request({ socketPath, path, method: "POST",
-      headers: { "content-type": "application/json", "content-length": data.length } }, (res) => {
+      headers: { "content-type": "application/json", "content-length": data.length, ...(token ? { authorization: `Bearer ${token}` } : {}) } }, (res) => {
       let bytes = 0;
       const chunks: Buffer[] = [];
       res.on("data", (chunk: Buffer) => {
@@ -81,7 +86,12 @@ function callSocket(socketPath: string, path: string, body: InsertInput | Update
         chunks.push(chunk);
       });
       res.on("end", () => {
-        if (res.statusCode !== 200) { reject(new Error(`Demone crea-task: HTTP ${res.statusCode ?? 0}`)); return; }
+        if (res.statusCode !== 200) {
+          let code = "";
+          try { code = String((JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: unknown }).error ?? ""); } catch { /* corpo non JSON */ }
+          reject(Object.assign(new Error(`Demone crea-task: HTTP ${res.statusCode ?? 0}`), { status: res.statusCode ?? 0, code }));
+          return;
+        }
         try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
         catch { reject(new Error("Risposta del demone non valida")); }
       });
@@ -97,7 +107,7 @@ function callSocket(socketPath: string, path: string, body: InsertInput | Update
 export function createSocketVerificaWriter(socketPath: string): VerificaWriter {
   return {
     async insert(input) {
-      const response = await callSocket(socketPath, "/v1/insert", input) as { result?: unknown };
+      const response = await callSocket(socketPath, "/v1/insert", input, input.actorToken) as { result?: unknown };
       if (response?.result !== "scritta" && response?.result !== "uguale" && response?.result !== "diversa") {
         throw new Error("Risposta insert del demone non valida");
       }

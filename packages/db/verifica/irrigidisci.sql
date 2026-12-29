@@ -32,6 +32,11 @@ BEGIN
 END
 $$;
 
+-- AGE-13208: attore validato dal demone e un'approvazione per riga (stesso DDL della migrazione 0601, idempotente).
+ALTER TABLE verifica.issue_verifiche ADD COLUMN IF NOT EXISTS scritta_attore_id uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS issue_verifiche_approvazione_uidx ON verifica.issue_verifiche (approvazione_id) WHERE approvazione_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS issue_verifiche_attore_idx ON verifica.issue_verifiche (scritta_attore_id, scritta_il);
+
 -- Anche un ruolo preesistente deve rispettare il confine. Non si azzera la password:
 -- la rotazione avviene separatamente con password-crea-task.sh.
 ALTER ROLE paperclip_verifica_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
