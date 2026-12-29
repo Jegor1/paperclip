@@ -1,6 +1,6 @@
-import { and, cosineDistance, desc, eq, isNotNull, lt, lte, ne, notExists, sql } from "drizzle-orm";
+import { and, cosineDistance, desc, eq, inArray, isNotNull, lt, lte, ne, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agents, clipcityCityRules, clipcityLaws, clipcityPrecedents, type Db } from "@paperclipai/db";
+import { agents, clipcityCityRules, clipcityFines, clipcityLaws, clipcityPrecedents, type Db } from "@paperclipai/db";
 import { INITIAL_CITY_RULES, INITIAL_LAWS, createLawSearch } from "./clipcity-law.js";
 
 export const LEGAL_EMBEDDING_DIMENSIONS = 1536;
@@ -51,7 +51,9 @@ export function clipcityLawSearch(db: Db, embed: (text: string) => Promise<numbe
       const score = sql<number>`1 - (${cosineDistance(clipcityPrecedents.embedding, vector)})`;
       return db.select({ id: clipcityPrecedents.id, summaryEn: clipcityPrecedents.summaryEn, score })
         .from(clipcityPrecedents)
-        .where(and(eq(clipcityPrecedents.companyId, companyId), isNotNull(clipcityPrecedents.embedding), lte(clipcityPrecedents.finalAt, new Date())))
+        .innerJoin(clipcityFines, and(eq(clipcityFines.id, clipcityPrecedents.fineId), eq(clipcityFines.companyId, clipcityPrecedents.companyId)))
+        .where(and(eq(clipcityPrecedents.companyId, companyId), isNotNull(clipcityPrecedents.embedding), lte(clipcityPrecedents.finalAt, new Date()),
+          isNotNull(clipcityFines.verdictAt), inArray(clipcityFines.status, ["confirmed", "cancelled_good_faith", "unfounded", "pardoned"])))
         .orderBy(desc(score)).limit(limit);
     },
   });

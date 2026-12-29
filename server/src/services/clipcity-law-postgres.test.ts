@@ -56,8 +56,18 @@ const vector = () => [1, ...Array<number>(1535).fill(0)];
     const [fine] = await db.insert(clipcityFines).values({ companyId, patrolId: patrol!.id, defendantAgentId: engineerId, defendantProvider: "openai", officerProvider: "anthropic", articleId: "LAW-003", evidenceJson: {}, severity: "light", amountCoins: 10, status: "confirmed", verdictAt: new Date() }).returning({ id: clipcityFines.id });
     const [precedent] = await db.insert(clipcityPrecedents).values({ companyId, fineId: fine!.id, summaryEn: "Final judgment on a rent fine", embedding: vector(), finalAt: new Date() }).returning({ id: clipcityPrecedents.id });
     await db.insert(clipcityPrecedents).values({ companyId, fineId: fine!.id, summaryEn: "Future judgment", embedding: vector(), finalAt: new Date("2099-01-01T00:00:00Z") });
+    const [pending] = await db.insert(clipcityFines).values({ companyId, patrolId: patrol!.id, defendantAgentId: engineerId, defendantProvider: "openai", officerProvider: "anthropic", articleId: "LAW-003", evidenceJson: {}, severity: "light", amountCoins: 10 }).returning({ id: clipcityFines.id });
+    await expect(db.insert(clipcityPrecedents).values({ companyId, fineId: pending!.id, summaryEn: "Premature precedent", embedding: vector(), finalAt: new Date() }))
+      .rejects.toThrow(/final fine decision/);
+    await expect(db.update(clipcityPrecedents).set({ summaryEn: "Rewritten judgment" }).where(eq(clipcityPrecedents.id, precedent!.id)))
+      .rejects.toThrow(/immutable/);
+    await expect(db.delete(clipcityPrecedents).where(eq(clipcityPrecedents.id, precedent!.id)))
+      .rejects.toThrow(/immutable/);
     const result = await clipcityLawSearch(db, embed)({ companyId, agentId: lawyerId, query: "rent fine" });
     expect(result.precedents.map((row) => row.id)).toEqual([precedent!.id]);
+    await db.update(clipcityFines).set({ status: "awaiting_judge", verdictAt: null }).where(eq(clipcityFines.id, fine!.id));
+    const reopened = await clipcityLawSearch(db, embed)({ companyId, agentId: lawyerId, query: "rent fine" });
+    expect(reopened.precedents).toEqual([]);
     await expect(clipcityLawSearch(db, embed)({ companyId: otherCompanyId, agentId: lawyerId, query: "rent fine" })).rejects.toThrow(/lawyer/i);
   });
 
