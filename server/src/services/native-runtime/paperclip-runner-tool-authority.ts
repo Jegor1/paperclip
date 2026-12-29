@@ -103,6 +103,7 @@ import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { rehydratePinnedSkillAssets, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { callClipcityAgentTool, clipcityAgentToolDefinitions } from "../clipcity-agent-tools.js";
+import { isClipcityIssue } from "../clipcity-project.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../connection-tool-definitions.js";
 import { connectionsSearchInputSchema, connectionRequestInputSchema, CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
@@ -368,6 +369,8 @@ type Binding = {
   runAttachReservedBytes?: number;
   apiToolsEnabled?: boolean;
   workMode?: "standard" | "planning" | "ask" | "skill_test";
+  /** Il task del run sta in un progetto ClipCity: solo allora si offrono gli strumenti della città. */
+  clipcityProject?: boolean;
   /** Instance `enableResponsibilities`, pinned when the turn opens; the routes still enforce it. */
   responsibilitiesEnabled?: boolean;
   /** Instance `enableInstallableRoutines`, pinned when the turn opens; execution and routes also enforce it. */
@@ -769,7 +772,7 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
-    if (workMode === "standard" && !this.binding.firstPartyOnly) definitions.push(...clipcityAgentToolDefinitions());
+    if (this.binding.clipcityProject && workMode === "standard" && !this.binding.firstPartyOnly) definitions.push(...clipcityAgentToolDefinitions());
     // Budget API guidance before selecting optional connector tools.
     const scriptDefinition = this.binding.codeModeEnabled === true
       ? scriptDefinitionWithTools(definitions, false)
@@ -1035,6 +1038,8 @@ export class PaperclipRunnerToolAuthority {
       const current = await this.#boundContext();
       if (current.issue.workMode !== "standard" || this.binding.firstPartyOnly)
         throw forbidden("City economy tools require a standard agent run");
+      if (!(await isClipcityIssue(this.db, this.binding.companyId, this.binding.issueId)))
+        throw forbidden("City economy tools require a run on a ClipCity project task");
       await this.binding.assertBridgeAuthority?.();
       return callClipcityAgentTool({ db: this.db, companyId: this.binding.companyId, agentId: this.binding.agentId },
         cityTool.name, call.arguments, `${this.binding.runId}:${call.callId}`);

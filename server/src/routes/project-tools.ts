@@ -4,6 +4,7 @@ import { companies, type Db } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
 import { callClipcityAgentTool, clipcityAgentToolDefinitions } from "../services/clipcity-agent-tools.js";
+import { isClipcityProject } from "../services/clipcity-project.js";
 import { assertCompanyAccess } from "./authz.js";
 import { badRequest, forbidden } from "../errors.js";
 import { mcpStructuredContent } from "./mcp-structured-content.js";
@@ -28,9 +29,11 @@ export function projectToolRoutes(db: Db, options: { embedLegal?: (text: string)
     const send = (result: unknown) => res.json({ jsonrpc: "2.0", id, result });
     if (method === "initialize") return send({ protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "paperclip-project-tools", version: "1" } });
     if (method === "notifications/initialized") return res.status(202).end();
-    const role = await clipcityLawRole(db, context.run.companyId, context.run.agentId);
+    // Economia e ricerca legale esistono solo per i run su un progetto ClipCity.
+    const inCity = await isClipcityProject(db, context.run.companyId, context.issue.projectId);
+    const role = inCity ? await clipcityLawRole(db, context.run.companyId, context.run.agentId) : null;
     const definitions = [...projectToolDefinitions(context.issue.workMode, true),
-      ...(context.issue.workMode === "standard" ? cityTools : []), ...lawSearchToolDefinitions(role)];
+      ...(inCity && context.issue.workMode === "standard" ? cityTools : []), ...lawSearchToolDefinitions(role)];
     if (method === "tools/list") return send({ tools: definitions });
     if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {

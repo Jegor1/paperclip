@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Request } from "express";
 import {
   JEGOR_OUTSIDE_WORLD_CODE,
@@ -23,6 +23,19 @@ function code(fn: () => void) {
 }
 
 describe("Jegor outside the world (T044, FR-033)", () => {
+  beforeAll(() => { process.env.CLIPCITY_JEGOR_USER_IDS = "u1"; });
+  afterAll(() => { delete process.env.CLIPCITY_JEGOR_USER_IDS; });
+
+  it("without CLIPCITY_JEGOR_USER_IDS the guard is off for everyone", () => {
+    delete process.env.CLIPCITY_JEGOR_USER_IDS;
+    try {
+      expect(code(() => assertAgentAssignmentToUserAllowed(agent, { assigneeUserId: "u1", description: "" }))).toBeNull();
+      expect(code(() => assertAgentMentionAllowed(agent, { commentBody: mention, issueDescription: "" }))).toBeNull();
+    } finally {
+      process.env.CLIPCITY_JEGOR_USER_IDS = "u1";
+    }
+  });
+
   it.each(["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"])("accepts the reserved matter %s", (matter) => {
     const description = `Materia riservata: ${matter}\nCosa cambia per te...`;
     expect(reservedMatterOf(description)).toBe(Number(matter.slice(1)));
@@ -64,7 +77,7 @@ describe("Jegor outside the world (T044, FR-033)", () => {
       expect(code(() => assertAgentMentionAllowed(agent, { commentBody: "[@X](user://other)", issueDescription: "" }))).toBeNull();
       expect(code(() => assertAgentMentionAllowed(agent, { commentBody: "[@J](user://jegor-id)", issueDescription: "" }))).toBe(JEGOR_OUTSIDE_WORLD_CODE);
     } finally {
-      delete process.env.CLIPCITY_JEGOR_USER_IDS;
+      process.env.CLIPCITY_JEGOR_USER_IDS = "u1";
     }
   });
 });

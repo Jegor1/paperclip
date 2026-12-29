@@ -401,6 +401,19 @@ describe("PaperclipRunnerToolAuthority", () => {
     await db.delete(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.thread_interaction_created")));
   });
 
+  it("offers the city economy tools only to runs on a ClipCity project task", async () => {
+    const city = ["statement", "shop_list", "shop_items", "owned_items", "buy"];
+    const plain = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const names = plain.definitions().map(tool => tool.name);
+    for (const name of city) expect(names).not.toContain(name);
+    const inCity = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, clipcityProject: true });
+    expect(inCity.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining(city));
+    expect(inCity.definitions()).toHaveLength(names.length + city.length);
+    // Il catalogo non basta: alla chiamata si ricontrolla il progetto del task.
+    await expect(inCity.execute({ tool: "statement", callId: randomUUID(), arguments: {} }))
+      .rejects.toMatchObject({ status: 403 });
+  });
+
   it("advertises only real bindings and reads the bound task", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId,
@@ -408,7 +421,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       issueId,
       runId,
     });
-    expect(authority.definitions()).toHaveLength(75);
+    expect(authority.definitions()).toHaveLength(70);
     expect(authority.definitions().map(tool => tool.name)).not.toContain("run_paperclip_script");
     await expect(
       authority.execute({
@@ -429,7 +442,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       runId,
       codeModeEnabled: true,
     });
-    expect(codeModeOn.definitions()).toHaveLength(76);
+    expect(codeModeOn.definitions()).toHaveLength(71);
     expect(codeModeOn.definitions().map(tool => tool.name)).toContain("run_paperclip_script");
     expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
       "get_workspace", "list_workspaces", "select_workspace", "prepare_repository",

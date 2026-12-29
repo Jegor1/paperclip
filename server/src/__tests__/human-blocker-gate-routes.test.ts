@@ -3,7 +3,7 @@ import express from "express";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, companyMemberships, createDb, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { agents, clipcityCities, clipcityCompanies, companies, companyMemberships, createDb, heartbeatRuns, issueRelations, issues, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
@@ -356,26 +356,62 @@ describePostgres("human blocker gate (AGE-8347)", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(201);
   });
 
-  it("agent: PATCH assigning the board user is 422 without the matter and 200 with it", async () => {
-    const id = await seed({ title: "Agent own task P", assigneeAgentId: agentId, status: "todo" });
-    const app = await agentRunApp(id);
-    const refused = await request(app).patch(`/api/issues/${id}`).send({ assigneeAgentId: null, assigneeUserId: boardUserId });
-    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
-    expect(refused.body.details?.code).toBe("clipcity_jegor_outside_world");
-    const accepted = await request(app).patch(`/api/issues/${id}`).send({
-      assigneeAgentId: null, assigneeUserId: boardUserId, description: "Materia riservata: R1\nFirma.",
-    });
-    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+  // La guardia R1-R9 vale solo con CLIPCITY_JEGOR_USER_IDS e solo nei progetti ClipCity.
+  let cityProject: Promise<{ inCity: string; outside: string }> | undefined;
+  function cityProjects() {
+    return (cityProject ??= (async () => {
+      const [inCity, outside] = await db.insert(projects).values([{ companyId, name: "Torre" }, { companyId, name: "Altro" }]).returning({ id: projects.id });
+      await db.insert(clipcityCities).values({ companyId, seed: "guard", gridCols: 20, gridRows: 20 });
+      await db.insert(clipcityCompanies).values({ companyId, kind: "product_tower", projectId: inCity!.id });
+      return { inCity: inCity!.id, outside: outside!.id };
+    })());
+  }
+  async function seedIn(projectId: string, title: string) {
+    const id = await seed({ title, assigneeAgentId: agentId });
+    await db.update(issues).set({ projectId }).where(eq(issues.id, id));
+    return id;
+  }
+  async function withJegor<T>(value: string | null, run: () => Promise<T>) {
+    if (value) process.env.CLIPCITY_JEGOR_USER_IDS = value;
+    try { return await run(); } finally { delete process.env.CLIPCITY_JEGOR_USER_IDS; }
+  }
+  const mention = `[@Jegor](user://${boardUserId})`;
+  const comment = async (issueId: string, body: string) =>
+    request(await agentRunApp(issueId)).patch(`/api/issues/${issueId}`).send({ comment: body });
+
+  it("agent: senza CLIPCITY_JEGOR_USER_IDS nessun 422 della guardia, nemmeno in un progetto ClipCity", async () => {
+    const { inCity } = await cityProjects();
+    const res = await comment(await seedIn(inCity, "Guard off"), `ciao ${mention}`);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
   });
 
-  it("agent: a comment mentioning the board user is 422 without the matter and 200 with it", async () => {
-    const id = await seed({ title: "Agent own task M", assigneeAgentId: agentId, status: "todo" });
-    const mention = `[@Jegor](user://${boardUserId})`;
-    const app = await agentRunApp(id);
-    const refused = await request(app).patch(`/api/issues/${id}`).send({ comment: `ciao ${mention}` });
-    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
-    expect(refused.body.details?.code).toBe("clipcity_jegor_outside_world");
-    const accepted = await request(app).patch(`/api/issues/${id}`).send({ comment: `Materia riservata: R2\nciao ${mention}` });
-    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+  it("agent: con la variabile, menzione fuori R1-R9 rifiutata solo nel progetto ClipCity", async () => {
+    const { inCity, outside } = await cityProjects();
+    await withJegor(boardUserId, async () => {
+      const id = await seedIn(inCity, "Guard on");
+      const refused = await comment(id, `ciao ${mention}`);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.details?.code).toBe("clipcity_jegor_outside_world");
+      const accepted = await comment(id, `Materia riservata: R2\nciao ${mention}`);
+      expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+      const elsewhere = await comment(await seedIn(outside, "Other project"), `ciao ${mention}`);
+      expect(elsewhere.status, JSON.stringify(elsewhere.body)).toBe(200);
+    });
+  });
+
+  it("agent: con la variabile, il PATCH che assegna Jegor è fermato dalla guardia solo nel progetto ClipCity", async () => {
+    const { inCity, outside } = await cityProjects();
+    await withJegor(boardUserId, async () => {
+      const assign = async (projectId: string) => {
+        const id = await seedIn(projectId, `Assign ${projectId}`);
+        return request(await agentRunApp(id)).patch(`/api/issues/${id}`)
+          .send({ assigneeAgentId: null, assigneeUserId: boardUserId, description: "ciao\nMateria riservata: R1" });
+      };
+      const guarded = await assign(inCity);
+      expect(guarded.status, JSON.stringify(guarded.body)).toBe(422);
+      expect(guarded.body.details?.code).toBe("clipcity_jegor_outside_world");
+      const elsewhere = await assign(outside);
+      expect(elsewhere.status, JSON.stringify(elsewhere.body)).toBe(200);
+    });
   });
 });

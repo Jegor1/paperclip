@@ -1,11 +1,14 @@
 import type { Request } from "express";
 import { unprocessable } from "../errors.js";
+import type { Db } from "@paperclipai/db";
+import { isClipcityProject } from "./clipcity-project.js";
 import { agentHumanAssignmentError } from "./issue-agent-guards.js";
 
 /**
  * Jegor is outside the city (spec 001, FR-033): an agent can assign or mention a board user only for the
  * reserved matters R1-R9. The declaration is the `Materia riservata: R<n>` marker at the start of the
  * description (written by `per-jegor --materia R<n>`); no marker, no assignment. Enforced in the API, not in prompts.
+ * Applies only when CLIPCITY_JEGOR_USER_IDS is set, and only inside ClipCity projects.
  */
 export const JEGOR_OUTSIDE_WORLD_CODE = "clipcity_jegor_outside_world";
 export const USER_MENTION_RE = /\]\(user:\/\/[^)\s]+\)/;
@@ -21,13 +24,13 @@ export function reservedMatterOf(text: unknown): number | null {
 
 const USER_MENTION_ID_RE = /\]\(user:\/\/([^)\s]+)\)/g;
 
-/** User ids protected by the guard (Jegor): env CLIPCITY_JEGOR_USER_IDS, comma-separated. Empty = every board user (fail-safe). */
+/** User ids protected by the guard (Jegor): env CLIPCITY_JEGOR_USER_IDS, comma-separated. Empty = guard off (no one is protected). */
 export function jegorUserIds(env: NodeJS.ProcessEnv = process.env): string[] {
   return (env.CLIPCITY_JEGOR_USER_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
 }
 
 function isJegor(userId: string, ids: string[]): boolean {
-  return ids.length === 0 || ids.includes(userId);
+  return ids.includes(userId);
 }
 
 export function mentionsBoardUser(text: unknown, ids: string[] = jegorUserIds()): boolean {
@@ -44,6 +47,12 @@ function reject(what: string): never {
       "«Materia riservata: R<n>» (per-jegor --materia R<n>); otherwise the decision belongs to the agent or the level above.",
     { code: JEGOR_OUTSIDE_WORLD_CODE },
   );
+}
+
+/** La guardia si applica solo agli agenti, con Jegor configurato, dentro un progetto ClipCity. */
+export async function jegorGuardApplies(db: Db, req: Request, companyId: string, projectId: unknown): Promise<boolean> {
+  if (req.actor.type !== "agent" || jegorUserIds().length === 0) return false;
+  return isClipcityProject(db, companyId, projectId);
 }
 
 /** An agent assigning a task to a board user: refused (422) unless the description declares R1-R9. */
