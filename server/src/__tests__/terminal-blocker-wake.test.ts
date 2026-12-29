@@ -107,6 +107,6 @@ describeEmbeddedPostgres("terminal blocker wake (AGE-11246)", () => {
   it("uses a stable key inside the same time bucket", () => {
     const id = randomUUID();
     expect(buildTerminalBlockerWakeKey(id, NOW)).toBe(buildTerminalBlockerWakeKey(id, new Date(NOW.getTime() + 60_000)));
-    expect(buildTerminalBlockerWakeKey(id, NOW)).not.toBe(buildTerminalBlockerWakeKey(id, new Date(NOW.getTime() + 3 * 3600_000)));
+    expect(buildTerminalBlockerWakeKey(id, NOW)).not.toBe(buildTerminalBlockerWakeKey(id, new Date(NOW.getTime() + 25 * 3600_000)));
   });
 });

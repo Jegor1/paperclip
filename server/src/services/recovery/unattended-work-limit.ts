@@ -49,7 +49,7 @@ const SYSTEM_RESTART_WAKE_REASONS = [ISSUE_DISPOSITION_REPAIR_RETRY_REASON, FINI
 /** Changes a person makes to a task that show they looked at it. Reading or archiving it does not. */
 const PERSON_ACTIONS = ["issue.updated", "issue.recovery_action_resolved"];
 
-const LIMIT_REACHED_ACTION = "issue.unattended_work_limit_reached";
+export const LIMIT_REACHED_ACTION = "issue.unattended_work_limit_reached";
 
 export type UnattendedWork = {
   /** Whether the run about to start is one of Paperclip's own restarts. */

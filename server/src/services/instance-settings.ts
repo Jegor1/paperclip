@@ -34,6 +34,7 @@ import {
   DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
   DEFAULT_BACKUP_RETENTION,
   DEFAULT_GLOBAL_RUNNING_RUNS,
+  DEFAULT_MAX_NO_PROGRESS_RUNS_PER_DAY,
   PAPERCLIP_CLOUD_MANAGED_BY,
   instanceGeneralSettingsSchema,
   type InstanceGeneralSettings,
@@ -232,6 +233,7 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
         parsed.data.feedbackDataSharingPreference ?? DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       maxGlobalRunningRuns: parsed.data.maxGlobalRunningRuns ?? DEFAULT_GLOBAL_RUNNING_RUNS,
+      maxNoProgressRunsPerDay: parsed.data.maxNoProgressRunsPerDay ?? DEFAULT_MAX_NO_PROGRESS_RUNS_PER_DAY,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
     };
@@ -241,6 +243,7 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
     feedbackDataSharingPreference: DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
     backupRetention: DEFAULT_BACKUP_RETENTION,
     maxGlobalRunningRuns: DEFAULT_GLOBAL_RUNNING_RUNS,
+    maxNoProgressRunsPerDay: DEFAULT_MAX_NO_PROGRESS_RUNS_PER_DAY,
   };
 }
 

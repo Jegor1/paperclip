@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { instanceSettingsService } from "../services/instance-settings.ts";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, costEvents, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
@@ -52,6 +53,8 @@ describe.skipIf(!support.supported)("unattended work limit", () => {
   });
 
   async function fixture() {
+    // AGE-13317: the per-agent no-progress limit (4) would stop these wakes first; this suite measures the task-wide one.
+    await instanceSettingsService(db).updateGeneral({ maxNoProgressRunsPerDay: 100 });
     execute.mockClear();
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Co", issuePrefix: `L${companyId.slice(0, 6).toUpperCase()}`,

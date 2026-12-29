@@ -20,6 +20,9 @@ export const MIN_GLOBAL_RUNNING_RUNS = 1;
 export const MAX_GLOBAL_RUNNING_RUNS = 64;
 export const DEFAULT_GLOBAL_RUNNING_RUNS = 12;
 
+/** AGE-13317: run avviati senza progresso per coppia agente-task in 24 ore. */
+export const DEFAULT_MAX_NO_PROGRESS_RUNS_PER_DAY = 4;
+
 export const backupRetentionPolicySchema = z.object({
   dailyDays: presetSchema(DAILY_RETENTION_PRESETS, "dailyDays").default(DEFAULT_BACKUP_RETENTION.dailyDays),
   weeklyWeeks: presetSchema(WEEKLY_RETENTION_PRESETS, "weeklyWeeks").default(DEFAULT_BACKUP_RETENTION.weeklyWeeks),
@@ -40,6 +43,7 @@ export const instanceGeneralSettingsSchema = z.object({
     .min(MIN_GLOBAL_RUNNING_RUNS)
     .max(MAX_GLOBAL_RUNNING_RUNS)
     .default(DEFAULT_GLOBAL_RUNNING_RUNS),
+  maxNoProgressRunsPerDay: z.number().int().min(1).max(100).default(DEFAULT_MAX_NO_PROGRESS_RUNS_PER_DAY),
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),

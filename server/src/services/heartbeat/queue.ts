@@ -17,6 +17,8 @@ import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
+import { WAKE_STATUS_VERSION_KEY } from "../agent-issue-progress.js";
+import { evaluateWakeGate } from "../wake-readiness-gate.js";
 import { decideUnattendedWorkLimit, holdTaskAtUnattendedWorkLimit, readUnattendedWork, unattendedWorkLimitText } from "../recovery/unattended-work-limit.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
@@ -684,7 +686,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   treeControlSvc: Pick<ReturnType<typeof issueTreeControlService>, "getActivePauseHoldGate">;
   budgets: Pick<ReturnType<typeof budgetService>, "getInvocationBlock">
     & Partial<Pick<ReturnType<typeof budgetService>, "recordRunAttempt" | "markRunAttemptPreLeaseFailed">>;
-  instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">;
+  instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">
+    & Partial<Pick<ReturnType<typeof instanceSettingsService>, "getGeneral">>;
   runDispatch: Pick<
     ReturnType<typeof createRunDispatch>,
     "cancelStaleQueuedRun" | "decideQueuedRunOwnership"
@@ -5358,6 +5361,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (source !== "timer" && !policy.wakeOnDemand) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
       return null;
+    }
+
+    // AGE-13317: un risveglio automatico si accoda solo se il task è pronto per
+    // l'agente. Persone, ricevute salvate, Retry e riconciliazioni passano.
+    if (issueId && opts.requestedByActorType !== "user" && !opts.manualUserWake && !executionWaitRequestId
+      && !durableRequest && !opts.failedRunId && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
+      && !opts.queuedCommentRequestId && !executionReconciliationWake
+      && enrichedContextSnapshot.onboardingCompletion !== true) {
+      const gate = await evaluateWakeGate(db, {
+        companyId: agent.companyId, agentId, issueId,
+        reason: readNonEmptyString(enrichedContextSnapshot.wakeReason) ?? reason,
+        wakeCommentId,
+        idempotencyKey: opts.idempotencyKey ?? null,
+        interactionContinuation: hasInteractionContinuationWakeContext(enrichedContextSnapshot),
+        maxNoProgressRuns: async () => (await instanceSettings.getGeneral?.())?.maxNoProgressRunsPerDay,
+      });
+      if (gate.drop) {
+        opts.onSkip?.(`wake_gate.${gate.drop}`);
+        await markTimerHeartbeatChecked(agentId, source);
+        return null;
+      }
+      if (gate.statusVersion !== null) enrichedContextSnapshot[WAKE_STATUS_VERSION_KEY] = gate.statusVersion;
     }
 
     const taskLessWake =

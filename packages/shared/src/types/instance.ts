@@ -37,6 +37,8 @@ export interface InstanceGeneralSettings {
    * across all agents and server processes sharing the database.
    */
   maxGlobalRunningRuns: number;
+  /** Run senza progresso per agente e task in 24 ore prima di fermare i risvegli (default 4). */
+  maxNoProgressRunsPerDay?: number;
   /**
    * Execution policy. Absent/`"any"` = unrestricted; `"kubernetes"` forces the
    * Kubernetes sandbox provider and denies local/ssh execution.

@@ -2057,6 +2057,7 @@ export {
   MIN_GLOBAL_RUNNING_RUNS,
   MAX_GLOBAL_RUNNING_RUNS,
   DEFAULT_GLOBAL_RUNNING_RUNS,
+  DEFAULT_MAX_NO_PROGRESS_RUNS_PER_DAY,
   startTaskDrainRequestSchema,
   type StartTaskDrainRequest,
 } from "./validators/instance.js";

@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, issueRelations, issues } from "@paperclipai/db";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { logger } from "../../middleware/logger.js";
+import { runsWithoutProgress } from "../agent-issue-progress.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { logActivity } from "../activity-log.js";
 import { countTransitiveDependents, escalatedPriorityForImpact, type BlockEdge } from "./stalled-blocker-impact.js";
@@ -14,13 +15,16 @@ import { countTransitiveDependents, escalatedPriorityForImpact, type BlockEdge }
  * (`execution_run_id` null), nothing advances it and the whole chain stays
  * still. A periodic pass wakes the terminal's assignee once per time bucket
  * (idempotent), so an agent that lost its run is always called back.
+ * AGE-13317: not again if that agent already ran on the terminal in the last
+ * 24 hours and nobody else moved it since.
  * Backlog terminals are deliberate parking (see backlog-blocker-alarm) and are
  * not woken here.
  */
-export const TERMINAL_BLOCKER_WAKE_BUCKET_MS = 2 * 60 * 60 * 1000;
+export const TERMINAL_BLOCKER_WAKE_BUCKET_MS = 24 * 60 * 60 * 1000;
 export const TERMINAL_BLOCKER_WAKE_REASON = "issue_terminal_blocker_no_run";
 const TERMINAL_BLOCKER_WAKE_ACTOR_ID = "issue_terminal_blocker_wake";
-const TERMINAL_BLOCKER_WAKE_CANDIDATE_LIMIT = 200;
+const TERMINAL_BLOCKER_WAKE_CANDIDATE_LIMIT = 1000;
+const TERMINAL_BLOCKER_WAKE_PASS_LIMIT = 200;
 const INVOKABLE_AGENT_STATUSES = ["idle", "active", "running", "error"];
 
 type TerminalBlockerWakeup = (
@@ -47,7 +51,7 @@ export async function reconcileTerminalBlockerWakes(
   opts?: { now?: Date; companyId?: string | null },
 ) {
   const now = opts?.now ?? new Date();
-  const result = { checked: 0, woken: 0, pauseHoldSkipped: 0, wakeDeferred: 0, alreadyWoken: 0, failed: 0, issueIds: [] as string[] };
+  const result = { checked: 0, woken: 0, pauseHoldSkipped: 0, wakeDeferred: 0, alreadyWoken: 0, noProgressSkipped: 0, failed: 0, issueIds: [] as string[] };
   const dependent = alias(issues, "terminal_blocker_dependent");
 
   const filters = [
@@ -72,7 +76,8 @@ export async function reconcileTerminalBlockerWakes(
   if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
 
   const candidates = await db
-    .select({ companyId: issues.companyId, issueId: issues.id, agentId: agents.id, status: issues.status, priority: issues.priority })
+    .select({ companyId: issues.companyId, issueId: issues.id, agentId: agents.id, status: issues.status, priority: issues.priority,
+      statusVersion: issues.statusVersion })
     .from(issues)
     .innerJoin(agents, and(eq(agents.id, issues.assigneeAgentId), eq(agents.companyId, issues.companyId)))
     .where(and(...filters))
@@ -96,6 +101,7 @@ export async function reconcileTerminalBlockerWakes(
   }
 
   for (const candidate of candidates) {
+    if (result.woken >= TERMINAL_BLOCKER_WAKE_PASS_LIMIT) break;
     try {
       if (await isAutomaticRecoverySuppressedByPauseHold(db, candidate.companyId, candidate.issueId)) {
         result.pauseHoldSkipped += 1;
@@ -117,6 +123,11 @@ export async function reconcileTerminalBlockerWakes(
         .limit(1);
       if (alreadyWoken) {
         result.alreadyWoken += 1;
+        continue;
+      }
+      // AGE-13317: a run already happened and nothing moved since: another one finds the same.
+      if ((await runsWithoutProgress(db, candidate, new Date(now.getTime() - TERMINAL_BLOCKER_WAKE_BUCKET_MS), () => 1)).reached) {
+        result.noProgressSkipped += 1;
         continue;
       }
       const dependents = countTransitiveDependents(edgesByCompany.get(candidate.companyId) ?? [], candidate.issueId);
