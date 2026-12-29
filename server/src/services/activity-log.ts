@@ -16,6 +16,7 @@ import type { PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
+const BLOCKED_PATH_CHANGE = /^(?:issue[._](?:created|updated|deleted|blockers|relations|thread_interaction|status|recovery_action)|approval[._](?:approved|rejected|revision_requested|decided))/;
 const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>> = {
   issue_comment_added: "issue.comment.created",
   issue_comment_created: "issue.comment.created",
@@ -178,9 +179,12 @@ export async function persistActivity(db: Db, input: LogActivityInput) {
     responsibleUserId,
     details: redactedDetails,
   }).returning({ id: activityLog.id });
-  const [activity] = input.entityType === "issue"
+  const notifyBlockedPath = BLOCKED_PATH_CHANGE.test(input.action) &&
+    (input.entityType === "issue" || Boolean(input.issueId));
+  const [activity] = input.entityType === "issue" || notifyBlockedPath
     ? await db.transaction(async tx => {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+      if (input.entityType === "issue") await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+      if (notifyBlockedPath) await notifyDeliveryWork(tx, DELIVERY_QUEUES.blockedOrphanRepair, input.companyId);
       return insert(tx as unknown as Db);
     })
     : await insert(db);

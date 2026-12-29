@@ -22,6 +22,7 @@ import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-wor
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
+import { registerBlockedOrphanRepairWork } from "./services/blocked-orphan-repair-work.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
 import { runtimeAssetRetention } from "./services/native-runtime/runtime-asset-retention.js";
 import { skillPackageWork } from "./services/skill-package-work.js";
@@ -1334,6 +1335,21 @@ async function startServerWithDatabaseTeardown(
     resolveNativeQuestion: (interaction) => deliverNativeQuestionResponse(db as any, interaction),
   });
   const deliveryWork = app.locals.deliveryWork as ReturnType<typeof createDeliveryWorkCoordinator>;
+  const blockedOrphanRepairWork = registerBlockedOrphanRepairWork(
+    db as any,
+    deliveryWork,
+    environmentLeaseCleanupHeartbeat,
+    () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
+    (repaired) => {
+      if (repaired.orphans.length > 0 || repaired.wakesFailed > 0) {
+        logger.warn(
+          { repaired: repaired.orphans.length, wakesQueued: repaired.wakesQueued, wakesFailed: repaired.wakesFailed },
+          "blocked-orphan repair moved blocked tasks without a way out back to todo",
+        );
+      }
+    },
+  );
+  trackHeartbeatSchedulerWork(blockedOrphanRepairWork.ready);
   if (config.nativeHarnessBackupExpirationEnabled) {
     nativeHarnessBackupExpiration.registerCheckpointExpiration(deliveryWork);
   }
