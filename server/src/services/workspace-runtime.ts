@@ -1,4 +1,5 @@
 import { dedicatedAgentBaseEnvironment, dedicatedAgentLaunchEnabled, prepareAgentProcessLaunch } from "@paperclipai/adapter-utils/agent-process-launch";
+import { worktreeRetentionReason } from "./per-agent-worktree.js";
 import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import { logger } from "../middleware/logger.js";
 import { formatCommandForDisplay } from "./workspace-command-display.js";
@@ -4490,6 +4491,8 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   expectedBranchHeadSha?: string | null;
   runCleanupCommands?: boolean;
   forceWorktreeRemoval?: boolean;
+  /** Lets cleanup see whether other workspaces or runs use the same worktree. */
+  db?: Db | null;
 }) {
   if (input.workspace.providerType === "plugin") throw new Error("Managed workspace cleanup requires its storage plugin");
   if (readRemoteWorkspaceAuthority(input.workspace.metadata)) throw new Error("Remote workspace cleanup requires its sandbox lifecycle");
@@ -4510,6 +4513,16 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
       cleanedPath: workspacePath,
       cleaned: true,
       warnings: [`Skipped cleanup for "${workspacePath}" because Paperclip does not manage it.`],
+    };
+  }
+  // A worktree that an agent keeps, or that someone else uses, stays as it is:
+  // no cleanup command, no removal, no branch deletion.
+  const retention = await worktreeRetentionReason(input.db, input.workspace);
+  if (retention) {
+    return {
+      cleanedPath: workspacePath,
+      cleaned: true,
+      warnings: [`Kept worktree "${workspacePath}" on disk (${retention}).`],
     };
   }
   const isolatedSource = await verifiedRecordedIsolatedRemoteSource(input.workspace);

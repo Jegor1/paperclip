@@ -19,6 +19,7 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAcces
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
+import { worktreeRetentionReason } from "./per-agent-worktree.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
   mayBeIsolatedTaskDirectoryWorkspace, readTaskDirectoryRetention, restoreIsolatedTaskDirectory, supersedeTaskDirectoryRestorePoint,
@@ -3002,6 +3003,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       return "not_compactable";
     }
     if (!(await isLinkedGitWorktree(worktreePath))) return "not_compactable";
+    if (await worktreeRetentionReason(db, workspace)) return "not_compactable";
     const projectWorkspaceCwd = workspace.projectWorkspaceId
       ? await db
           .select({ cwd: projectWorkspaces.cwd })
@@ -3044,6 +3046,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         || metadataHasReopenPendingConsumption(freshMetadata)
         || readExecutionWorkspaceLifecycleGeneration(freshMetadata) !== snapshotGeneration
         || !(await terminalWorkspaceCompactionGuardPasses(tx, workspace))
+        // Another task can have taken the same worktree since the check above.
+        || await worktreeRetentionReason(tx, workspace)
       ) {
         return null;
       }
@@ -3208,6 +3212,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // verified HEAD so a raced ref update fails closed.
         runCleanupCommands: false,
         forceWorktreeRemoval: false,
+        db,
       });
       if (cleanup.cleaned && workspace.mode === "shared_workspace") {
         await db.transaction(async tx => {

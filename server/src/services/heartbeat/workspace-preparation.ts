@@ -1,4 +1,5 @@
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import { isPerAgentBranchTemplate, PER_AGENT_WORKTREE_METADATA_KEY } from "../per-agent-worktree.js";
 import { collectRepositoryNotices } from "../task-repository-preparation.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -1641,8 +1642,16 @@ async function prepareHeartbeatWorkspaceLocked(
   const coreConfigFingerprint = baseExecutionWorkspaceMetadata?.[WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY];
   const pendingFolderNotice = issueId && (resolvedWorkspace.unusedSavedFolder || fresh)
     ? await nextPendingFolderNotice(db, { companyId: agent.companyId, issueId, unused: resolvedWorkspace.unusedSavedFolder }) : null;
+  // Only a worktree realized now is marked: a task bound to an older per-task
+  // worktree keeps it, and that one is still cleaned up.
+  const workspaceStrategy = parseObject(hostExecutionWorkspaceConfig.workspaceStrategy);
+  const marksPerAgentWorktree = executionWorkspace.strategy === "git_worktree"
+    && !resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace
+    && !workspaceStrategy.existingBranch
+    && isPerAgentBranchTemplate(workspaceStrategy.branchTemplate);
   const nextExecutionWorkspaceMetadata = {
     ...baseExecutionWorkspaceMetadata,
+    ...(marksPerAgentWorktree ? { [PER_AGENT_WORKTREE_METADATA_KEY]: { agentId: agent.id } } : {}),
     ...(pluginPrepared?.metadata ?? {}),
     ...(pluginPrepared && coreConfigFingerprint !== undefined
       ? { [WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY]: coreConfigFingerprint }

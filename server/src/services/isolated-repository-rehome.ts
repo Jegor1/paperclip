@@ -1,4 +1,5 @@
 import { ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { readPerAgentWorktreeOwner } from "./per-agent-worktree.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -120,6 +121,7 @@ function rehomeLockLocations(clone: string, admins: string[], branch: string | n
 
 export async function workspaceMoveEligible(tx: Db | Tx, workspace: Workspace) {
   if (workspace.metadata?.reopenPendingConsumption === true) return false;
+  if (readPerAgentWorktreeOwner(workspace.metadata)) return false;
   const rows = await tx.execute<{ allowed: boolean }>(sql`${expirationScope(workspace)}
     SELECT (
       NOT EXISTS (SELECT 1 FROM ${executionWorkspaces} other WHERE other.id <> ${workspace.id}

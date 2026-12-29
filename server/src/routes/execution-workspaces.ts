@@ -1388,6 +1388,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               return { cleaned: true, warnings: [] };
             }
             return cleanupExecutionWorkspaceArtifacts({
+              db,
               workspace: existing,
               projectWorkspace,
               teardownCommand: configForCleanup?.teardownCommand ?? projectPolicy?.workspaceStrategy?.teardownCommand ?? null,

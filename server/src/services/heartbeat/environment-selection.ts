@@ -1,4 +1,5 @@
 import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
+import { readPerAgentWorktreeOwner } from "../per-agent-worktree.js";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -477,6 +478,21 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       requestedExecutionWorkspaceId = null;
       existingExecutionWorkspace = null;
     }
+  }
+  // A per-agent worktree serves its own agent only. A task that another agent
+  // runs (reassignment, review) takes that agent's worktree, not the bound one.
+  // A completion review reads the submitted work where it is, and native
+  // recovery and a saved Retry stay on the workspace they admitted.
+  const worktreeOwner = readPerAgentWorktreeOwner(existingExecutionWorkspace?.metadata);
+  if (existingExecutionWorkspace && worktreeOwner && worktreeOwner !== agent.id
+    && !isNativeCompletionReview && !persistedNativeExecutionInput && !input.task.freshWorkspace) {
+    const foreignWorkspaceId = existingExecutionWorkspace.id;
+    existingExecutionWorkspace = null;
+    requestedExecutionWorkspaceId = null;
+    if (taskWorkspaceIntent?.selection.kind === "existing" && taskWorkspaceIntent.selection.workspaceId === foreignWorkspaceId) {
+      taskWorkspaceIntent = null;
+    }
+    if (boundSourceWorkspace?.id === foreignWorkspaceId) boundSourceWorkspace = null;
   }
   if (existingExecutionWorkspace && issueId && !controllerOnly && !fresh
     && existingExecutionWorkspace.id === readNonEmptyString(issueRef?.executionWorkspaceId)
