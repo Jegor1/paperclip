@@ -5254,6 +5254,7 @@ const issueListSelect = {
   hiddenAt: issues.hiddenAt,
   createdAt: issues.createdAt,
   updatedAt: issues.updatedAt,
+  lastCommentLogAt: issues.lastCommentLogAt,
 };
 
 function withActiveRuns(
@@ -8653,7 +8654,6 @@ export function issueService(db: Db) {
       const [
         statsRows,
         readRows,
-        lastActivityRows,
         archiveRows,
         blockedByMap,
         liveDescendantCountByIssueId,
@@ -8664,7 +8664,6 @@ export function issueService(db: Db) {
         contextUserId
           ? userReadStatsForIssues(db, companyId, contextUserId, issueIds)
           : Promise.resolve([]),
-        lastActivityStatsForIssues(db, companyId, issueIds),
         contextUserId
           ? inboxArchiveRowsForIssues(db, companyId, contextUserId, issueIds)
           : Promise.resolve([]),
@@ -8677,9 +8676,6 @@ export function issueService(db: Db) {
       ]);
       const statsByIssueId = new Map(
         statsRows.map((row) => [row.issueId, row]),
-      );
-      const lastActivityByIssueId = new Map(
-        lastActivityRows.map((row) => [row.issueId, row]),
       );
       const archiveByIssueId = new Map(
         archiveRows.map((row) => [row.issueId, row]),
@@ -8698,12 +8694,10 @@ export function issueService(db: Db) {
 
       if (!contextUserId) {
         return withRuns.map((row) => {
-          const activity = lastActivityByIssueId.get(row.id);
           const lastActivityAt =
             latestIssueActivityAt(
               row.updatedAt,
-              activity?.latestCommentAt ?? null,
-              activity?.latestLogAt ?? null,
+              row.lastCommentLogAt,
             ) ?? row.updatedAt;
           return {
             ...row,
@@ -8737,12 +8731,10 @@ export function issueService(db: Db) {
       );
 
       return withRuns.map((row) => {
-        const activity = lastActivityByIssueId.get(row.id);
         const lastActivityAt =
           latestIssueActivityAt(
             row.updatedAt,
-            activity?.latestCommentAt ?? null,
-            activity?.latestLogAt ?? null,
+            row.lastCommentLogAt,
           ) ?? row.updatedAt;
         return {
           ...row,
