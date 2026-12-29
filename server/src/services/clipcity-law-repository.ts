@@ -1,4 +1,4 @@
-import { and, cosineDistance, desc, eq, inArray, isNotNull, lt, lte, ne, notExists, sql } from "drizzle-orm";
+import { and, cosineDistance, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agents, clipcityCityRules, clipcityFines, clipcityLaws, clipcityPrecedents, type Db } from "@paperclipai/db";
 import { INITIAL_CITY_RULES, INITIAL_LAWS, createLawSearch } from "./clipcity-law.js";
@@ -61,22 +61,35 @@ export function clipcityLawSearch(db: Db, embed: (text: string) => Promise<numbe
 
 /** Precompute embeddings before the transaction, then seed both legal bodies atomically and idempotently. */
 export async function seedClipcityLegalCorpus(db: Db, companyId: string, embed: (text: string) => Promise<number[]>) {
-  const [seededLaws, seededRules] = await Promise.all([
+  const [seededLaws, seededRules, unembeddedLaws] = await Promise.all([
     db.select({ title: clipcityLaws.title, version: clipcityLaws.version }).from(clipcityLaws).where(eq(clipcityLaws.companyId, companyId)),
     db.select({ code: clipcityCityRules.code, version: clipcityCityRules.version }).from(clipcityCityRules).where(eq(clipcityCityRules.companyId, companyId)),
+    db.select({ id: clipcityLaws.id, title: clipcityLaws.title, bodyEn: clipcityLaws.bodyEn }).from(clipcityLaws)
+      .where(and(eq(clipcityLaws.companyId, companyId), isNull(clipcityLaws.embedding))),
   ]);
   const lawKeys = new Set(seededLaws.map((row) => `${row.title}:${row.version}`));
   const ruleKeys = new Set(seededRules.map((row) => `${row.code}:${row.version}`));
   const missingLaws = INITIAL_LAWS.filter((law) => !lawKeys.has(`${law.id} — ${law.title}:${law.version}`));
   const missingRules = INITIAL_CITY_RULES.filter((rule) => !ruleKeys.has(`${rule.id}:${rule.version}`));
-  if (!missingLaws.length && !missingRules.length) return;
-  const lawVectors = await Promise.all(missingLaws.map(async (law) => {
-    const vector = await embed(`${law.title}\n${law.bodyEn}`);
-    assertLegalEmbedding(vector);
-    return vector;
-  }));
+  if (!missingLaws.length && !missingRules.length && !unembeddedLaws.length) return;
+  const [lawVectors, legacyVectors] = await Promise.all([
+    Promise.all(missingLaws.map(async (law) => {
+      const vector = await embed(`${law.title}\n${law.bodyEn}`);
+      assertLegalEmbedding(vector);
+      return vector;
+    })),
+    Promise.all(unembeddedLaws.map(async (law) => {
+      const vector = await embed(`${law.title}\n${law.bodyEn}`);
+      assertLegalEmbedding(vector);
+      return vector;
+    })),
+  ]);
   const effectiveFrom = new Date("2026-12-23T00:00:00Z");
   await db.transaction(async (tx) => {
+    for (const [index, law] of unembeddedLaws.entries()) {
+      await tx.update(clipcityLaws).set({ embedding: legacyVectors[index]! })
+        .where(and(eq(clipcityLaws.id, law.id), eq(clipcityLaws.companyId, companyId), isNull(clipcityLaws.embedding)));
+    }
     for (const [index, law] of missingLaws.entries()) {
       await tx.insert(clipcityLaws).values({ companyId, version: law.version, title: `${law.id} — ${law.title}`, bodyEn: law.bodyEn, embedding: lawVectors[index]!, effectiveFrom })
         .onConflictDoNothing({ target: [clipcityLaws.companyId, clipcityLaws.title, clipcityLaws.version] });

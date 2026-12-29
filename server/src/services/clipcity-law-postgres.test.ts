@@ -51,6 +51,23 @@ const vector = () => [1, ...Array<number>(1535).fill(0)];
     expect(result.precedents).toEqual([]);
   });
 
+  it("backfills a legacy law without an embedding once and makes its effective version searchable", async () => {
+    const title = "LAW-002 — Council independence";
+    const [legacy] = await db.insert(clipcityLaws).values({ companyId, title, version: 2, bodyEn: "Updated council independence and rent law", effectiveFrom: new Date("2026-12-24T00:00:00Z") })
+      .returning({ id: clipcityLaws.id });
+    const before = await clipcityLawSearch(db, embed)({ companyId, agentId: lawyerId, query: "council" });
+    expect(before.laws.some((row) => row.title === title)).toBe(false);
+    const embedsBefore = embed.mock.calls.length;
+    await seedClipcityLegalCorpus(db, companyId, embed);
+    expect(embed.mock.calls.length).toBe(embedsBefore + 1);
+    const [backfilled] = await db.select({ embedding: clipcityLaws.embedding }).from(clipcityLaws).where(eq(clipcityLaws.id, legacy!.id));
+    expect(backfilled?.embedding).toHaveLength(1536);
+    await seedClipcityLegalCorpus(db, companyId, embed);
+    expect(embed.mock.calls.length).toBe(embedsBefore + 1);
+    const after = await clipcityLawSearch(db, embed)({ companyId, agentId: lawyerId, query: "council" });
+    expect(after.laws.filter((row) => row.title === title).map((row) => row.version)).toEqual([2]);
+  });
+
   it("retrieves only final precedents of this company", async () => {
     const [patrol] = await db.insert(clipcityPatrols).values({ companyId, officerAgentId: engineerId, targetKind: "agent", targetRef: engineerId, rulesChecked: [], startedAt: new Date(), outcome: "fine" }).returning({ id: clipcityPatrols.id });
     const [fine] = await db.insert(clipcityFines).values({ companyId, patrolId: patrol!.id, defendantAgentId: engineerId, defendantProvider: "openai", officerProvider: "anthropic", articleId: "LAW-003", evidenceJson: {}, severity: "light", amountCoins: 10, status: "confirmed", verdictAt: new Date() }).returning({ id: clipcityFines.id });
