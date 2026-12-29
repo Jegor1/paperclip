@@ -120,6 +120,18 @@ inbox. A parent read receipt does not mark children read. Child rows can be load
 with `view=rows`, `parentId`, `limit=10`, `sortField=id`, `sortDir=asc`, and the
 last returned ID as `afterId` for the next page.
 
+### Reading a full list on a live board
+
+The default list order is priority, then last activity, then `updatedAt`, then
+`id`. Last activity changes whenever a task gets a comment or log line, so the
+order is not stable between calls. Paging with `offset` on that order can skip
+or repeat rows while tasks move, and `offset` stays unsafe on moving data even
+with `sortField=id`, because rows entering or leaving the filter shift the
+pages. To read a complete list, page by cursor instead:
+`limit=1000&sortField=id&sortDir=asc`, then repeat with `afterId=<last id of the
+previous page>` until a page comes back empty. `afterId` requires a UUID, only
+works with `sortDir=asc` and cannot be combined with `offset`.
+
 ## Get Issue
 
 ```
