@@ -88,6 +88,7 @@ import { assertEphemeralServerConfig, assertEphemeralServerData, resolveValidate
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
+import { aiConnectionRevalidationService } from "./services/ai-connection-revalidation.js";
 import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
@@ -2494,6 +2495,22 @@ async function startServerWithDatabaseTeardown(
     }).ready));
   }
   
+  // AGE-11875: a connection revoked by mistake comes back without a new sign-in.
+  const aiRevalidation = aiConnectionRevalidationService(db as any);
+  let aiRevalidationTimer: ReturnType<typeof setTimeout>;
+  const revalidateAiConnections = (delayMs: number) => {
+    aiRevalidationTimer = setTimeout(() => {
+      revalidateAiConnections(15 * 60_000);
+      if (isWarmStandby() || isIdleTaskDrainActive() || readTaskDrain(new Date()) !== null) return;
+      void trackIdleWork(aiRevalidation.run()
+        .then(({ restored }) => { if (restored > 0) logger.info({ restored }, "AI connections restored"); })
+        .catch((err) => logger.error({ err }, "AI connection revalidation failed")));
+    }, delayMs);
+    aiRevalidationTimer.unref?.();
+  };
+  revalidateAiConnections(60_000);
+  server.on("close", () => clearTimeout(aiRevalidationTimer));
+
   // Wait for external adapters to finish loading before accepting requests.
   // Without this, adapter type validation (assertKnownAdapterType) would
   // reject valid external adapter types during the startup loading window.
