@@ -278,6 +278,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
   };
   env.PAPERCLIP_RUN_ID = runId;
+  // Expose the run-scoped MCP gateway to the OpenCode launcher.
+  for (const [index, server] of (ctx.runtimeMcp?.getServers() ?? []).entries()) {
+    const name = String(server.name || "").toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+    if (index === 0) {
+      env.PAPERCLIP_MCP_GATEWAY_URL = server.url;
+      env.PAPERCLIP_MCP_GATEWAY_TOKEN = server.token;
+    }
+    if (name) {
+      env[`PAPERCLIP_MCP_${name}_URL`] = server.url;
+      env[`PAPERCLIP_MCP_${name}_TOKEN`] = server.token;
+    }
+  }
   const wakeTaskId =
     (typeof context.taskId === "string" && context.taskId.trim().length > 0 && context.taskId.trim()) ||
     (typeof context.issueId === "string" && context.issueId.trim().length > 0 && context.issueId.trim()) ||
