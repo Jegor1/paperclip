@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agentWakeupRequests,
@@ -26,6 +26,9 @@ import {
   repairExitCode,
 } from "../services/blocked-orphan-repair.ts";
 import { issueService } from "../services/issues.ts";
+import { logActivity } from "../services/activity-log.ts";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.ts";
+import { registerBlockedOrphanRepairWork } from "../services/blocked-orphan-repair-work.ts";
 
 const CONCRETE_ACTION = "Approvare la spesa del piano Pro nel portale fornitori e poi commentare qui";
 
@@ -263,6 +266,50 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
   });
 
   describe("orphan repair", () => {
+    it("repairs an aged blocked task and queues its wake when its blocker is deleted", async () => {
+      const { companyId, agentId, prefix } = await seedCompany();
+      const blockerId = randomUUID();
+      const blockedId = randomUUID();
+      await db.insert(issues).values([
+        { id: blockerId, companyId, identifier: `${prefix}-1`, issueNumber: 1, title: "Bloccatore A", status: "todo", priority: "medium" },
+        { id: blockedId, companyId, identifier: `${prefix}-2`, issueNumber: 2, title: "Task B", status: "blocked", priority: "medium",
+          assigneeAgentId: agentId, blockedTransitionAt: new Date(Date.now() - 4 * 60 * 60 * 1000) },
+      ]);
+      await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks" });
+
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+      const reports: Array<{ orphans: Array<{ issueId: string }> }> = [];
+      try {
+        const worker = registerBlockedOrphanRepairWork(db, coordinator, queueHeartbeat(companyId), () => true, report => reports.push(report));
+        await worker.ready;
+        expect(reports).toHaveLength(1);
+        expect(reports[0]?.orphans).toHaveLength(0);
+
+        // The worker has just run; move its one-minute spacing past without waiting in real time.
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(Date.now() + 61_000));
+        expect(await issueService(db).remove(blockerId)).not.toBeNull();
+        expect(await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, blockedId))).toHaveLength(0);
+        expect((await db.select({ status: issues.status }).from(issues).where(eq(issues.id, blockedId)))[0]?.status).toBe("blocked");
+
+        // This is the same activity call made by DELETE /api/issues/:id after remove().
+        await logActivity(db, { companyId, actorType: "user", actorId: "local-board", action: "issue.deleted",
+          entityType: "issue", entityId: blockerId });
+
+        await vi.waitFor(async () => {
+          expect(reports).toHaveLength(2);
+          expect(reports[1]?.orphans.map(orphan => orphan.issueId)).toEqual([blockedId]);
+          expect((await db.select({ status: issues.status }).from(issues).where(eq(issues.id, blockedId)))[0]?.status).toBe("todo");
+          const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `blocked_orphan_repair:${blockedId}`));
+          expect(wakes).toHaveLength(1);
+          expect(wakes[0]).toMatchObject({ companyId, agentId, status: "queued" });
+        }, { timeout: 10_000, interval: 25 });
+      } finally {
+        await coordinator.stop();
+        vi.useRealTimers();
+      }
+    }, 20_000);
+
     async function seedOrphans() {
       const { companyId, agentId, prefix } = await seedCompany();
       const otherAgentId = randomUUID();
