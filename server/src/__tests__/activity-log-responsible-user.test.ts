@@ -278,6 +278,7 @@ describeEmbeddedPostgres("verification approval plugin event", () => {
       companyId,
       actorType: "user",
       actorId: "approver",
+      agentId: null,
       entityId: issueId,
       action: "issue.verification_change_approved",
       details: { approvalId: "approval-1", issueIdentifier: "OTH-99", richiedente: { agentId } },
@@ -299,6 +300,7 @@ describeEmbeddedPostgres("verification approval plugin event", () => {
       companyId,
       actorType: "user",
       actorId: "approver",
+      agentId: null,
       entityId: issueId,
       action: "issue.verification_change_rejected",
     }), publications);
@@ -308,6 +310,7 @@ describeEmbeddedPostgres("verification approval plugin event", () => {
       companyId: otherCompanyId,
       actorType: "user",
       actorId: "approver",
+      agentId: null,
       entityId: issueId,
       action: "issue.verification_change_approved",
       details: { issueIdentifier: "APP-42" },
