@@ -355,6 +355,7 @@ function nextResultText(status: string, issueId?: string | null) {
   if (status === "issue_created" && issueId) return `Created execution issue ${issueId}`;
   if (status === "coalesced") return "Coalesced into an existing live execution issue";
   if (status === "skipped_paused") return "Skipped because the project is paused";
+  if (status === "skipped_agent_paused") return "Skipped because the assigned agent is paused";
   if (status === "skipped") return "Skipped because a live execution issue already exists";
   if (status === "completed") return "Execution issue completed";
   if (status === "failed") return "Execution failed";
@@ -1703,9 +1704,11 @@ export function routineService(
         triggeredAt,
         status: input.reason === "paused"
           ? "skipped_paused"
-          : input.reason === "no_external_activity"
-            ? "skipped_no_activity"
-            : "skipped_worktree_execution_cutoff",
+          : input.reason === "agent_paused"
+            ? "skipped_agent_paused"
+            : input.reason === "no_external_activity"
+              ? "skipped_no_activity"
+              : "skipped_worktree_execution_cutoff",
         nextRunAt: input.nextRunAt,
       }, txDb);
       return createdRun;
@@ -4563,6 +4566,23 @@ export function routineService(
             trigger: row.trigger,
             source: "schedule",
             reason: worktreeSuppressed ? "worktree_execution_cutoff" : "paused",
+            nextRunAt: claimedNextRunAt,
+          });
+          continue;
+        }
+
+        const assignee = row.routine.assigneeAgentId
+          ? await db.select({ status: agents.status }).from(agents).where(and(
+              eq(agents.id, row.routine.assigneeAgentId),
+              eq(agents.companyId, row.routine.companyId),
+            )).then((rows) => rows[0] ?? null)
+          : null;
+        if (assignee?.status === "paused") {
+          await recordSuppressedAutomaticRun({
+            routine: row.routine,
+            trigger: row.trigger,
+            source: "schedule",
+            reason: "agent_paused",
             nextRunAt: claimedNextRunAt,
           });
           continue;
