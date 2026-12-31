@@ -148,6 +148,21 @@ describe("buildPluginWorkerEnv", () => {
     deploymentExposure: "public",
   };
 
+  it("forwards only granted variables to a plugin that registers no environment driver", () => {
+    const env = buildPluginWorkerEnv({
+      manifest: { capabilities: [] },
+      instanceInfo,
+      verifiedDistribution: { workerCredentialEnv: ["TEST_PROVIDER_API_KEY"] },
+      grantedEnvVars: ["PROVIDER_ORIGIN", "PROVIDER_BLANK", "PROVIDER_MISSING"],
+      processEnv: { PROVIDER_ORIGIN: "https://provider.test", PROVIDER_BLANK: " ", DATABASE_URL: "postgres://host", OPENAI_API_KEY: "openai-token", TEST_PROVIDER_API_KEY: "fixture-provider-key" },
+    });
+    expect(env).toEqual({
+      PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: "public",
+      PROVIDER_ORIGIN: "https://provider.test",
+    });
+  });
+
   it("passes only model provider keys through to environment driver plugins", () => {
     const env = buildPluginWorkerEnv({
       manifest: { capabilities: ["environment.drivers.register"] },
@@ -190,7 +205,7 @@ describe("buildPluginWorkerEnv", () => {
 
   it("does not pass provider keys to non-environment plugins", () => {
     const env = buildPluginWorkerEnv({
-      manifest: { capabilities: ["ui.slots.register"] },
+      manifest: { capabilities: ["ui.sidebar.register"] },
       instanceInfo,
       processEnv: {
         OPENAI_API_KEY: "openai-token",
@@ -273,6 +288,22 @@ describe("buildPluginWorkerEnv", () => {
       DAYTONA_API_KEY: "daytona-token",
     });
   });
+
+  it.each([null, "/app/packages/plugins/distribution/fixture", "/operator/plugins/fixture"])(
+    "denies catalog credentials without verified image provenance for %s",
+    (packagePath) => {
+      expect(buildPluginWorkerEnv({
+        manifest: {
+          capabilities: ["environment.drivers.register"],
+          environmentDrivers: [{ driverKey: "fixture-tasks" }],
+        },
+        packageName: "@paperclipai/plugin-image-fixture",
+        packagePath,
+        instanceInfo,
+        processEnv: { TEST_PROVIDER_API_KEY: "fixture-provider-key" },
+      })).not.toHaveProperty("TEST_PROVIDER_API_KEY");
+    },
+  );
 
   it("passes the credential to a first-party plugin installed from the bundled catalog", () => {
     const env = buildPluginWorkerEnv({
@@ -612,6 +643,33 @@ describeEmbeddedPostgres("plugin database namespaces", () => {
       .from(pluginMigrations)
       .where(and(eq(pluginMigrations.pluginId, pluginId), eq(pluginMigrations.status, "applied")));
     expect(migrations).toHaveLength(1);
+  });
+
+  it("binds an array parameter as one Postgres array, past the 1664-entry ROW limit", async () => {
+    const pluginManifest = manifest();
+    const namespace = derivePluginDatabaseNamespace(pluginManifest.id);
+    const packageRoot = await createPluginPackage(
+      pluginManifest,
+      `CREATE TABLE ${namespace}.notes (id uuid PRIMARY KEY, label text NOT NULL, tags text[] NOT NULL, meta jsonb NOT NULL);`,
+    );
+    const pluginId = await installPluginRecord(pluginManifest);
+    const pluginDb = pluginDatabaseService(db);
+    await pluginDb.applyMigrations(pluginId, pluginManifest, packageRoot);
+
+    const noteId = randomUUID();
+    await pluginDb.execute(
+      pluginId,
+      `INSERT INTO ${namespace}.notes (id, label, tags, meta) VALUES ($1, $2, $3::text[], $4::jsonb)`,
+      [noteId, "alpha", ["a", "b"], JSON.stringify({ kind: "note" })],
+    );
+
+    const ids = [...Array.from({ length: 2_999 }, () => randomUUID()), noteId];
+    const rows = await pluginDb.query<{ label: string; tags: string[]; meta: unknown }>(
+      pluginId,
+      `SELECT label, tags, meta FROM ${namespace}.notes WHERE id = ANY($1::uuid[]) AND label = $2`,
+      [ids, "alpha"],
+    );
+    expect(rows).toEqual([{ label: "alpha", tags: ["a", "b"], meta: { kind: "note" } }]);
   });
 
   it("rejects runtime writes to public core tables", async () => {

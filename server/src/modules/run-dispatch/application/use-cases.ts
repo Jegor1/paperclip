@@ -28,6 +28,8 @@ const MAX_DUE_RETRIES_PER_SWEEP = 50;
 export function createPromoteDueScheduledRetries(deps: {
   reader: ScheduledRetryReader;
   promoteScheduledRetry: ReturnType<typeof createPromoteScheduledRetry>;
+  writer?: Pick<RunDispatchWriter, "deferFailedRetry">;
+  onError?: (run: { runId: string; companyId: string }, error: unknown) => void;
 }) {
   return async function promoteDueScheduledRetries(input: { now?: Date; cutoff: Date | null }) {
     const now = input.now ?? new Date();
@@ -38,7 +40,16 @@ export function createPromoteDueScheduledRetries(deps: {
     const postCommitEffects: PostCommitEffect[] = [];
 
     for (const dueRun of dueRuns) {
-      const result = await deps.promoteScheduledRetry({ ...dueRun, now });
+      let result: PromoteScheduledRetryOutcome;
+      try {
+        result = await deps.promoteScheduledRetry({ ...dueRun, now });
+      } catch (error) {
+        // One bad retry must not block the others: report it, push it forward, go on.
+        try { deps.onError?.(dueRun, error); } catch { /* reporting is best effort */ }
+        try { await deps.writer?.deferFailedRetry?.({ runId: dueRun.runId, companyId: dueRun.companyId, now }); }
+        catch (deferError) { try { deps.onError?.(dueRun, deferError); } catch { /* best effort */ } }
+        continue;
+      }
       if (result.outcome !== "promoted") continue;
       runIds.push(dueRun.runId);
       postCommitEffects.push(...result.postCommitEffects);
@@ -53,6 +64,7 @@ export function createCancelStaleQueuedRun(deps: { writer: RunDispatchWriter }) 
     runId: string;
     companyId: string;
     expectedStatus: "queued" | "running";
+    issueId?: string;
     now?: Date;
   }) => deps.writer.cancelStaleQueuedRun({ ...input, now: input.now ?? new Date() });
 }

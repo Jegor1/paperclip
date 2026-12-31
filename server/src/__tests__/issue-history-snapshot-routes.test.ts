@@ -1,0 +1,105 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agents,
+  companies,
+  companyMemberships,
+  createDb,
+  issueComments,
+  issues,
+  principalPermissionGrants,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const describePostgres = support.supported ? describe : describe.skip;
+type Db = ReturnType<typeof createDb>;
+let activityRoutes: typeof import("../routes/activity.js").activityRoutes;
+
+async function createApp(db: Db, actor: Express.Request["actor"]) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = actor;
+    next();
+  });
+  app.use("/api", activityRoutes(db));
+  app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(error.status ?? 500).json({ error: error.message ?? "Internal server error" });
+  });
+  return app;
+}
+
+describePostgres("issue history snapshot route", () => {
+  let db!: Db;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    ({ activityRoutes } = await import("../routes/activity.js"));
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-history-snapshot-");
+    db = createDb(tempDb.connectionString);
+  });
+
+  afterEach(async () => {
+    await db.delete(activityLog);
+    await db.delete(issueComments);
+    await db.delete(principalPermissionGrants);
+    await db.delete(companyMemberships);
+    await db.delete(issues);
+    await db.delete(agents);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => tempDb?.cleanup());
+
+  it("reconstructs historical status, grants only to the permitted agent", async () => {
+    const company = await db.insert(companies).values({
+      name: "History Company",
+      issuePrefix: `HI${randomUUID().slice(0, 6).toUpperCase()}`,
+    }).returning().then((rows) => rows[0]!);
+    const [allowed, denied] = await db.insert(agents).values([1, 2].map((i) => ({
+      companyId: company.id, name: `Agent ${i}`, role: "engineer", status: "active" as const,
+      adapterType: "process", adapterConfig: {}, runtimeConfig: {},
+    }))).returning();
+    await db.insert(companyMemberships).values([allowed!, denied!].map((agent) => ({
+      companyId: company.id, principalType: "agent", principalId: agent.id, status: "active", membershipRole: "member",
+    })));
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "agent", principalId: allowed!.id,
+      permissionKey: "audit:view_issue_history", scope: null, grantedByUserId: null,
+    });
+    const issue = await db.insert(issues).values({
+      companyId: company.id, identifier: `${company.issuePrefix}-1`, title: "Fermo",
+      status: "done", priority: "medium", createdAt: new Date("2026-12-20T00:00:00Z"),
+    }).returning().then((rows) => rows[0]!);
+    const log = (at: string, prev: string, next: string) => db.insert(activityLog).values({
+      companyId: company.id, actorType: "agent", actorId: allowed!.id, action: "issue.updated",
+      entityType: "issue", entityId: issue.id, details: { status: next, _previous: { status: prev } },
+      createdAt: new Date(at),
+    });
+    await log("2026-12-26T23:00:00Z", "todo", "blocked"); // inside window
+    await log("2026-12-27T09:00:00Z", "blocked", "done"); // after window
+
+    const url = `/api/companies/${company.id}/issues/history-snapshot?from=2026-12-26T21:00:00Z&to=2026-12-27T07:00:00Z`;
+    const ok = await request(await createApp(db, {
+      type: "agent", agentId: allowed!.id, companyId: company.id, runId: undefined, source: "agent_jwt",
+    })).get(url);
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect(ok.body.items).toHaveLength(1);
+    expect(ok.body.items[0]).toMatchObject({ statusAtFrom: "todo", statusAtTo: "blocked" });
+    expect(ok.body.items[0].transitions).toHaveLength(1);
+    expect(ok.body.items[0].lastProgressAt).toBeTruthy();
+
+    const no = await request(await createApp(db, {
+      type: "agent", agentId: denied!.id, companyId: company.id, runId: undefined, source: "agent_jwt",
+    })).get(url);
+    expect(no.status).toBe(403);
+    const audit = await request(await createApp(db, {
+      type: "agent", agentId: allowed!.id, companyId: company.id, runId: undefined, source: "agent_jwt",
+    })).get(`/api/companies/${company.id}/audit/agent-actions`);
+    expect(audit.status).toBe(403);
+  });
+});

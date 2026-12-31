@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { readLinuxProcessStartedAt, type LinuxProcessStartOptions } from "../vendor/paperclip-runner/index.js";
+import type { LinuxProcessStartOptions } from "../vendor/paperclip-runner/live/linux-process-start.js";
 import {
   resolvePaperclipHomeDir,
   resolvePaperclipInstanceId,
@@ -186,6 +186,7 @@ export async function readProcessStartedAt(
   const runCommand = options.runCommand ?? runProcessCommand;
 
   if (platform === "linux") {
+    const { readLinuxProcessStartedAt } = await import("../vendor/paperclip-runner/live/linux-process-start.js");
     return readLinuxProcessStartedAt(pid, options.linuxProcessStart);
   }
 
@@ -639,4 +640,21 @@ export function shouldHonorHotRestartIntentForProcess(
   pid = process.pid,
 ) {
   return !intent.drainRequired && intent.previousServerPid === pid;
+}
+
+/**
+ * AGE-7480: admission is closed from the moment a restart intent for THIS process is on disk
+ * (written before the stop signal) until the process exits, so no run can start in the window
+ * between the intent and the shutdown snapshot. Unreadable intents fail open: they cannot be
+ * attributed to this process, and the normal shutdown flag still closes admission at SIGTERM.
+ */
+export async function isHotRestartAdmissionClosed(
+  options: { homeDir?: string; pid?: number } = {},
+): Promise<boolean> {
+  try {
+    const intent = await readHotRestartIntent(options.homeDir);
+    return intent !== null && intent.previousServerPid === (options.pid ?? process.pid);
+  } catch {
+    return false;
+  }
 }

@@ -125,11 +125,13 @@ describe("workspace restore merge", () => {
     );
 
     await mergeDirectoryWithBaseline({
+      checkRepositories: false,
       baseline,
       sourceDir: sourceADir,
       targetDir,
     });
     await mergeDirectoryWithBaseline({
+      checkRepositories: false,
       baseline,
       sourceDir: sourceBDir,
       targetDir,
@@ -155,7 +157,7 @@ describe("workspace restore merge", () => {
       await rm(path.join(targetDir, "replaced"), { recursive: true });
       await writeFile(path.join(targetDir, "replaced"), "host change");
       await writeFile(path.join(sourceDir, "other.txt"), "sandbox change");
-      await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir });
+      await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir, targetDir });
       expect(await readFile(path.join(targetDir, "replaced"), "utf8")).toBe("host change");
       expect(await readFile(path.join(targetDir, "other.txt"), "utf8")).toBe("sandbox change");
     } finally { await disposeDirectorySnapshot(baseline); }
@@ -181,6 +183,86 @@ describe("workspace restore merge", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  describe("entries removed by a concurrent writer during capture", () => {
+    async function captureWhileRemoving(
+      removeAt: "before-lstat" | "after-lstat",
+      setup: (rootDir: string) => Promise<string>,
+    ) {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-merge-"));
+      cleanupDirs.push(rootDir);
+      await writeFile(path.join(rootDir, "kept.txt"), "kept");
+      const vanishing = await setup(rootDir);
+      const lstatSpy = vi.spyOn(fsPromises, "lstat").mockImplementation(async (target, ...rest) => {
+        if (target !== vanishing) return lstat(target, ...rest);
+        if (removeAt === "before-lstat") await rm(vanishing, { recursive: true, force: true });
+        const stats = await lstat(target, ...rest);
+        await rm(vanishing, { recursive: true, force: true });
+        return stats;
+      });
+      try {
+        return await captureDirectorySnapshot(rootDir, { exclude: [] });
+      } finally { lstatSpy.mockRestore(); }
+    }
+
+    it("omits a listed file that is renamed away before it is read", async () => {
+      const snapshot = await captureWhileRemoving("before-lstat", async (rootDir) => {
+        await mkdir(path.join(rootDir, "tests", "runner-e2e"), { recursive: true });
+        const temporary = path.join(rootDir, "tests", "runner-e2e", ".paperclip-merge-d3bcd290-dd7e-47bf-b2cd-7d2eb1d2b7f2");
+        await writeFile(temporary, "in flight");
+        return temporary;
+      });
+
+      expect(snapshot.entries.get("kept.txt")).toMatchObject({ kind: "file" });
+      expect(snapshot.entries.get("tests/runner-e2e")).toEqual({ kind: "dir" });
+      expect(snapshot.entries.has("tests/runner-e2e/.paperclip-merge-d3bcd290-dd7e-47bf-b2cd-7d2eb1d2b7f2")).toBe(false);
+    });
+
+    it("omits a file that is removed before its contents are hashed", async () => {
+      const snapshot = await captureWhileRemoving("after-lstat", async (rootDir) => {
+        const file = path.join(rootDir, "removed.txt");
+        await writeFile(file, "removed");
+        return file;
+      });
+
+      expect(snapshot.entries.get("kept.txt")).toMatchObject({ kind: "file" });
+      expect(snapshot.entries.has("removed.txt")).toBe(false);
+    });
+
+    it("omits the children of a directory that is removed before it is opened", async () => {
+      const snapshot = await captureWhileRemoving("after-lstat", async (rootDir) => {
+        const dir = path.join(rootDir, "removed");
+        await mkdir(dir);
+        await writeFile(path.join(dir, "child.txt"), "child");
+        return dir;
+      });
+
+      expect(snapshot.entries.get("kept.txt")).toMatchObject({ kind: "file" });
+      expect(snapshot.entries.has("removed/child.txt")).toBe(false);
+    });
+
+    it("still fails when the capture root itself is missing", async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-merge-"));
+      cleanupDirs.push(rootDir);
+
+      await expect(captureDirectorySnapshot(path.join(rootDir, "missing"), { exclude: [] }))
+        .rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("still fails on errors other than a vanished entry", async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-merge-"));
+      cleanupDirs.push(rootDir);
+      const unreadable = path.join(rootDir, "unreadable.txt");
+      await writeFile(unreadable, "secret");
+      const lstatSpy = vi.spyOn(fsPromises, "lstat").mockImplementation(async (target, ...rest) => {
+        if (target === unreadable) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        return lstat(target, ...rest);
+      });
+      try {
+        await expect(captureDirectorySnapshot(rootDir, { exclude: [] })).rejects.toMatchObject({ code: "EACCES" });
+      } finally { lstatSpy.mockRestore(); }
+    });
   });
 
   describe("classifyWorkspaceRestoreFailure", () => {
@@ -305,7 +387,7 @@ describe("workspace restore merge", () => {
 
         await chmod(readOnlyParent, 0o500);
         try {
-          await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir });
+          await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir, targetDir });
         } finally {
           // Restore write access so the outer afterEach can remove rootDir.
           await chmod(readOnlyParent, 0o700).catch(() => undefined);
@@ -804,11 +886,11 @@ describe("conflict-preserving directory restore", () => {
       await writeFile(path.join(source, "conflict"), "incoming");
       await writeFile(path.join(source, "independent"), "also incoming");
       await writeFile(path.join(target, "conflict"), "board");
-      await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" })).rejects.toMatchObject({ code: "DIRECTORY_MERGE_CONFLICT", paths: ["conflict"] });
+      await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" })).rejects.toMatchObject({ code: "DIRECTORY_MERGE_CONFLICT", paths: ["conflict"] });
       await expect(stat(path.join(target, "independent"))).rejects.toMatchObject({ code: "ENOENT" });
       await writeFile(path.join(target, "conflict"), "baseline");
-      await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject", afterApply: async () => { throw new Error("receipt interrupted"); } })).rejects.toThrow("receipt interrupted");
-      await mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" });
+      await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject", afterApply: async () => { throw new Error("receipt interrupted"); } })).rejects.toThrow("receipt interrupted");
+      await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" });
       expect(await readFile(path.join(target, "independent"), "utf8")).toBe("also incoming");
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -821,7 +903,7 @@ describe("conflict-preserving directory restore", () => {
       const baseline = await captureDirectorySnapshot(target);
       await mkdir(source);
       await writeFile(path.join(target, "folder", "new"), "concurrent");
-      await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" })).rejects.toMatchObject({ paths: ["folder/new"] });
+      await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" })).rejects.toMatchObject({ paths: ["folder/new"] });
       expect(await readFile(path.join(target, "folder", "new"), "utf8")).toBe("concurrent");
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -838,7 +920,7 @@ it("strict preflight preserves excluded descendants when a directory becomes a f
     await mkdir(source);
     await writeFile(path.join(source, "folder"), "replacement");
     await writeFile(path.join(source, "independent"), "must not partially apply");
-    await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" }))
+    await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target, conflictPolicy: "reject" }))
       .rejects.toMatchObject({ code: "DIRECTORY_MERGE_CONFLICT", paths: expect.arrayContaining(["folder/node_modules/keep"]) });
     expect(await readFile(path.join(target, "folder", "node_modules", "keep"), "utf8")).toBe("excluded contents");
     await expect(stat(path.join(target, "independent"))).rejects.toMatchObject({ code: "ENOENT" });

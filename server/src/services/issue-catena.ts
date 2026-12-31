@@ -1,6 +1,8 @@
 // Catena autonoma (AGE-5208): quando un task passa a done o cancelled, Paperclip avvisa chi lo aspettava.
 // - Task che lo aveva come bloccante: commento di sistema; a `done` e con assegnatario agente attivo, wake subito.
-//   A `cancelled` il blocco resta irrisolto per Paperclip: solo commento («annullato: il blocco resta, decidi»), niente wake.
+//   A `cancelled` il legame si chiude (AGE-8897) ma il lavoro NON è stato fatto: qui solo commento
+//   («annullato, lavoro non fatto: decidi»); la wake «blocco annullato» con esito `cancelled` e motivo la manda
+//   issueService.update dopo il commit (issue_blocker_cancelled, AGE-7104, AGE-9022).
 // - Task padre: commento sempre; wake solo quando tutti i figli sono chiusi (se Paperclip lo ha già fatto con
 //   issue_children_completed, la route non lo duplica).
 // Assegnatario utente o agente in pausa/dismesso: solo commento. Il wake è quello di Paperclip (heartbeat.wakeup).
@@ -23,7 +25,7 @@ const AGENTE_NON_SVEGLIABILE = new Set(["paused", "terminated", "pending_approva
 export function chainComment(identifier: string, closedStatus: string, motivo: ChainTarget["motivo"]): string {
   if (closedStatus === "cancelled") {
     return motivo === "bloccante"
-      ? `${identifier} annullato: il blocco resta, decidi`
+      ? `${identifier} annullato, lavoro non fatto: il blocco non trattiene più questo task, decidi se procedere senza, sostituirlo o annullare`
       : `${identifier} annullato: decidi come proseguire`;
   }
   return `${identifier} chiuso: riprendi`;
@@ -97,6 +99,8 @@ export async function resumeChain(input: {
   closed: { id: string; identifier: string | null; status: string };
   targets: ChainTarget[];
   agentStatus: (agentId: string) => Promise<string | null>;
+  isReady: (issueId: string) => Promise<boolean>;
+  setTodo: (issueId: string) => Promise<boolean>;
   addComment: (issueId: string, body: string) => Promise<{ id: string } | null>;
   onError?: (issueId: string, err: unknown) => void;
 }): Promise<Array<{ issueId: string; agentId: string; commentId: string | null; motivo: ChainTarget["motivo"] }>> {
@@ -107,6 +111,13 @@ export async function resumeChain(input: {
     if (visti.has(t.id) || t.id === input.closed.id) continue;
     visti.add(t.id);
     try {
+      // The first closed blocker is not enough when a task has several blockers.
+      // Move the task before emitting its wake, so the assignee can check it out.
+      if (t.motivo === "bloccante" && t.status === "blocked" && input.closed.status === "done") {
+        if (!(await input.isReady(t.id))) continue;
+        if (!(await input.setTodo(t.id))) continue;
+        t.status = "todo";
+      }
       const stato = t.assigneeAgentId ? await input.agentStatus(t.assigneeAgentId) : null;
       const azione = decideChainAction(t, stato, input.closed.status);
       if (!azione.comment) continue;

@@ -9,7 +9,13 @@ import { approvalComments, approvals } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import {
+  assertCanResolveRecordReviewBoardApproval,
+  syncRecordReviewFromBoardApproval,
+} from "./coordination/reviews.js";
 
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 export function approvalRecords(db: Db) {
@@ -63,8 +69,9 @@ export function approvalRecords(db: Db) {
 
     // Cancel an open (pending/revision_requested) approval without a board
     // decision — e.g. when its paired agent is terminated during duplicate
-    // cleanup. Idempotent: a no-op on already-resolved approvals.
-    cancel: async (id: string, reason?: string | null) => {
+    // cleanup, or when a person withdraws it as out of date (PAP-749). It is
+    // never an approval. Idempotent: a no-op (null) on already-resolved approvals.
+    cancel: async (id: string, reason?: string | null, options: { cancelledByUserId?: string | null } = {}) => {
       const now = new Date();
       const [existing] = await db.select({ companyId: approvals.companyId }).from(approvals).where(eq(approvals.id, id));
       if (!existing) return null;
@@ -74,6 +81,7 @@ export function approvalRecords(db: Db) {
         .set({
           status: "cancelled",
           decisionNote: reason ?? null,
+          ...(options.cancelledByUserId ? { decidedByUserId: options.cancelledByUserId } : {}),
           decidedAt: now,
           updatedAt: now,
         })
@@ -84,15 +92,72 @@ export function approvalRecords(db: Db) {
       return updated;
     },
 
+    // Withdraw a still-pending request_board_approval on behalf of the agent
+    // that requested it. Closes it as cancelled without a board decision
+    // (decidedByUserId stays null). Returns null when the guarded update
+    // matched nothing (already resolved, other requester or other type).
+    // The status change and its approval.withdrawn audit commit together, so a
+    // failed audit leaves the approval pending and a retry can withdraw it.
+    withdraw: async (id: string, requestedByAgentId: string, reason: string, runId?: string | null) => {
+      const publications: ActivityPublication[] = [];
+      const [existing] = await db.select({ companyId: approvals.companyId }).from(approvals).where(eq(approvals.id, id));
+      if (!existing) return null;
+      const withdrawn = await writeApprovalChange(db, existing.companyId, async (txDb) => {
+        const now = new Date();
+        const updated = await txDb
+          .update(approvals)
+          .set({
+            status: "cancelled",
+            decisionNote: reason,
+            decidedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(approvals.id, id),
+              eq(approvals.type, "request_board_approval"),
+              eq(approvals.status, "pending"),
+              eq(approvals.requestedByAgentId, requestedByAgentId),
+            ),
+          )
+          .returning()
+          .then((rows) => rows[0] ?? null);
+        if (!updated) return null;
+        await logActivity(txDb, {
+          companyId: updated.companyId,
+          actorType: "agent",
+          actorId: requestedByAgentId,
+          agentId: requestedByAgentId,
+          runId: runId ?? null,
+          action: "approval.withdrawn",
+          entityType: "approval",
+          entityId: updated.id,
+          details: { type: updated.type, reason },
+        }, publications);
+        return updated;
+      }, { approvalId: id });
+      publications.forEach(publishActivity);
+      return withdrawn;
+    },
+
     requestRevision: async (id: string, decidedByUserId: string, decisionNote?: string | null) => {
       const existing = await getExistingApproval(id);
       assertNotVerificationChange(existing);
       if (existing.status !== "pending") {
         throw unprocessable("Only pending approvals can request revision");
       }
+      if (existing.payload?.kind === "record_requirement_review") {
+        await assertCanResolveRecordReviewBoardApproval({
+          db,
+          approvalId: id,
+          userId: decidedByUserId,
+        });
+      }
 
+      // Guarded on pending: a concurrent withdraw/resolve between the read and
+      // this update must not be overwritten with a board decision.
       const now = new Date();
-      return writeApprovalChange(db, existing.companyId, tx => tx
+      const updated = await writeApprovalChange(db, existing.companyId, tx => tx
         .update(approvals)
         .set({
           status: "revision_requested",
@@ -101,9 +166,22 @@ export function approvalRecords(db: Db) {
           decidedAt: now,
           updatedAt: now,
         })
-        .where(eq(approvals.id, id))
+        .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
         .returning()
-        .then((rows) => rows[0]), { approvalId: id });
+        .then((rows) => rows[0] ?? null), { approvalId: id });
+      if (!updated) {
+        throw unprocessable("Only pending approvals can request revision");
+      }
+      if (existing.payload?.kind === "record_requirement_review") {
+        await syncRecordReviewFromBoardApproval({
+          db,
+          approvalId: id,
+          status: "revision_requested",
+          userId: decidedByUserId,
+          note: decisionNote ?? null,
+        });
+      }
+      return updated;
     },
 
     resubmit: async (id: string, payload?: Record<string, unknown>) => {
@@ -129,20 +207,22 @@ export function approvalRecords(db: Db) {
         .then((rows) => rows[0]), { approvalId: id });
     },
 
-    listComments: async (approvalId: string) => {
-      const existing = await getExistingApproval(approvalId);
-      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
-      return db
-        .select()
-        .from(approvalComments)
-        .where(
-          and(
-            eq(approvalComments.approvalId, approvalId),
-            eq(approvalComments.companyId, existing.companyId),
-          ),
-        )
-        .orderBy(asc(approvalComments.createdAt))
-        .then((comments) => comments.map((comment) => redactApprovalComment(comment, censorUsernameInLogs)));
+    listComments: async (approvalId: string, options?: { companyId?: string }) => {
+      const companyId = options?.companyId ?? (await getExistingApproval(approvalId)).companyId;
+      const [{ censorUsernameInLogs }, comments] = await Promise.all([
+        instanceSettings.getGeneral(),
+        db
+          .select()
+          .from(approvalComments)
+          .where(
+            and(
+              eq(approvalComments.approvalId, approvalId),
+              eq(approvalComments.companyId, companyId),
+            ),
+          )
+          .orderBy(asc(approvalComments.createdAt)),
+      ]);
+      return comments.map((comment) => redactApprovalComment(comment, censorUsernameInLogs));
     },
 
     addComment: async (
@@ -204,9 +284,48 @@ export function approvalService(db: Db) {
     assertNotVerificationChange(approval);
     if (approval.type === "hire_agent") {
       const result = await decideHire({ approvalId: id }, status, userId, note);
+      if (result?.applied) {
+        void decisionPrioritizationService(db)
+          .recordBehaviorForCard({
+            companyId: approval.companyId,
+            userId,
+            sourceKind: "approval",
+            sourceId: id,
+            action: "resolved",
+          })
+          .catch(() => {});
+      }
       return { approval: result!.approval!, applied: result!.applied };
     }
-    return resolveApproval(id, status, userId, note);
+    if (approval.payload?.kind === "record_requirement_review") {
+      await assertCanResolveRecordReviewBoardApproval({
+        db,
+        approvalId: id,
+        userId,
+      });
+    }
+    const resolved = await resolveApproval(id, status, userId, note);
+    if (resolved.applied && approval.payload?.kind === "record_requirement_review") {
+      await syncRecordReviewFromBoardApproval({
+        db,
+        approvalId: id,
+        status,
+        userId,
+        note: note ?? null,
+      });
+    }
+    if (resolved.applied) {
+      void decisionPrioritizationService(db)
+        .recordBehaviorForCard({
+          companyId: approval.companyId,
+          userId,
+          sourceKind: "approval",
+          sourceId: id,
+          action: "resolved",
+        })
+        .catch(() => {});
+    }
+    return resolved;
   }
   return { ...records,
     approveHire: (agentId: string, userId: string, note?: string | null) => decideHire(agentId, "approved", userId, note),

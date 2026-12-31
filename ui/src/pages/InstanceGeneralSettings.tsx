@@ -2,21 +2,30 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PatchInstanceGeneralSettings, BackupRetentionPolicy } from "@paperclipai/shared";
 import {
+  hidesExperimentalSetting,
   DAILY_RETENTION_PRESETS,
   WEEKLY_RETENTION_PRESETS,
   MONTHLY_RETENTION_PRESETS,
   DEFAULT_BACKUP_RETENTION,
+  DEFAULT_GLOBAL_RUNNING_RUNS,
+  MAX_GLOBAL_RUNNING_RUNS,
+  MIN_GLOBAL_RUNNING_RUNS,
 } from "@paperclipai/shared";
 import { LogOut, SlidersHorizontal } from "lucide-react";
+import { describeError } from "@/api/errors";
+import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ModeBadge } from "@/components/access/ModeBadge";
 import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -39,11 +48,18 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
   });
+  const generalView = useQueryView(generalQuery);
   const healthQuery = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
-    retry: false,
   });
+  const healthView = useQueryView(healthQuery);
+  const isWaitingForSettings =
+    generalQuery.isLoading ||
+    !isQueryViewSettled(generalView.kind) ||
+    healthQuery.isLoading ||
+    !isQueryViewSettled(healthView.kind);
+  usePageContentReady(!isWaitingForSettings);
 
   const updateGeneralMutation = useMutation({
     mutationFn: instanceSettingsApi.updateGeneral,
@@ -57,21 +73,23 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       await queryClient.invalidateQueries({ queryKey: queryKeys.instance.generalSettings });
     },
     onError: (error) => {
-      setActionError(error instanceof Error ? error.message : "Failed to update general settings.");
+      setActionError(describeError(error).body);
     },
   });
 
-  if (generalQuery.isLoading || healthQuery.isLoading) {
+  if (isWaitingForSettings) {
     return <div className="text-sm text-muted-foreground">Loading general settings...</div>;
   }
 
-  if (generalQuery.error) {
+  if (generalView.kind === "error") {
     return (
-      <div className="text-sm text-destructive">
-        {generalQuery.error instanceof Error
-          ? generalQuery.error.message
-          : "Failed to load general settings."}
-      </div>
+      <QueryErrorState
+        size={embedded ? "panel" : "page"}
+        error={generalQuery.error}
+        action="load general settings"
+        onRetry={generalView.retry}
+        retrying={generalView.isFetching}
+      />
     );
   }
 
@@ -81,10 +99,13 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
+  const maxGlobalRunningRuns = generalQuery.data?.maxGlobalRunningRuns ?? DEFAULT_GLOBAL_RUNNING_RUNS;
+  const showMaxGlobalRunningRuns = !hiddenSettings.has("instance.general.maxGlobalRunningRuns");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
+    ...(showMaxGlobalRunningRuns ? ["run concurrency"] : []),
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
@@ -92,11 +113,9 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const topicSummary = visibleTopics.length > 2
     ? `${visibleTopics.slice(0, -1).join(", ")}, and ${visibleTopics[visibleTopics.length - 1]}`
     : visibleTopics.join(" and ");
-  const visibleActionError = signOutMutation.error instanceof Error
-    ? signOutMutation.error.message
-    : signOutMutation.error
-      ? "Failed to sign out."
-      : actionError;
+  const visibleActionError = signOutMutation.error
+    ? describeError(signOutMutation.error).body
+    : actionError;
 
   return (
     <div className={embedded ? "space-y-8" : "max-w-4xl space-y-8"}>
@@ -131,9 +150,9 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
           </div>
           <div className="text-sm text-muted-foreground">
             {healthQuery.data?.deploymentMode === "local_trusted"
-              ? "Local trusted mode is optimized for a local operator. Browser requests run as local board context and no sign-in is required."
+              ? "Local trusted mode is optimized for a local operator. Browser requests run as the local user and no sign-in is required."
               : healthQuery.data?.deploymentExposure === "public"
-                ? "Authenticated public mode requires sign-in for board access and is intended for public URLs."
+                ? "Authenticated public mode requires sign-in for user access and is intended for public URLs."
                 : "Authenticated private mode requires sign-in and is intended for LAN, VPN, or other private-network deployments."}
           </div>
           <div className="grid gap-3 md:grid-cols-3">
@@ -152,6 +171,31 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
           </div>
         </div>
       </section>
+      )}
+
+      {showMaxGlobalRunningRuns && (
+      <section>
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Global running runs limit</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Maximum number of agent runs executing at the same time across the whole instance, from{" "}
+              {MIN_GLOBAL_RUNNING_RUNS} to {MAX_GLOBAL_RUNNING_RUNS}. Extra runs wait in the queue. Lowering it does
+              not stop runs already executing. Default {DEFAULT_GLOBAL_RUNNING_RUNS}.
+            </p>
+          </div>
+          <GlobalRunLimitField
+            key={maxGlobalRunningRuns}
+            current={maxGlobalRunningRuns}
+            disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+            onSave={(value) => updateGeneralMutation.mutate({ maxGlobalRunningRuns: value })}
+          />
+        </div>
+      </section>
+      )}
+
+      {!hidesExperimentalSetting(hiddenSettings, "enableGrokBot") && (
+        <GrokBotSetting />
       )}
 
       {showCensorUsernameInLogs && (
@@ -386,11 +430,105 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   );
 }
 
+function GlobalRunLimitField({
+  current,
+  disabled,
+  onSave,
+}: {
+  current: number;
+  disabled: boolean;
+  onSave: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(current));
+  const parsed = Number(draft);
+  const valid = /^\d+$/.test(draft.trim())
+    && parsed >= MIN_GLOBAL_RUNNING_RUNS
+    && parsed <= MAX_GLOBAL_RUNNING_RUNS;
+  return (
+    <form
+      className="flex shrink-0 items-center gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (valid && parsed !== current) onSave(parsed);
+      }}
+    >
+      <Input
+        type="number"
+        inputMode="numeric"
+        min={MIN_GLOBAL_RUNNING_RUNS}
+        max={MAX_GLOBAL_RUNNING_RUNS}
+        step={1}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        disabled={disabled}
+        aria-label="Global running runs limit"
+        aria-invalid={!valid}
+        className="w-20"
+      />
+      <Button type="submit" size="sm" variant="outline" disabled={disabled || !valid || parsed === current}>
+        Save
+      </Button>
+    </form>
+  );
+}
+
 function StatusBox({ label, value }: { label: string; value: string }) {
   return (
     <div className="space-y-1">
       <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</div>
       <div className="text-sm font-medium">{value}</div>
     </div>
+  );
+}
+
+function GrokBotSetting() {
+  const client = useQueryClient();
+  const query = useQuery(focusAwareExperimentalSettingsQueryOptions);
+  const view = useQueryView(query);
+  usePageContentReady(isQueryViewSettled(view.kind));
+  const update = useMutation({
+    mutationFn: (enabled: boolean) => instanceSettingsApi.updateExperimental({ enableGrokBot: enabled }),
+    onSuccess: async (settings) => {
+      client.setQueryData(queryKeys.instance.experimentalSettings, settings);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: queryKeys.instance.experimentalSettings }),
+        client.invalidateQueries({ queryKey: queryKeys.adapters.all }),
+        client.invalidateQueries({ queryKey: queryKeys.health }),
+      ]);
+    },
+  });
+  if (view.kind === "error") {
+    return (
+      <QueryErrorState
+        size="panel"
+        error={query.error}
+        action="load Grok Bot settings"
+        onRetry={view.retry}
+        retrying={view.isFetching}
+      />
+    );
+  }
+  if (!query.data) return <p className="text-sm text-muted-foreground">Loading Grok Bot settings...</p>;
+  const { enableGrokBot, managedKeys } = query.data;
+  const managed = managedKeys?.enableGrokBot?.managed === true;
+  return (
+    <section className="flex items-start justify-between gap-4">
+      <div className="space-y-1.5">
+        <h2 className="text-sm font-semibold">Grok Bot</h2>
+        <p className="max-w-2xl text-sm text-muted-foreground">
+          Allow organizations on this instance to connect an existing Grok Bot. Requires authenticated public HTTPS.
+          Grok does not report usage or costs. Turning this off stops new assignments and blocks calls from connected
+          Bots.
+        </p>
+        {managed && <p className="text-sm text-muted-foreground">Managed by your hosting operator.</p>}
+        {update.error && <p role="alert" className="text-sm text-destructive">{describeError(update.error).body}</p>}
+      </div>
+      <ToggleSwitch
+        aria-label="Allow Grok Bot agents"
+        checked={enableGrokBot}
+        disabled={managed || update.isPending}
+        onCheckedChange={(checked) => update.mutate(checked)}
+      />
+    </section>
   );
 }

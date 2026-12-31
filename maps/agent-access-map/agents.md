@@ -19,6 +19,25 @@ approval activation, built-in provisioning and import preservation described
 below. The original baseline commit above still governs unrelated entries; this
 update does not claim operation-complete review or live agent verification.
 
+Native Cursor Cloud uses a server-derived `provider_api` placement after its
+complete native profile is validated. Create/update with `runner: paperclip`
+stores `defaultEnvironmentId: null`; the caller cannot supply placement, commands,
+working directories or arbitrary environment values. Only the bound
+`CURSOR_API_KEY` is passed to the qualified API proxy. Test does not acquire a
+Computer lease. Finish setup uses the same validated placement and account check;
+it does not inherit a default Computer or its warm-task lifecycle. Incomplete
+held drafts stay inactive until the complete profile passes activation validation.
+Task/run authority, company boundaries, budgets and per-turn callback scope remain enforced. Local Computer execution stays denied under
+managed-sandbox-only policy. Verify the actual saved agent and live run; a board
+Test result does not prove agent task-tool access.
+
+On managed-only instances with native Runner enabled, a server-held Cursor setup
+draft can resolve an automatic runner to the API controller before it has a
+model. Unsaved automatic Test requests use the same advertised default and still
+validate the full profile. Existing active Legacy agents and explicit Legacy
+choices do not convert automatically. A client-supplied setup flag does not grant
+draft status or bypass active model validation.
+
 ## `hire`
 
 Capability ID: `agents/hire`.
@@ -44,6 +63,22 @@ bypass hiring authorization. Source: [runner resolver](../../server/src/services
 Policy: Agent creation/configuration uses action grants, resource policies and change
 consent; some controls require a board actor.
 
+`GET /api/agents/{id}/interaction-permissions` follows configuration-read access.
+`PATCH /api/agents/{id}/interaction-permissions` is restricted to board-authenticated
+human permission managers (`users:manage_permissions`); agents cannot change it.
+Optional [interaction restrictions](../../doc/agent-interaction-permissions.md)
+can independently deny peer configuration despite a configure/suggest grant.
+
+`agents:read` permits redacted configuration, configured skills, instruction content,
+and configuration/instruction history reads. It does not permit changes, restore,
+or environment probes. `agents:configure` still includes read/write authority;
+`agents:suggest-changes` still includes reads and consented changes. Individual
+reads use the target agent and honor target-scoped grants. Agents can read their
+own redacted configuration and history without peer-read authority. Company-wide
+configuration listings require company-wide read authority. Standard-agent read
+defaults and the one-time existing-agent rollout are defined in
+[agent permission defaults](../../doc/agent-permission-defaults.md).
+
 The early wizard record (`setupId` on create) and completion of that record
 (`setupAgentId` on hire) require a board actor and company-scoped creation
 permission. Its creator can finish their own inactive setup with that permission;
@@ -54,7 +89,7 @@ An unfinished record keeps compatibility status `paused` with a
 `setup` hold and cannot receive API keys or authenticate with keys or JWTs.
 Its standard grants apply at hire. Authorized completion retries recover the
 same record and approval without changing the submitted configuration.
-Normal agent-authored hiring keeps its existing approval policy.
+Normal agent-authored hiring keeps its existing approval policy. A pending hire may propose a budget, but only board approval activates that policy. Direct creation or an immediate hire with a positive budget requires a board actor.
 
 An agent-owned plugin may prepare the draft and leave its lifecycle in
 `verifying` while that setup hold remains. Only bounded Core-issued setup probes
@@ -86,8 +121,8 @@ home feeds a zero-turn native admission Test; uncertain cleanup returns a bounde
 diagnostic and retains the credential home until physical retirement and refresh
 handoff, then performs normal writeback. This exception leaves global release
 qualification pending. UI discoverability grants no additional agent or probe
-authority. Source: [picker](../../ui/src/components/new-agent/AgentBasicsDialog.tsx)
-and [setup](../../ui/src/components/new-agent/NewAgentSetup.tsx). This scoped note
+authority. Source: [picker & modal setup](../../ui/src/components/new-agent/AgentBasicsDialog.tsx)
+and [provider auth](../../ui/src/components/provider-auth/ProviderAuthStep.tsx). This scoped note
 is source-only and does not claim a permitted-agent journey or live Antigravity
 task acceptance.
 
@@ -183,12 +218,24 @@ CLI.
 Policy: Agent creation/configuration uses action grants, resource policies and change
 consent; some controls require a board actor.
 
+Changes to the legacy `budgetMonthlyCents` field and built-in provision budget overrides require a board actor, including budget-changing rollbacks.
+
 The roster intent preserves unrelated settings, rejects stale model/connection
 previews and harness changes, and checks the full execution configuration under
 the lifecycle write lock. It uses the same configuration, company, credential,
 environment, and consent checks as other edits. It adds no agent permission or
 credential fallback. Pool and externally managed agents use their existing
 configuration surfaces. Board browser verification does not qualify agent access.
+
+Ordinary configuration PATCH requests with healthy installed AI accounts validate
+current access, compatibility and environment selection without allocating a
+computer or sending a provider prompt. Legacy-account adoption, task connection
+adoption and Copilot model verification retain their live checks. Explicit Test
+and execution keep runtime validation. This changes save latency and validation
+timing; it grants no account, environment or execution authority. The isolated
+PostgreSQL route fixtures in
+[agent-configuration-save.test.ts](../../server/src/__tests__/agent-configuration-save.test.ts)
+cover board saves and revoked-account rejection, not native-agent access.
 
 The existing-agent upgrade notice for Claude, Codex, and Grok Build uses this configuration PATCH. It does not
 grant configuration, account, or environment access. The server resolves the
@@ -270,6 +317,10 @@ Policy: Agent creation/configuration uses action grants, resource policies and c
 consent; some controls require a board actor.
 Permanent deletion is board-only. Retained case handoff references return
 `409 agent_case_history_retained` before dependency cleanup; keep the agent terminated.
+Failed configuration verification waits for a changed execution configuration
+or an authorized explicit retry. That wait does not grant an agent permission
+to retry itself, resume execution, or change configuration. Temporary verification
+outages retain automatic recovery.
 
 Evidence: `source-only` — [implementation](../../server/src/routes/agents.ts#L1395) at
 the reviewed commit above.
@@ -326,7 +377,10 @@ API: `present` — GET and PUT /api/companies/{companyId}/primary-agent/me.
 
 Agent access: `restricted` — this is the authenticated human's personal
 preference. Agent keys and native call_api use agent identity and are denied by
-the board gate; no dedicated agent selection tool is present.
+the board gate; no dedicated agent selection tool is present. Native API discovery
+directs the person to the chosen agent's profile/crown control and replacement
+confirmation; it does not impersonate the person's session or turn the Chat
+picker into a preference control.
 
 Policy: Requires board user identity, company access and active membership,
 except implicit-local board or instance administrator. Viewers may choose their
@@ -377,15 +431,15 @@ Review: `baseline`.
 
 API: `present` — GET /api/agents/{id}/keys; POST /api/agents/{id}/keys; DELETE /api/agents/{id}/keys/{keyId}.
 
-Agent access: `restricted` — key listing and mutations require board identity and agent-management authority. The CLI token agent commands use authorized board context. Ordinary agent REST/native `call_api` and public assistant capabilities do not grant key-management authority.
+Agent access: `partial` — authorized board context or agent REST/native `call_api` with a current `agents:manage_keys` grant bounded to the target agent and operation. CLI token commands use authorized board context.
 
-Policy: getAccessibleAgent checks company access and agents:create through the shared access evaluator for reads as well as mutations. Creation rejects pending_approval and terminated agents. Keys retain the creating person’s responsibleUserId; only a hash is stored and token plaintext is returned on creation. Revocation checks that the key belongs to the selected agent. Authentication separately applies agent state, revocation, scope, and responsible-user membership intersections.
+Policy: getAccessibleAgent checks company access; board reads and mutations require agents:create, while agent calls require a fresh bounded `agents:manage_keys` grant and responsible-user authority to configure the target. Creation rejects pending_approval and terminated agents. Keys retain the creating person’s responsibleUserId; only a hash is stored and token plaintext is returned on creation. Revocation checks that the key belongs to the selected agent. Authentication separately applies agent state, revocation, scope, and responsible-user membership intersections.
 
 Evidence: `source-only` — reviewed at `9ef434fe79c57d976b8b03b14c5242db270b8320`. [Keys tab](../../ui/src/pages/AgentDetail.tsx), [key routes](../../server/src/routes/agents.ts), [key service](../../server/src/services/agents.ts), [authentication](../../server/src/middleware/auth.ts), and [CLI token commands](../../cli/src/commands/client/token.ts).
 
 Verification: `not-run` — Create a disposable key as a permitted authenticated board person, prove one harmless agent read, revoke, and retry the same bearer. Assert metadata persistence, once-only token display, activity, missing management permission, agent identity denial, cross-company/cross-agent IDs, ineligible targets, and missing responsible-user binding.
 
-Gaps: Local implicit key creation does not by itself prove a usable responsible-user binding. No ordinary-agent self-management or assistant delegation path is established; browser creation and actual bearer use need live evidence.
+Gaps: Local implicit key creation does not by itself prove a usable responsible-user binding. Browser creation and actual bearer use need live evidence.
 
 ## `managed-agent-setup`
 

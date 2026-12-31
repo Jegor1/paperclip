@@ -1,3 +1,4 @@
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   agents,
@@ -359,6 +360,7 @@ describeEmbeddedPostgres("company import batches inserts", () => {
 
     // Normal (non-import) creation is unaffected: an issue the same user creates
     // after the import is not archived and shows up in their inbox.
+    await seedDepartmentOwner(db, companyId);
     const fresh = await issuesSvc.create(companyId, {
       title: "Freshly created work",
       status: "todo",

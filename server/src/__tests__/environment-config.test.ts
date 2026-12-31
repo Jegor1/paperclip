@@ -1,8 +1,52 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { plugins, type Db } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
-import { normalizeEnvironmentConfig, parseEnvironmentDriverConfig } from "../services/environment-config.ts";
+
+const mockSecretCreate = vi.hoisted(() => vi.fn());
+const mockResolveEphemeralSecret = vi.hoisted(() => vi.fn());
+const mockResolveSystemSecret = vi.hoisted(() => vi.fn());
+
+vi.mock("../services/secrets.js", () => ({
+  secretService: () => ({
+    create: mockSecretCreate,
+    resolveSecretValueForEphemeralAccess: mockResolveEphemeralSecret,
+    resolveSystemSecretValue: mockResolveSystemSecret,
+  }),
+}));
+
+import {
+  normalizeEnvironmentConfig,
+  normalizeEnvironmentConfigForPersistence,
+  normalizeEnvironmentConfigForProbe,
+  parseEnvironmentDriverConfig,
+} from "../services/environment-config.ts";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
+import azureFoundryManifest from "../../../packages/plugins/sandbox-providers/azure-foundry/src/manifest.ts";
+import azureFoundryPlugin from "../../../packages/plugins/sandbox-providers/azure-foundry/src/plugin.ts";
+import { FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY } from "../services/microsoft-foundry/environment-hydration.ts";
 
 describe("environment config helpers", () => {
+  it("uses a connected tailnet within the SSH driver and requires a complete machine selection", () => {
+    const config = { host: "100.64.0.1", username: "developer", remoteWorkspacePath: "/Users/developer/Paperclip", network: "tailscale",
+      tailscaleConnectionId: "11111111-1111-4111-8111-111111111111", tailscaleDeviceId: "stable-device-id" };
+    const normalized = normalizeEnvironmentConfig({ driver: "ssh", config });
+    expect(normalized).toMatchObject(config);
+    expect(parseEnvironmentDriverConfig({ driver: "ssh", config: normalized })).toMatchObject({ driver: "ssh", config });
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, tailscaleDeviceId: "" } })).toThrow(HttpError);
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, tailscaleConnectionId: undefined } })).toThrow(HttpError);
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, network: "direct" } })).toThrow(HttpError);
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, tailscaleAuthKey: "raw-token" } })).toThrow(HttpError);
+  });
+  it.each([undefined, true, false])("preserves SSH authentication compatibility when useHostAuth is %s", useHostAuth => {
+    const config = normalizeEnvironmentConfig({ driver: "ssh", config: {
+      host: "ssh.example.test", username: "fixture", remoteWorkspacePath: "/workspace",
+      ...(useHostAuth !== undefined ? { useHostAuth } : {}),
+    } });
+    expect(config.useHostAuth).toBe(useHostAuth);
+    expect(Object.hasOwn(config, "useHostAuth")).toBe(useHostAuth !== undefined);
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, useHostAuth: "false" } })).toThrow(HttpError);
+  });
+
   it("normalizes SSH config into its canonical stored shape", () => {
     const config = normalizeEnvironmentConfig({
       driver: "ssh",
@@ -34,6 +78,17 @@ describe("environment config helpers", () => {
       knownHosts: null,
       strictHostKeyChecking: true,
     });
+  });
+
+  it("accepts a secret-backed Tailscale machine and rejects runtime socket injection", () => {
+    const config = { host: "workstation", username: "developer", remoteWorkspacePath: "/workspace", network: "tailscale",
+      tailscaleConnectionId: "22222222-2222-4222-8222-222222222222", tailscaleDeviceId: "fixture-device",
+      tailscaleAuthKeySecretRef: { type: "secret_ref", secretId: "11111111-1111-1111-1111-111111111111", version: "latest" } };
+    expect(normalizeEnvironmentConfig({ driver: "ssh", config })).toMatchObject(config);
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, tailscaleConnectionId: undefined, tailscaleDeviceId: undefined } })).toThrow(HttpError);
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, tailscaleAuthKey: "tskey-auth-fixture" } })).toThrow(HttpError);
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, tailscaleSocket: "/tmp/other-company" } })).toThrow(HttpError);
+    expect(() => normalizeEnvironmentConfig({ driver: "ssh", config: { ...config, tailscaleAuthKeySecretRef: { ...config.tailscaleAuthKeySecretRef, version: 1 } } })).toThrow(HttpError);
   });
 
   it("rejects raw SSH private keys in the stored config shape", () => {
@@ -286,5 +341,282 @@ describe("environment config helpers", () => {
         template: "base",
       },
     });
+  });
+});
+
+describe("azure-foundry environment persistence & probe normalization (real plugin validator)", () => {
+  const companyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const pluginId = "99999999-9999-4999-8999-999999999999";
+  const connId = "11111111-1111-4111-8111-111111111111";
+  const grantId = "22222222-2222-4222-8222-222222222222";
+  const connSecretId = "33333333-3333-4333-8333-333333333333";
+  const pickerSecretId = "44444444-4444-4444-8444-444444444444";
+  const tenantId = "55555555-5555-4555-8555-555555555555";
+  const clientId = "66666666-6666-4666-8666-666666666666";
+  const projectEndpoint = "https://contoso.services.ai.azure.com/api/projects/prod-proj";
+
+  function makeFoundryEnvironmentDb(authMode: "entra_service_principal" | "api_key" = "entra_service_principal"): Db {
+    const pluginRow = {
+      id: pluginId,
+      pluginKey: azureFoundryManifest.id,
+      packageName: "@paperclipai/plugin-azure-foundry",
+      version: azureFoundryManifest.version,
+      status: "ready",
+      installOrder: 1,
+      manifestJson: azureFoundryManifest,
+    };
+    const foundryRouting =
+      authMode === "entra_service_principal"
+        ? {
+            projectEndpoint,
+            authMode: "entra_service_principal",
+            tenantId,
+            clientId,
+          }
+        : {
+            projectEndpoint,
+            authMode: "api_key",
+          };
+    const joinedConnectionRow = {
+      connection: {
+        id: connId,
+        companyId,
+        name: "Contoso Foundry",
+        connectionPurpose: "ai",
+        enabled: true,
+        status: "active",
+        healthStatus: "ok",
+        config: {
+          ai: {
+            provider: "openai",
+            method: "api_key",
+            routing: {
+              kind: "microsoft-foundry",
+              protocol: "responses",
+              auth: "bearer",
+              foundry: foundryRouting,
+              models: [{ id: "gpt-5.4" }],
+            },
+          },
+        },
+      },
+      grant: {
+        id: grantId,
+        companyId,
+        connectionId: connId,
+        kind: "organization",
+        subjectUserId: null,
+        status: "active",
+        credentialSecretRefs: [
+          {
+            secretId: connSecretId,
+            configPath: "ai.credential",
+            versionSelector: "latest",
+          },
+        ],
+      },
+    };
+
+    return {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) {
+            return {
+              where: () => ({
+                orderBy: async () => [pluginRow],
+              }),
+              orderBy: async () => [pluginRow],
+            };
+          }
+          return {
+            innerJoin: () => ({
+              where: async () => [joinedConnectionRow],
+            }),
+            where: () =>
+              Object.assign(Promise.resolve([]), {
+                limit: async () => [
+                  {
+                    id: connSecretId,
+                    latestVersion: 1,
+                  },
+                ],
+              }),
+          };
+        },
+      }),
+    } as unknown as Db;
+  }
+
+  function makeRealAzureFoundryWorkerManager(): PluginWorkerManager {
+    return {
+      isRunning: (id: string) => id === pluginId,
+      call: vi.fn(async (_id: string, method: string, params: unknown) => {
+        if (method === "environmentValidateConfig") {
+          return await azureFoundryPlugin.definition.onEnvironmentValidateConfig!(
+            params as Parameters<NonNullable<typeof azureFoundryPlugin.definition.onEnvironmentValidateConfig>>[0],
+          );
+        }
+        throw new Error(`Unexpected worker call: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+  }
+
+  beforeEach(() => {
+    mockSecretCreate.mockReset();
+    mockResolveEphemeralSecret.mockReset();
+    mockResolveSystemSecret.mockReset();
+  });
+
+  it("saves an azure-foundry environment linked to connectionId without clientSecret/apiKey and persists no duplicate secrets", async () => {
+    const workerManager = makeRealAzureFoundryWorkerManager();
+
+    const persistedEntra = await normalizeEnvironmentConfigForPersistence({
+      db: makeFoundryEnvironmentDb("entra_service_principal"),
+      operation: "create",
+      companyId,
+      environmentName: "Foundry Entra Sandbox",
+      driver: "sandbox",
+      secretProvider: "local_encrypted",
+      actor: { userId: "user-1" },
+      pluginWorkerManager: workerManager,
+      config: {
+        provider: "azure-foundry",
+        mode: "sandbox",
+        connectionId: connId,
+        hostedAgentName: "paperclip-foundry-runner",
+        streamRunLogs: true,
+      },
+    });
+
+    expect(persistedEntra).toMatchObject({
+      provider: "azure-foundry",
+      mode: "sandbox",
+      connectionId: connId,
+      projectEndpoint,
+      authMode: "entra_service_principal",
+      tenantId,
+      clientId,
+      hostedAgentName: "paperclip-foundry-runner",
+      streamRunLogs: true,
+      [FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY]: "user-1",
+    });
+    expect(persistedEntra).not.toHaveProperty("clientSecret");
+    expect(persistedEntra).not.toHaveProperty("apiKey");
+    expect(persistedEntra).not.toHaveProperty("resolvedConnection");
+    expect(mockSecretCreate).not.toHaveBeenCalled();
+
+    const persistedApiKey = await normalizeEnvironmentConfigForPersistence({
+      db: makeFoundryEnvironmentDb("api_key"),
+      operation: "create",
+      companyId,
+      environmentName: "Foundry API Key Computer",
+      driver: "sandbox",
+      secretProvider: "local_encrypted",
+      actor: { userId: "user-1" },
+      pluginWorkerManager: workerManager,
+      config: {
+        provider: "azure-foundry",
+        mode: "computer",
+        connectionId: connId,
+      },
+    });
+    expect(persistedApiKey).toMatchObject({
+      provider: "azure-foundry",
+      mode: "computer",
+      connectionId: connId,
+      projectEndpoint,
+      authMode: "api_key",
+      [FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY]: "user-1",
+    });
+    expect(persistedApiKey).not.toHaveProperty("apiKey");
+    expect(persistedApiKey).not.toHaveProperty("clientSecret");
+    expect(persistedApiKey).not.toHaveProperty("resolvedConnection");
+    expect(mockSecretCreate).not.toHaveBeenCalled();
+  });
+
+  it("strips client-smuggled resolvedConnection hints when connectionId is absent so missing clientSecret still fails 422", async () => {
+    const workerManager = makeRealAzureFoundryWorkerManager();
+
+    await expect(
+      normalizeEnvironmentConfigForPersistence({
+        db: makeFoundryEnvironmentDb("entra_service_principal"),
+        operation: "create",
+        companyId,
+        environmentName: "Smuggled Foundry",
+        driver: "sandbox",
+        secretProvider: "local_encrypted",
+        actor: { userId: "user-1" },
+        pluginWorkerManager: workerManager,
+        config: {
+          provider: "azure-foundry",
+          mode: "sandbox",
+          projectEndpoint,
+          authMode: "entra_service_principal",
+          tenantId,
+          clientId,
+          resolvedConnection: { credentialBound: true },
+        },
+      }),
+    ).rejects.toThrow("clientSecret is required for entra_service_principal authentication.");
+  });
+
+  it("probes and persists an unlinked azure-foundry environment submitted with a UI secret_ref binding object", async () => {
+    const workerManager = makeRealAzureFoundryWorkerManager();
+    mockResolveEphemeralSecret.mockResolvedValue("resolved-picker-entra-secret");
+
+    const draftInputConfig = {
+      provider: "azure-foundry",
+      mode: "sandbox",
+      projectEndpoint,
+      hostedAgentName: "paperclip-foundry-runner",
+      authMode: "entra_service_principal",
+      tenantId,
+      clientId,
+      clientSecret: {
+        type: "secret_ref" as const,
+        secretId: pickerSecretId,
+        version: "latest" as const,
+      },
+    };
+
+    const probeConfig = await normalizeEnvironmentConfigForProbe({
+      db: makeFoundryEnvironmentDb("entra_service_principal"),
+      companyId,
+      driver: "sandbox",
+      config: draftInputConfig,
+      accessContext: { actorType: "user", actorId: "user-1", actorSource: "session" },
+      pluginWorkerManager: workerManager,
+    });
+    expect(probeConfig).toMatchObject({
+      provider: "azure-foundry",
+      projectEndpoint,
+      authMode: "entra_service_principal",
+      tenantId,
+      clientId,
+      clientSecret: "resolved-picker-entra-secret",
+    });
+    expect(mockResolveEphemeralSecret).toHaveBeenCalledWith(
+      companyId,
+      pickerSecretId,
+      "latest",
+      expect.objectContaining({
+        consumerId: "environment-probe-config",
+        configPath: "clientSecret",
+      }),
+    );
+
+    const persisted = await normalizeEnvironmentConfigForPersistence({
+      db: makeFoundryEnvironmentDb("entra_service_principal"),
+      operation: "create",
+      companyId,
+      environmentName: "Manual SecretRef Foundry",
+      driver: "sandbox",
+      secretProvider: "local_encrypted",
+      actor: { userId: "user-1" },
+      pluginWorkerManager: workerManager,
+      config: draftInputConfig,
+    });
+    expect(persisted.clientSecret).toBe(pickerSecretId);
+    expect(mockSecretCreate).not.toHaveBeenCalled();
   });
 });

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   assertClosingProofs,
+  missingClosingProofs,
   assertVerificaBeforeWork,
+  verificaDaScrivereNota,
   assertVerificaOnCreate,
   assertVerificaOnUpdate,
   evaluateVerificaPatch,
@@ -93,17 +95,33 @@ describe("modifica", () => {
     });
     expect(() => assertVerificaOnUpdate(existing, { description: changed })).toThrow(/immutabile/);
   });
-  it("done senza verifica è rifiutato, con verifica passa", () => {
+  it("done senza verifica passa solo per task anteriori al 25/11", () => {
     const old = { id: "i2", description: "senza", status: "in_progress", createdAt: new Date("2026-01-01"), originKind: "manual" };
-    expect(() => assertVerificaOnUpdate(old, { status: "done" })).toThrow(/Chiusura rifiutata/);
+    expect(() => assertVerificaOnUpdate(old, { status: "done" })).not.toThrow();
+    expect(() => assertVerificaOnUpdate({ ...old, createdAt: new Date("2026-11-25T00:00:00.000Z") }, { status: "done" })).toThrow(/Chiusura rifiutata/);
     expect(() => assertVerificaOnUpdate(existing, { status: "done" })).not.toThrow();
     expect(() => assertVerificaOnUpdate({ ...old, originKind: "task_watchdog" }, { status: "done" })).not.toThrow();
   });
-  it("la prima verifica di un task vecchio è ammessa, poi è immutabile; done e verifica insieme no", () => {
+  it("la prima verifica di un task vecchio è ammessa senza approvazione, poi serve il cambio approvato", async () => {
     const old = { id: "i3", description: "senza", status: "todo", createdAt: new Date("2026-01-01"), originKind: "manual" };
+    expect(evaluateVerificaPatch(old, old.description, { description: `senza\n\n${OK}` }).kind).toBe("first");
     expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}` })).not.toThrow();
     expect(() => assertVerificaOnUpdate(old, { description: "senza\n\n## Verifica\n- TODO\n" })).toThrow(/non valida/);
-    expect(() => assertVerificaOnUpdate(old, { description: `senza\n\n${OK}`, status: "done" })).toThrow(/Chiusura rifiutata/);
+    const written = { ...old, description: `senza\n\n${OK}` };
+    const changed = replaceVerificaSection(written.description, "- nuova condizione controllabile nel file tests/x.py");
+    expect(() => assertVerificaOnUpdate(written, { description: changed })).toThrow(/immutabile/);
+    await withApprovedVerificaChange(old.id, "- nuova condizione controllabile nel file tests/x.py", async () => {
+      expect(() => assertVerificaOnUpdate(written, { description: changed })).not.toThrow();
+    });
+    expect(() => assertVerificaOnUpdate(written, { description: changed })).toThrow(/immutabile/);
+  });
+});
+
+describe("Verifica senza condizioni (AGE-6934)", () => {
+  const fresh = { description: "Lavoro.\n\n## Verifica\n\n", status: "in_progress", originKind: "manual", createdAt: new Date("2099-01-01") };
+  it("non basta per chiudere un task nuovo", () => {
+    expect(() => assertVerificaOnUpdate(fresh, { status: "done" })).toThrow(/Chiusura rifiutata/);
+    expect(() => assertClosingProofs(fresh, "PROVA 1: `curl versione.php` risponde 0.4.8 in docs/x.md")).toThrow(/task nuovo/);
   });
 });
 
@@ -112,6 +130,24 @@ describe("task nuovi arrivati senza verifica", () => {
     const fresh = { description: "richiesta di Jegor", status: "todo", createdAt: new Date("2099-01-01"), originKind: "manual", identifier: "AGE-1" };
     expect(() => assertVerificaBeforeWork(fresh)).toThrow(/senza verifica/);
     expect(() => assertVerificaBeforeWork({ ...fresh, createdAt: new Date("2026-11-01") })).not.toThrow();
+    expect(() => assertVerificaBeforeWork({ ...fresh, description: DESC })).not.toThrow();
+  });
+});
+
+describe("istruzione all'agente su un task senza verifica (AGE-9967)", () => {
+  const fresh = { description: "richiesta di Jegor", status: "todo", createdAt: new Date("2099-01-01"), originKind: "manual", identifier: "AGE-1" };
+  it("c'è per un task nuovo e regolato senza verifica, e dice di scriverla per prima", () => {
+    const nota = verificaDaScrivereNota(fresh);
+    expect(nota).toMatch(/## Verifica/);
+    expect(nota).toMatch(/per prima cosa/i);
+    expect(nota).toContain("AGE-1");
+  });
+  it("sparisce appena la verifica c'è, e non c'è per task vecchi o non regolati", () => {
+    expect(verificaDaScrivereNota({ ...fresh, description: DESC })).toBeNull();
+    expect(verificaDaScrivereNota({ ...fresh, createdAt: new Date("2026-11-01") })).toBeNull();
+    expect(verificaDaScrivereNota({ ...fresh, originKind: "task_watchdog" })).toBeNull();
+  });
+  it("un agente che porta il task in lavorazione scrivendo insieme la verifica passa", () => {
     expect(() => assertVerificaBeforeWork({ ...fresh, description: DESC })).not.toThrow();
   });
 });
@@ -152,6 +188,25 @@ describe("prove di chiusura (caso AGE-5161)", () => {
   });
 });
 
+describe("chiusura storica senza sezione Verifica (AGE-6400)", () => {
+  const old = { description: "Richiesta: sistemare il controllo e documentare l'esito.", status: "in_progress", originKind: "manual", createdAt: new Date("2026-11-24T23:59:59.999Z") };
+  const good = "PROVA 1: `pnpm test issue-verification` passa con 12 test verdi in server/src/services/issue-verification.test.ts";
+  it("accetta prove numerate, non vuote e verificabili ricavate dalla richiesta", () => {
+    expect(() => assertClosingProofs(old, good)).not.toThrow();
+    expect(() => assertClosingProofs(old, `${good}\nPROVA 2: docs/verifica-task.md riporta la regola e 2 esempi di chiusura`)).not.toThrow();
+  });
+  it("rifiuta prove assenti, vuote, negative, duplicate o con numeri mancanti", () => {
+    expect(() => assertClosingProofs(old, null)).toThrow(/Mancano o sono vuote/);
+    expect(() => assertClosingProofs(old, "PROVA 1: ")).toThrow(/Mancano o sono vuote/);
+    expect(() => assertClosingProofs(old, "PROVA 1: `pnpm test` fallito con errore 500 in tests/x.py")).toThrow(/fallito/);
+    expect(() => assertClosingProofs(old, `${good}\n${good}`)).toThrow(/stesso numero/);
+    expect(() => assertClosingProofs(old, "PROVA 2: `pnpm test` passa con 12 test verdi in tests/x.py")).toThrow(/1/);
+  });
+  it("rifiuta comunque il task nato dal 25/11 senza Verifica", () => {
+    expect(() => assertClosingProofs({ ...old, createdAt: new Date("2026-11-25T00:00:00.000Z") }, good)).toThrow(/task nuovo/);
+  });
+});
+
 describe("prove di chiusura", () => {
   const issue = { description: DESC, originKind: "manual", status: "in_progress" };
   it("rifiuta la chiusura senza una prova per condizione (caso AGE-5161)", () => {
@@ -165,6 +220,33 @@ describe("prove di chiusura", () => {
   });
   it("rifiuta prove segnaposto o troppo corte", () => {
     expect(() => assertClosingProofs(issue, "PROVA 1: ok\nPROVA 2: fatto")).toThrow();
+  });
+});
+
+describe("alternative nella Verifica (AGE-8925)", () => {
+  const first = "- `store.py token` restituisce un token valido, con riga PROVA nel task (senza stampare i valori).";
+  const second = "- Oppure commento motivato: nessuna strada senza Jegor, con cosa serve esattamente.";
+  const mandatory = "- Il rapporto tests/chiusura.txt contiene il risultato del controllo obbligatorio.";
+  const proof1 = "PROVA 1: `store.py token` restituisce token valido, valori non stampati nel log";
+  const proof2 = "PROVA 2: commento in /lavori/AGE-5426/esito.txt spiega la strada senza Jegor";
+  const issue = (items: string) => ({ description: `## Verifica\n${items}`, originKind: "manual", status: "in_progress" });
+
+  it("chiude con la prima alternativa valida, senza PROVA 2", () => {
+    expect(missingClosingProofs(`${first}\n${second}`, proof1)).toEqual([]);
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), proof1)).not.toThrow();
+  });
+  it("accetta anche la seconda alternativa e un blocco introdotto da Oppure", () => {
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), proof2)).not.toThrow();
+    expect(() => assertClosingProofs(issue(`${first}\nOppure\n- commento in /lavori/AGE-5426/esito.txt che documenta la via alternativa`), proof1)).not.toThrow();
+  });
+  it("rifiuta la condizione congiuntiva obbligatoria senza PROVA 3", () => {
+    expect(missingClosingProofs(`${first}\n${second}\n${mandatory}`, proof1)).toEqual([3]);
+    expect(() => assertClosingProofs(issue(`${first}\n${second}\n${mandatory}`), proof1)).toThrow(/3/);
+  });
+  it("esige una prova valida nel gruppo, ma ignora l'alternativa non scelta", () => {
+    const invalid = "PROVA 2: `store.py token` non passa per errore 500 nel controllo";
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), `${proof1}\n${invalid}`)).not.toThrow();
+    expect(() => assertClosingProofs(issue(`${first}\n${second}`), invalid)).toThrow(/PROVA 2/);
   });
 });
 
@@ -311,10 +393,10 @@ describe("chiusura vera: revisione (AGE-5208)", () => {
     expect(() => assertCancelReason({ ...t, originKind: "stranded_issue_recovery" }, null)).not.toThrow();
     expect(() => assertCancelReason({ ...t, status: "cancelled" }, null)).not.toThrow();
   });
-  it("il checkout di un task senza verifica non lancia (assertVerificaBeforeWork non è più nel servizio issues)", () => {
+  it("il checkout di un task senza verifica non lancia: nel servizio issues il blocco vale solo per il passaggio a mano in lavorazione (AGE-9967)", () => {
     const src = readFileSync(new URL("./issues.ts", import.meta.url), "utf8");
-    expect(src).not.toMatch(/assertVerificaBeforeWork\(/);
-    expect(src).not.toMatch(/import \{[^}]*assertVerificaBeforeWork/);
+    expect(src.match(/assertVerificaBeforeWork\(/g)).toHaveLength(1);
+    expect(src).toMatch(/data\.status === "in_progress" && existing\.status !== "in_progress"\) \{\s*assertVerificaBeforeWork\(/);
   });
 });
 
