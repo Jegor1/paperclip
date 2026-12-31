@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { configureVerificaWriterFromEnv, getVerificaWriter, setVerificaWriter } from "./verifica-store.js";
-import { readIsolatedVerificaUrl } from "../verifica-writer-daemon.js";
+import { assertSystemdSocketEnv, readIsolatedVerificaUrl } from "../verifica-writer-daemon.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -52,5 +52,14 @@ describe("configurazione del server", () => {
   it("fallisce esplicitamente senza socket quando la Verifica separata è obbligatoria", () => {
     expect(() => configureVerificaWriterFromEnv({ PAPERCLIP_VERIFICA_SEPARATA: "obbligatoria" }))
       .toThrow(/senza PAPERCLIP_CREA_TASK_SOCKET/);
+  });
+});
+
+describe("PROVA 5 (AGE-13208): il demone senza socket di systemd non parte", () => {
+  it("rifiuta ambiente senza LISTEN_FDS, con pid diverso o con più descrittori", () => {
+    expect(() => assertSystemdSocketEnv({}, 10)).toThrow(/socket passato da systemd/);
+    expect(() => assertSystemdSocketEnv({ LISTEN_PID: "11", LISTEN_FDS: "1" }, 10)).toThrow();
+    expect(() => assertSystemdSocketEnv({ LISTEN_PID: "10", LISTEN_FDS: "2" }, 10)).toThrow();
+    expect(() => assertSystemdSocketEnv({ LISTEN_PID: "10", LISTEN_FDS: "1" }, 10)).not.toThrow();
   });
 });

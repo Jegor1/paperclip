@@ -4194,6 +4194,20 @@
       "when": 1798545708602,
       "tag": "0600_clipcity_legal_corpus",
       "breakpoints": true
+    },
+    {
+      "idx": 601,
+      "version": "7",
+      "when": 1798716933997,
+      "tag": "0601_verifica_attore_validato",
+      "breakpoints": true
+    },
+    {
+      "idx": 602,
+      "version": "7",
+      "when": 1798731700000,
+      "tag": "0602_verifica_approvazioni_consumate",
+      "breakpoints": true
     }
   ]
 }

@@ -1,5 +1,6 @@
 import { createServer, request, type Server } from "node:http";
 import type { VerificaWriter } from "./verifica-store.js";
+import { VerificaDaemonError, type JournalEntry } from "./verifica-daemon.js";
 
 const MAX_BODY_BYTES = 1_048_576;
 const REQUEST_TIMEOUT_MS = 5_000;
@@ -34,9 +35,15 @@ function sendJson(res: import("node:http").ServerResponse, status: number, body:
 }
 
 /** The daemon accepts exactly the two VerificaWriter operations; it never exposes a TCP listener. */
-export function createVerificaSocketServer(writer: VerificaWriter): Server {
+export function createVerificaSocketServer(writer: VerificaWriter, journal?: (entry: JournalEntry) => void): Server {
   const server = createServer(async (req, res) => {
+    const operazione = req.url === "/v1/insert" ? "insert" : req.url === "/v1/update-approved" ? "update-approved" : "unknown";
+    let issueId: string | null = null;
+    const record = (esito: string) => {
+      try { journal?.({ attore: null, operazione, issueId, esito }); } catch { /* il journal non espone il corpo */ }
+    };
     if (req.method !== "POST" || (req.url !== "/v1/insert" && req.url !== "/v1/update-approved")) {
+      record("operazione_sconosciuta");
       sendJson(res, 404, { error: "operazione_sconosciuta" });
       return;
     }
@@ -45,22 +52,27 @@ export function createVerificaSocketServer(writer: VerificaWriter): Server {
       const chunks: Buffer[] = [];
       for await (const chunk of req) {
         bytes += chunk.length;
-        if (bytes > MAX_BODY_BYTES) { sendJson(res, 413, { error: "richiesta_troppo_grande" }); return; }
+        if (bytes > MAX_BODY_BYTES) { record("richiesta_troppo_grande"); sendJson(res, 413, { error: "richiesta_troppo_grande" }); return; }
         chunks.push(chunk);
       }
       let body: unknown;
       try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-      catch { sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
+      catch { record("richiesta_non_valida"); sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
+      issueId = body && typeof body === "object" && isUuid((body as Record<string, unknown>).issueId)
+        ? (body as { issueId: string }).issueId : null;
       if (req.url === "/v1/insert") {
-        if (!isInsertInput(body)) { sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
-        sendJson(res, 200, { result: await writer.insert(body) });
+        if (!isInsertInput(body)) { record("richiesta_non_valida"); sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
+        const auth = /^bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "");
+        sendJson(res, 200, { result: await writer.insert({ ...body, actorToken: auth?.[1] ?? null, actorCookie: req.headers.cookie ?? null }) });
       } else {
-        if (!isUpdateInput(body)) { sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
+        if (!isUpdateInput(body)) { record("richiesta_non_valida"); sendJson(res, 400, { error: "richiesta_non_valida" }); return; }
         await writer.updateApproved(body);
         sendJson(res, 200, { result: "aggiornata" });
       }
-    } catch {
-      if (!res.headersSent) sendJson(res, 503, { error: "scrittura_fallita" });
+    } catch (error) {
+      if (res.headersSent) return;
+      if (error instanceof VerificaDaemonError) sendJson(res, error.status, { error: error.code });
+      else { record("scrittura_fallita"); sendJson(res, 503, { error: "scrittura_fallita" }); }
     }
   });
   server.requestTimeout = REQUEST_TIMEOUT_MS;
@@ -68,11 +80,13 @@ export function createVerificaSocketServer(writer: VerificaWriter): Server {
   return server;
 }
 
-function callSocket(socketPath: string, path: string, body: InsertInput | UpdateInput): Promise<unknown> {
+function callSocket(socketPath: string, path: string, body: InsertInput | UpdateInput, token?: string | null, cookie?: string | null): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const data = Buffer.from(JSON.stringify(body));
+    const { actorToken: _omit, actorCookie: _omitCookie, ...wire } = body as InsertInput;
+    const data = Buffer.from(JSON.stringify(wire));
     const req = request({ socketPath, path, method: "POST",
-      headers: { "content-type": "application/json", "content-length": data.length } }, (res) => {
+      headers: { "content-type": "application/json", "content-length": data.length,
+        ...(token ? { authorization: `Bearer ${token}` } : cookie ? { cookie } : {}) } }, (res) => {
       let bytes = 0;
       const chunks: Buffer[] = [];
       res.on("data", (chunk: Buffer) => {
@@ -81,7 +95,12 @@ function callSocket(socketPath: string, path: string, body: InsertInput | Update
         chunks.push(chunk);
       });
       res.on("end", () => {
-        if (res.statusCode !== 200) { reject(new Error(`Demone crea-task: HTTP ${res.statusCode ?? 0}`)); return; }
+        if (res.statusCode !== 200) {
+          let code = "";
+          try { code = String((JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: unknown }).error ?? ""); } catch { /* corpo non JSON */ }
+          reject(Object.assign(new Error(`Demone crea-task: HTTP ${res.statusCode ?? 0}`), { status: res.statusCode ?? 0, code }));
+          return;
+        }
         try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
         catch { reject(new Error("Risposta del demone non valida")); }
       });
@@ -97,7 +116,7 @@ function callSocket(socketPath: string, path: string, body: InsertInput | Update
 export function createSocketVerificaWriter(socketPath: string): VerificaWriter {
   return {
     async insert(input) {
-      const response = await callSocket(socketPath, "/v1/insert", input) as { result?: unknown };
+      const response = await callSocket(socketPath, "/v1/insert", input, input.actorToken, input.actorCookie) as { result?: unknown };
       if (response?.result !== "scritta" && response?.result !== "uguale" && response?.result !== "diversa") {
         throw new Error("Risposta insert del demone non valida");
       }

@@ -1,4 +1,5 @@
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
+import { verificaActorContextMiddleware } from "./services/verifica-actor-context.js";
 import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
@@ -770,6 +771,7 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  app.use(verificaActorContextMiddleware());
   // Chiave del gateway caselle: solo due GET, tutto il resto 403 prima di ogni altro gestore (AGE-8899).
   app.use(mailboxGatewayScopeGuard(db));
   app.use("/api", runtimePerfActivityMiddleware(runtimePerfTelemetry));
