@@ -186,9 +186,9 @@ ricontrollata nel DB, con la sua connessione:
   quell'azienda, con quel testo come proposta, che parte dalla Verifica attuale (una richiesta già applicata non
   si ripete), decisa dalla board o da un agente di vendor diverso dal richiedente (non il richiedente stesso);
 - `POST /verifica/insert`: la riga non deve esserci già. Il task o non esiste ancora (creazione, commit dopo la
-  scrittura), o è nato da meno di 5 minuti, oppure serve `approvalId` di una richiesta approvata valida. Un agente
-  che chiama a mano non mette una Verifica a un task già in vita. Cambia rispetto a prima: `POST /verifica` su un
-  task vecchio senza riga ora richiede la richiesta approvata (il server deve passare `approvalId`).
+  scrittura), o è nato da meno di 5 minuti e la Verifica coincide con la sua descrizione nel DB, oppure serve
+  `approvalId` di una richiesta approvata valida. Un agente che chiama a mano non sceglie una Verifica diversa per
+  un task appena nato. `POST /verifica` su un task vecchio senza riga richiede la richiesta approvata.
 
 Per Sicurezza e IT:
 

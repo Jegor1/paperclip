@@ -5,15 +5,15 @@
 // Il chiamante NON è autenticato: gli agenti sono processi figli del server e arrivano a 127.0.0.1 come lui. Perciò il
 // servizio non si fida della richiesta: ogni scrittura la ricontrolla nel DB.
 //   - insert: la riga non c'è; il task o non esiste ancora (creazione in corso, commit non ancora fatto) o è
-//     appena nato senza Verifica, oppure c'è una richiesta di modifica approvata con quel testo. Un agente che chiama
-//     a mano non può quindi mettere una Verifica a un task già in vita.
+//     appena nato con la stessa Verifica nella descrizione, oppure c'è una richiesta di modifica approvata con quel
+//     testo. Un agente che chiama a mano non può quindi scegliere una Verifica diversa per un task già in vita.
 //   - updateApproved: serve una richiesta `verification_change` approvata, legata a quel task, con quel testo come
 //     proposta, partita dalla Verifica attuale, decisa dalla board o da un agente di vendor diverso dal richiedente.
 import { createServer, type Server } from "node:http";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { VerificaWriter } from "./verifica-store.js";
-import { normalizeVerificaText } from "./issue-verification.js";
+import { normalizeVerificaText, parseVerifica } from "./issue-verification.js";
 
 const APPROVAL_TYPE = "verification_change";
 /** Un task senza riga può avere la prima Verifica scritta senza approvazione solo entro questo tempo dalla nascita. */
@@ -23,7 +23,7 @@ const MAX_BODY_BYTES = 256 * 1024;
 export type StoreApproval = { id: string; companyId: string; type: string; status: string; payload: any };
 
 export type CreaTaskStore = {
-  issue(id: string): Promise<{ companyId: string; createdAt: Date } | null>;
+  issue(id: string): Promise<{ companyId: string; createdAt: Date; description: string | null } | null>;
   companyExists(id: string): Promise<boolean>;
   verifica(issueId: string): Promise<{ testo: string; companyId: string } | null>;
   approval(id: string): Promise<StoreApproval | null>;
@@ -107,11 +107,12 @@ export function createCreaTaskHandler(store: CreaTaskStore, now: () => Date = ()
     } else {
       if (issue.companyId !== companyId) throw new RefusedError(403, "azienda_diversa", "Scrittura rifiutata: il task è di un'altra azienda.");
       const fresh = now().getTime() - issue.createdAt.getTime() <= FRESH_ISSUE_WINDOW_MS;
-      if (!fresh) {
+      const recorded = fresh ? parseVerifica(issue.description) : null;
+      if (!(fresh && recorded?.count === 1 && recorded.text === testo)) {
         const approvalId = typeof body?.approvalId === "string" ? uuid(body.approvalId, "approvalId") : null;
         if (!approvalId) {
           throw new RefusedError(403, "task_con_storia",
-            "Scrittura rifiutata: il task esiste da tempo senza Verifica; serve una richiesta di Verifica approvata (approvalId).");
+            "Scrittura rifiutata: la Verifica non corrisponde alla descrizione del task appena creato o il task esiste da tempo; serve una richiesta approvata (approvalId).");
         }
         await checkApproval(store, approvalId, issueId, companyId, testo, null);
       }
@@ -155,8 +156,8 @@ function rowsOf(result: unknown): Array<Record<string, any>> {
 export function createSqlCreaTaskStore(db: Db): CreaTaskStore {
   return {
     async issue(id) {
-      const r = rowsOf(await db.execute(sql`select company_id, created_at from public.issues where id = ${id}`))[0];
-      return r ? { companyId: String(r.company_id), createdAt: new Date(r.created_at) } : null;
+      const r = rowsOf(await db.execute(sql`select company_id, created_at, description from public.issues where id = ${id}`))[0];
+      return r ? { companyId: String(r.company_id), createdAt: new Date(r.created_at), description: r.description == null ? null : String(r.description) } : null;
     },
     async companyExists(id) {
       return rowsOf(await db.execute(sql`select 1 as x from public.companies where id = ${id}`)).length > 0;

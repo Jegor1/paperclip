@@ -16,7 +16,7 @@ function payload(over: Record<string, any> = {}) {
   };
 }
 
-function fakeStore(opts: { issue?: { companyId: string; createdAt: Date } | null; verifica?: string | null; approval?: Partial<StoreApproval> | null; linked?: boolean } = {}) {
+function fakeStore(opts: { issue?: { companyId: string; createdAt: Date; description: string | null } | null; verifica?: string | null; approval?: Partial<StoreApproval> | null; linked?: boolean } = {}) {
   const calls: string[] = [];
   let verifica = opts.verifica === undefined ? null : opts.verifica;
   const store: CreaTaskStore = {
@@ -97,14 +97,14 @@ describe("servizio crea-task: prima scrittura", () => {
   });
 
   it("un agente che chiama a mano non mette una Verifica a un task che esiste da tempo", async () => {
-    const f = fakeStore({ issue: { companyId: COMPANY, createdAt: new Date(NOW.getTime() - 3_600_000) } });
+    const f = fakeStore({ issue: { companyId: COMPANY, createdAt: new Date(NOW.getTime() - 3_600_000), description: null } });
     const r = await createCreaTaskHandler(f.store, () => NOW)("POST", "/verifica/insert", ins);
     expect(r.status).toBe(403);
     expect(f.calls).toEqual([]);
   });
 
   it("un task vecchio senza riga accetta la prima Verifica solo con una richiesta approvata valida", async () => {
-    const vecchio = { companyId: COMPANY, createdAt: new Date(NOW.getTime() - 3_600_000) };
+    const vecchio = { companyId: COMPANY, createdAt: new Date(NOW.getTime() - 3_600_000), description: null };
     const buona = fakeStore({ issue: vecchio, approval: { payload: payload({ proposta: ATTUALE }) } });
     expect((await createCreaTaskHandler(buona.store, () => NOW)("POST", "/verifica/insert", { ...ins, approvalId: APPROVAL })).status).toBe(200);
     const cattiva = fakeStore({ issue: vecchio, approval: { status: "pending" } });
@@ -113,8 +113,20 @@ describe("servizio crea-task: prima scrittura", () => {
   });
 
   it("rifiuta un task di un'altra azienda", async () => {
-    const f = fakeStore({ issue: { companyId: U(88), createdAt: NOW } });
+    const f = fakeStore({ issue: { companyId: U(88), createdAt: NOW, description: `## Verifica\n${ATTUALE}` } });
     expect((await createCreaTaskHandler(f.store, () => NOW)("POST", "/verifica/insert", ins)).status).toBe(403);
+  });
+
+  it("per un task appena creato accetta solo la Verifica già registrata nella descrizione", async () => {
+    const recente = { companyId: COMPANY, createdAt: NOW, description: `## Verifica\n${ATTUALE}` };
+    const buona = fakeStore({ issue: recente });
+    expect((await createCreaTaskHandler(buona.store, () => NOW)("POST", "/verifica/insert", ins)).status).toBe(200);
+    const cattiva = fakeStore({ issue: recente });
+    expect((await createCreaTaskHandler(cattiva.store, () => NOW)("POST", "/verifica/insert", { ...ins, testo: PROPOSTA })).status).toBe(403);
+    expect(cattiva.calls).toEqual([]);
+    const senza = fakeStore({ issue: { ...recente, description: null } });
+    expect((await createCreaTaskHandler(senza.store, () => NOW)("POST", "/verifica/insert", ins)).status).toBe(403);
+    expect(senza.calls).toEqual([]);
   });
 });
 
