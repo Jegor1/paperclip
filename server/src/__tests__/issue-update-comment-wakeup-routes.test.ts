@@ -1,6 +1,11 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../services/activity-log.js", () => ({
+  logActivity: vi.fn(async () => undefined),
+  publishActivity: vi.fn(),
+}));
 
 vi.mock("../services/fast-responses.js", () => ({
   enqueueFastResponse: vi.fn(async () => undefined),
@@ -10,6 +15,8 @@ const ASSIGNEE_AGENT_ID = "11111111-1111-4111-8111-111111111111";
 const PREVIOUS_AGENT_ID = "22222222-2222-4222-8222-222222222222";
 const MENTIONED_AGENT_ID = "33333333-3333-4333-8333-333333333333";
 const SOURCE_RUN_ID = "44444444-4444-4444-8444-444444444444";
+const VERIFIER_AGENT_ID = "bbb4ae45-26b6-48d2-ad9c-51cc096e0f45";
+const mockAgentGetById = vi.hoisted(() => vi.fn());
 
 const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -35,7 +42,7 @@ const mockAccessDecide = vi.hoisted(() => vi.fn(async (input: { action?: string;
 })));
 
 const mockHeartbeatService = vi.hoisted(() => ({
-  wakeup: vi.fn(async () => undefined),
+  wakeup: vi.fn(async (_agentId: string, _request?: unknown): Promise<{ id: string } | null> => ({ id: "wake-run" })),
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async () => null),
   getActiveRunForAgent: vi.fn(async () => null),
@@ -73,7 +80,7 @@ vi.mock("../services/index.js", () => ({
     hasPermission: vi.fn(async () => true),
   }),
   agentService: () => ({
-    getById: vi.fn(async () => null),
+    getById: mockAgentGetById,
     resolveByReference: vi.fn(async (_companyId: string, raw: string) => ({
       ambiguous: false,
       agent: { id: raw },
@@ -134,6 +141,13 @@ vi.mock("../services/index.js", () => ({
 }));
 
 function registerModuleMocks() {
+  vi.doMock("../services/external-objects.js", () => ({
+    externalObjectService: () => ({
+      syncCommentSafely: vi.fn(async () => undefined),
+      syncIssueSafely: vi.fn(async () => undefined),
+    }),
+  }));
+
   vi.doMock("../services/index.js", () => ({
     companyService: () => ({
       getById: vi.fn(async () => ({ id: "company-1" })),
@@ -144,7 +158,7 @@ function registerModuleMocks() {
       hasPermission: vi.fn(async () => true),
     }),
     agentService: () => ({
-      getById: vi.fn(async () => null),
+      getById: mockAgentGetById,
       resolveByReference: vi.fn(async (_companyId: string, raw: string) => ({
         ambiguous: false,
         agent: { id: raw },
@@ -205,12 +219,26 @@ function registerModuleMocks() {
   }));
 }
 
-async function createApp(transaction: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown> =
-  async (callback) => callback({})) {
-  const [{ errorHandler }, { issueRoutes }] = await Promise.all([
+async function loadAppModules() {
+  return Promise.all([
     vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
     vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
   ]);
+}
+
+// Chainable query stub: any builder method returns the chain, awaiting it yields [].
+function emptyQueryChain(): any {
+  const chain: any = new Proxy({}, {
+    get: (_t, prop) => prop === "then"
+      ? (res: any, rej: any) => Promise.resolve([]).then(res, rej)
+      : () => chain,
+  });
+  return chain;
+}
+
+async function createApp(transaction: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown> =
+  async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any)) {
+  const [{ errorHandler }, { issueRoutes }] = await loadAppModules();
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -226,6 +254,7 @@ async function createApp(transaction: (callback: (tx: Record<string, never>) => 
   });
   app.use("/api", issueRoutes({
     transaction,
+    select: () => emptyQueryChain(),
   } as any, {} as any));
   app.use(errorHandler);
   return app;
@@ -253,20 +282,26 @@ function makeIssue(overrides: Record<string, unknown> = {}) {
 }
 
 describe("issue update comment wakeups", () => {
-  beforeEach(() => {
+  beforeAll(async () => {
     vi.resetModules();
     vi.doUnmock("../routes/issues.js");
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     registerModuleMocks();
-    vi.clearAllMocks();
+    await loadAppModules();
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockAgentGetById.mockImplementation(async (id: string) =>
+      id === VERIFIER_AGENT_ID ? { id, companyId: "company-1" } : null);
     mockAccessDecide.mockImplementation(async (input) => ({ allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed by test grant." }));
     mockPauseGate.mockResolvedValue(null);
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
     mockIssueService.getByIdentifier.mockResolvedValue(null);
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
     mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
-    mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1 });
+    mockIssueService.getDependencyReadiness.mockResolvedValue({ unresolvedBlockerCount: 1, blockerIssueIds: [] });
     mockIssueService.listWakeableBlockedDependents.mockResolvedValue([]);
     mockIssueService.getWakeableParentAfterChildCompletion.mockResolvedValue(null);
     mockIssueService.getCurrentScheduledRetry.mockResolvedValue(null);
@@ -635,6 +670,115 @@ describe("issue update comment wakeups", () => {
     );
   });
 
+  describe("blocker claim wakes the Sbloccatore (AGE-12115)", () => {
+    const VERIFIER = VERIFIER_AGENT_ID;
+    const verifierCalls = () =>
+      mockHeartbeatService.wakeup.mock.calls.filter(([agentId]) => agentId === VERIFIER);
+
+    it("wakes it immediately when a task moves to blocked", async () => {
+      const existing = makeIssue({ id: "99999999-0000-4000-8000-000000000001", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status: "in_progress" });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue({ ...existing, status: "blocked" });
+      const res = await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ status: "blocked" });
+      expect(res.status).toBe(200);
+      await vi.waitFor(() => expect(verifierCalls()).toHaveLength(1));
+      expect(verifierCalls()[0]![1]).toMatchObject({
+        reason: "issue_blocker_claim_check",
+        payload: { issueId: existing.id, trigger: "blocked" },
+        contextSnapshot: { issueId: existing.id, taskId: existing.id },
+      });
+    });
+
+    it.each(["patch", "post"] as const)("keeps a %s blocker claim inside the issue company", async (method) => {
+      const existing = makeIssue({
+        id: `99999999-0000-4000-8000-00000000001${method === "patch" ? "0" : "1"}`,
+        companyId: "company-1",
+        assigneeAgentId: null,
+        assigneeUserId: "local-board",
+        status: "in_progress",
+      });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue(existing);
+      mockIssueService.addComment.mockResolvedValue({
+        id: "c-other-company",
+        issueId: existing.id,
+        companyId: existing.companyId,
+        body: "Manca il file /x",
+      });
+      mockAgentGetById.mockResolvedValue({ id: VERIFIER, companyId: "company-2" });
+      const app = await createApp();
+      const sendClaim = () => method === "patch"
+        ? request(app).patch(`/api/issues/${existing.id}`).send({ comment: "Manca il file /x" })
+        : request(app).post(`/api/issues/${existing.id}/comments`).send({ body: "Manca il file /x" });
+
+      expect((await sendClaim()).status).toBe(method === "patch" ? 200 : 201);
+      await vi.waitFor(() => expect(mockAgentGetById).toHaveBeenCalledWith(VERIFIER));
+      expect(verifierCalls()).toHaveLength(0);
+
+      mockAgentGetById.mockResolvedValue({ id: VERIFIER, companyId: existing.companyId });
+      expect((await sendClaim()).status).toBe(method === "patch" ? 200 : 201);
+      await vi.waitFor(() => expect(verifierCalls()).toHaveLength(1));
+    });
+
+    it("wakes it on a comment that says «manca», only once per 10 minutes", async () => {
+      const existing = makeIssue({ id: "99999999-0000-4000-8000-000000000002", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status: "in_progress" });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue({ ...existing });
+      mockIssueService.addComment.mockResolvedValue({ id: "c-manca", issueId: existing.id, companyId: existing.companyId, body: "Manca il file /x" });
+      const app = await createApp();
+      await request(app).patch(`/api/issues/${existing.id}`).send({ comment: "Manca il file /x" });
+      await vi.waitFor(() => expect(verifierCalls()).toHaveLength(1));
+      expect(verifierCalls()[0]![1]).toMatchObject({ payload: { commentId: "c-manca", trigger: "keyword" } });
+      await request(app).patch(`/api/issues/${existing.id}`).send({ comment: "Manca il file /x" });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(verifierCalls()).toHaveLength(1);
+    });
+
+    it.each([
+      ["patch", "reject"], ["post", "reject"],
+      ["patch", "suppress"], ["post", "suppress"],
+    ] as const)("retries a %s blocker claim after the verifier wake returns %s", async (method, outcome) => {
+      const existing = makeIssue({
+        id: `99999999-0000-4000-8000-00000000000${method === "patch" ? (outcome === "reject" ? 4 : 6) : (outcome === "reject" ? 5 : 7)}`,
+        assigneeAgentId: ASSIGNEE_AGENT_ID,
+        assigneeUserId: null,
+        status: "in_progress",
+      });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue(existing);
+      mockIssueService.addComment.mockResolvedValue({ id: "c-retry", issueId: existing.id, companyId: existing.companyId, body: "Manca il file /x" });
+      let verifierAttempts = 0;
+      mockHeartbeatService.wakeup.mockImplementation(async (agentId) => {
+        if (agentId === VERIFIER && verifierAttempts++ === 0) {
+          if (outcome === "reject") throw new Error("wake rejected");
+          return null;
+        }
+        return { id: "wake-run" };
+      });
+      const app = await createApp();
+      const sendClaim = () => method === "patch"
+        ? request(app).patch(`/api/issues/${existing.id}`).send({ comment: "Manca il file /x" })
+        : request(app).post(`/api/issues/${existing.id}/comments`).send({ body: "Manca il file /x" });
+
+      expect((await sendClaim()).status).toBe(method === "patch" ? 200 : 201);
+      await vi.waitFor(() => expect(verifierCalls()).toHaveLength(1));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect((await sendClaim()).status).toBe(method === "patch" ? 200 : 201);
+      await vi.waitFor(() => expect(verifierCalls()).toHaveLength(2));
+    });
+
+    it("does not wake it for a neutral comment", async () => {
+      const existing = makeIssue({ id: "99999999-0000-4000-8000-000000000003", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status: "in_progress" });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue({ ...existing });
+      mockIssueService.addComment.mockResolvedValue({ id: "c-ok", issueId: existing.id, companyId: existing.companyId, body: "procedo" });
+      await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ comment: "procedo" });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(verifierCalls()).toHaveLength(0);
+    });
+  });
+
+
   it.each([null, "active"] as const)("wakes the assignee on top-level board comments with external conversation %s", async (externalConversationState) => {
     const existing = makeIssue({
       externalConversationState,
@@ -886,13 +1030,10 @@ describe("issue update comment wakeups", () => {
 
     const res = await request(await createApp())
       .post(`/api/issues/${existing.id}/comments`)
-      .send({
-        body: "QA please take the screenshot",
-      });
+      .send({ body: "QA please take the screenshot" });
 
     expect(res.status).toBe(201);
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
-
 });
