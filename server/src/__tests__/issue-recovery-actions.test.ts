@@ -42,6 +42,7 @@ import {
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -201,7 +202,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     process.env.WORKSPACE_OPERATION_LOG_BASE_PATH = operationLogRoot;
     if (!external) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-recovery-actions-");
     db = createDb(external ?? tempDb!.connectionString);
-  }, 30_000);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
     await heartbeatService(db).drainActiveRunExecutions();

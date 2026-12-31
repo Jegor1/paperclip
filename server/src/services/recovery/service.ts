@@ -1631,6 +1631,7 @@ export function recoveryService(
         status: heartbeatRuns.status,
         error: heartbeatRuns.error,
         errorCode: heartbeatRuns.errorCode,
+        runtimeMode: heartbeatRuns.runtimeMode,
         nativePreDispatchEvidence: sql<boolean>`(${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'bootstrap' and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb)`,
         contextSnapshot: recoveryRunContextColumn,
         rowVersion: recoveryRunVersionColumn,
