@@ -13,7 +13,7 @@ export interface IssueHistorySnapshotItem {
   projectId: string | null;
   assigneeAgentId: string | null;
   statusAtFrom: string | null;
-  statusAtTo: string;
+  statusAtTo: string | null;
   transitions: Array<{ at: string; from: string | null; to: string | null; actorType: string }>;
   lastProgressAt: string | null;
   lastProgressKind: "comment" | "activity" | null;
@@ -38,7 +38,7 @@ export function issueHistorySnapshotService(db: Db) {
 
       const result = await db.execute(sql`
         with scoped as (
-          select i.id, i.identifier, i.title, i.project_id, i.assignee_agent_id, i.created_at, i.status as current_status
+          select i.id, i.identifier, i.title, i.project_id, i.assignee_agent_id, i.created_at
           from issues i
           where i.company_id = ${companyId}::uuid and i.created_at <= ${toIso}::timestamptz ${projectFilter}
         ),
@@ -48,18 +48,27 @@ export function issueHistorySnapshotService(db: Db) {
                  a.details->>'status' as new_status, a.actor_type
           from activity_log a
           where a.company_id = ${companyId}::uuid and a.entity_type = 'issue'
-            and a.action = 'issue.updated'
-            and a.details->'_previous'->>'status' is not null
+            and a.details->>'status' is not null
+            and (a.details->'_previous'->>'status' is not null or a.action = 'issue.created')
             and a.created_at > ${fromIso}::timestamptz
         ),
         status_at as (
           select s.id,
             case when s.created_at > ${fromIso}::timestamptz then null else coalesce(
               (select c.prev_status from changes c where c.issue_id = s.id order by c.created_at asc limit 1),
-              s.current_status) end as status_from,
+              (select a.details->>'status' from activity_log a
+               where a.company_id = ${companyId}::uuid and a.entity_type = 'issue' and a.entity_id = s.id::text
+                 and a.created_at <= ${fromIso}::timestamptz and a.details->>'status' is not null
+                 and (a.details->'_previous'->>'status' is not null or a.action = 'issue.created')
+               order by a.created_at desc, a.id desc limit 1)) end as status_from,
             coalesce(
               (select c.prev_status from changes c where c.issue_id = s.id and c.created_at > ${toIso}::timestamptz order by c.created_at asc limit 1),
-              s.current_status) as status_to
+              (select c.new_status from changes c where c.issue_id = s.id and c.created_at <= ${toIso}::timestamptz order by c.created_at desc limit 1),
+              (select a.details->>'status' from activity_log a
+               where a.company_id = ${companyId}::uuid and a.entity_type = 'issue' and a.entity_id = s.id::text
+                 and a.created_at <= ${fromIso}::timestamptz and a.details->>'status' is not null
+                 and (a.details->'_previous'->>'status' is not null or a.action = 'issue.created')
+               order by a.created_at desc, a.id desc limit 1)) as status_to
           from scoped s
         )
         select s.id, s.identifier, s.title, s.project_id, s.assignee_agent_id,
