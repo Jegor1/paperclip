@@ -6,6 +6,10 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 
+
+// Un task nuovo senza «## Verifica» non si lavora (AGE-5163): la prova del riavvio vero parte da un task che ce l'ha.
+const VERIFICA = "Task di prova.\n\n## Verifica\n- la run di riavvio chiama l'adapter e il task non resta bloccato";
+
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async (_input?: unknown) => ({
     exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Resumed after the AI connection came back.",
@@ -45,7 +49,7 @@ describeEmbeddedPostgres("AI-connection recovery with the real wake queue", () =
     await db.insert(authUsers).values({ id: "user-1", name: "Fixture user", email: "user-1@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "user-1", status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "claude_local", adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Bloccato", status: "blocked", priority: "medium", assigneeAgentId: agentId, issueNumber: 1, identifier: `${prefix}-1` });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Bloccato", description: VERIFICA, status: "blocked", priority: "medium", assigneeAgentId: agentId, issueNumber: 1, identifier: `${prefix}-1` });
     const failedAt = new Date(Date.now() - 60 * 60_000);
     await db.insert(heartbeatRuns).values({
       id: failedRunId, companyId, agentId, invocationSource: "automation", status: "failed", errorCode: "configuration_incomplete",
@@ -73,7 +77,7 @@ describeEmbeddedPostgres("AI-connection recovery with the real wake queue", () =
     expect(recoveryRun, JSON.stringify(runs.map((r) => [r.status, r.errorCode]))).toBeTruthy();
     expect(recoveryRun!.contextSnapshot).toMatchObject({ issueId, wakeReason: "ai_connection_recovered", retryOfRunId: failedRunId });
     expect(recoveryRun!.responsibleUserId).toBe("user-1");
-    expect(mockAdapterExecute, JSON.stringify({ status: recoveryRun!.status, errorCode: recoveryRun!.errorCode, error: recoveryRun!.error, runtimeMode: recoveryRun!.runtimeMode })).toHaveBeenCalled();
+    expect(mockAdapterExecute, JSON.stringify({ status: recoveryRun!.status, errorCode: recoveryRun!.errorCode, error: recoveryRun!.error, runtimeMode: recoveryRun!.runtimeMode, result: recoveryRun!.resultJson })).toHaveBeenCalled();
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue!.status).not.toBe("blocked");
     expect(issue!.assigneeAgentId).toBe(agentId);

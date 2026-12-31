@@ -1,10 +1,13 @@
-import { and, asc, eq, exists, isNull, inArray } from "drizzle-orm";
+import { and, asc, eq, exists, isNull, inArray, notInArray } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { agents, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, issueRelations, issues } from "@paperclipai/db";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { logger } from "../../middleware/logger.js";
+import { runsWithoutProgress } from "../agent-issue-progress.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { logActivity } from "../activity-log.js";
+import { countTransitiveDependents, escalatedPriorityForImpact, type BlockEdge } from "./stalled-blocker-impact.js";
 
 /**
  * AGE-11246 (mechanism 1). A blocked chain ends on a terminal issue: when that
@@ -12,13 +15,16 @@ import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js"
  * (`execution_run_id` null), nothing advances it and the whole chain stays
  * still. A periodic pass wakes the terminal's assignee once per time bucket
  * (idempotent), so an agent that lost its run is always called back.
+ * AGE-13317: not again if that agent already ran on the terminal in the last
+ * 24 hours and nobody else moved it since.
  * Backlog terminals are deliberate parking (see backlog-blocker-alarm) and are
  * not woken here.
  */
-export const TERMINAL_BLOCKER_WAKE_BUCKET_MS = 2 * 60 * 60 * 1000;
+export const TERMINAL_BLOCKER_WAKE_BUCKET_MS = 24 * 60 * 60 * 1000;
 export const TERMINAL_BLOCKER_WAKE_REASON = "issue_terminal_blocker_no_run";
 const TERMINAL_BLOCKER_WAKE_ACTOR_ID = "issue_terminal_blocker_wake";
-const TERMINAL_BLOCKER_WAKE_CANDIDATE_LIMIT = 200;
+const TERMINAL_BLOCKER_WAKE_CANDIDATE_LIMIT = 1000;
+const TERMINAL_BLOCKER_WAKE_PASS_LIMIT = 200;
 const INVOKABLE_AGENT_STATUSES = ["idle", "active", "running", "error"];
 
 type TerminalBlockerWakeup = (
@@ -45,7 +51,7 @@ export async function reconcileTerminalBlockerWakes(
   opts?: { now?: Date; companyId?: string | null },
 ) {
   const now = opts?.now ?? new Date();
-  const result = { checked: 0, woken: 0, pauseHoldSkipped: 0, wakeDeferred: 0, failed: 0, issueIds: [] as string[] };
+  const result = { checked: 0, woken: 0, pauseHoldSkipped: 0, wakeDeferred: 0, alreadyWoken: 0, noProgressSkipped: 0, failed: 0, issueIds: [] as string[] };
   const dependent = alias(issues, "terminal_blocker_dependent");
 
   const filters = [
@@ -70,7 +76,8 @@ export async function reconcileTerminalBlockerWakes(
   if (opts?.companyId) filters.push(eq(issues.companyId, opts.companyId));
 
   const candidates = await db
-    .select({ companyId: issues.companyId, issueId: issues.id, agentId: agents.id, status: issues.status })
+    .select({ companyId: issues.companyId, issueId: issues.id, agentId: agents.id, status: issues.status, priority: issues.priority,
+      statusVersion: issues.statusVersion })
     .from(issues)
     .innerJoin(agents, and(eq(agents.id, issues.assigneeAgentId), eq(agents.companyId, issues.companyId)))
     .where(and(...filters))
@@ -78,18 +85,72 @@ export async function reconcileTerminalBlockerWakes(
     .limit(TERMINAL_BLOCKER_WAKE_CANDIDATE_LIMIT);
   result.checked = candidates.length;
 
+  // AGE-8473: open "blocks" edges per company, to count who depends on each leaf.
+  const edgesByCompany = new Map<string, BlockEdge[]>();
+  for (const companyId of new Set(candidates.map((c) => c.companyId))) {
+    const rows = await db
+      .select({ blockerId: issueRelations.issueId, dependentId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .innerJoin(dependent, and(eq(dependent.id, issueRelations.relatedIssueId), eq(dependent.companyId, issueRelations.companyId)))
+      .where(and(
+        eq(issueRelations.type, "blocks"),
+        eq(issueRelations.companyId, companyId),
+        notInArray(dependent.status, ["done", "cancelled"]),
+      ));
+    edgesByCompany.set(companyId, rows);
+  }
+
   for (const candidate of candidates) {
+    if (result.woken >= TERMINAL_BLOCKER_WAKE_PASS_LIMIT) break;
     try {
       if (await isAutomaticRecoverySuppressedByPauseHold(db, candidate.companyId, candidate.issueId)) {
         result.pauseHoldSkipped += 1;
         continue;
       }
+      // The queue does not dedupe on idempotencyKey: without this check the
+      // sweep re-wakes the assignee on every pass while the issue sits between
+      // runs (execution_run_id null). One queued wake per issue per bucket.
+      const wakeKey = buildTerminalBlockerWakeKey(candidate.issueId, now);
+      const [alreadyWoken] = await db
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(and(
+          eq(agentWakeupRequests.companyId, candidate.companyId),
+          eq(agentWakeupRequests.agentId, candidate.agentId),
+          eq(agentWakeupRequests.idempotencyKey, wakeKey),
+          notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
+        ))
+        .limit(1);
+      if (alreadyWoken) {
+        result.alreadyWoken += 1;
+        continue;
+      }
+      // AGE-13317: a run already happened and nothing moved since: another one finds the same.
+      if ((await runsWithoutProgress(db, candidate, new Date(now.getTime() - TERMINAL_BLOCKER_WAKE_BUCKET_MS), () => 1)).reached) {
+        result.noProgressSkipped += 1;
+        continue;
+      }
+      const dependents = countTransitiveDependents(edgesByCompany.get(candidate.companyId) ?? [], candidate.issueId);
+      const raised = escalatedPriorityForImpact(candidate.priority, dependents);
+      if (raised) {
+        await db.update(issues).set({ priority: raised, updatedAt: now }).where(eq(issues.id, candidate.issueId));
+        await logActivity(db, {
+          companyId: candidate.companyId,
+          actorType: "system",
+          actorId: TERMINAL_BLOCKER_WAKE_ACTOR_ID,
+          agentId: candidate.agentId,
+          action: "issue.priority_raised_by_chain_impact",
+          entityType: "issue",
+          entityId: candidate.issueId,
+          details: { from: candidate.priority, to: raised, dependents },
+        });
+      }
       const wake = await deps.enqueueWakeup(candidate.agentId, {
         source: "automation",
         triggerDetail: "system",
         reason: TERMINAL_BLOCKER_WAKE_REASON,
-        payload: { issueId: candidate.issueId, status: candidate.status },
-        idempotencyKey: buildTerminalBlockerWakeKey(candidate.issueId, now),
+        payload: { issueId: candidate.issueId, status: candidate.status, dependents },
+        idempotencyKey: wakeKey,
         requestedByActorType: "system",
         requestedByActorId: TERMINAL_BLOCKER_WAKE_ACTOR_ID,
         contextSnapshot: {

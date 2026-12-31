@@ -1,21 +1,21 @@
 // Verifica separata (AGE-5951, sopra il contratto DB di AGE-5947).
 //
 // La Verifica che conta sta in `verifica.issue_verifiche`. Si legge con la connessione ordinaria dell'app; si scrive
-// solo con la connessione esclusiva `paperclip_crea_task`, che il server apre da un file indicato in
-// PAPERCLIP_CREA_TASK_DATABASE_URL_FILE e che non è mai raggiungibile da un token agente: nessuna rotta accetta un
-// URL, un ruolo o un attore dal corpo della richiesta. Senza quel file il server resta sulla regola di AGE-5163
+// solo tramite il demone locale `paperclip_crea_task`, raggiunto dal socket indicato in
+// PAPERCLIP_CREA_TASK_SOCKET e che non è mai raggiungibile da un token agente: nessuna rotta accetta un
+// URL, un ruolo o un attore dal corpo della richiesta. Senza quel socket il server resta sulla regola di AGE-5163
 // (sezione «## Verifica» nella descrizione, immutabile) e la tabella, se c'è, è comunque in sola lettura per l'app.
 //
 // La sezione «## Verifica» resta anche nella descrizione salvata, sempre uguale alla Verifica autorevole: chi legge
 // la descrizione (agenti, prompt, vecchi client) la vede ancora; la toglie una migrazione successiva (contratto, punto 5).
-import { readFileSync, statSync } from "node:fs";
-import { userInfo } from "node:os";
+import { isAbsolute } from "node:path";
 import { sql } from "drizzle-orm";
-import { createDb, type Db } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
 import { conflict, HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeVerificaText, parseVerifica, replaceVerificaSection } from "./issue-verification.js";
 import { createHttpVerificaWriter } from "./crea-task-service.js";
+import { createSocketVerificaWriter } from "./verifica-socket.js";
 
 export type StoredVerifica = {
   testo: string;
@@ -70,6 +70,40 @@ export async function readStoredVerifica(db: Db, issueId: string): Promise<Store
   }
 }
 
+/** Storico append-only delle modifiche di descrizione e Verifica di un task, dalla più vecchia (AGE-6934). */
+export async function readStoricoVerifica(db: Db, issueId: string): Promise<Array<Record<string, unknown>>> {
+  if (typeof (db as { execute?: unknown }).execute !== "function") return [];
+  try {
+    const result = await db.execute(sql`
+      select id, campo, operazione, prima, dopo, attore_dichiarato as "attoreDichiarato",
+        db_session_user as "dbSessionUser", registrata_il as "registrataIl"
+      from verifica.revisioni where issue_id = ${issueId} order by id`);
+    return rowsOf(result).map((row) => ({ ...row, id: Number(row.id), registrataIl: iso(row.registrataIl) }));
+  } catch (error) {
+    if (READ_FALLBACK_CODES.has(pgCode(error) ?? "")) return [];
+    throw error;
+  }
+}
+
+/**
+ * Con la scrittura esclusiva accesa il server non parte se il confine nel DB è aperto o non installato
+ * (verifica.stato_confine, messa da irrigidisci.sql) (AGE-6934). Senza demone non controlla niente.
+ */
+export async function assertVerificaBoundary(db: Db, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  if (!env.PAPERCLIP_CREA_TASK_SOCKET?.trim() && !env.PAPERCLIP_CREA_TASK_SERVICE_URL?.trim()) return;
+  let rows: Array<Record<string, unknown>>;
+  try {
+    rows = rowsOf(await db.execute(sql`select controllo, ok, dettaglio from verifica.stato_confine(session_user)`));
+  } catch (error) {
+    throw new Error(`Avvio rifiutato (AGE-6934): confine della Verifica non installato (${(error as Error).message}).`);
+  }
+  const ko = rows.filter((row) => row.ok !== true);
+  if (rows.length === 0 || ko.length > 0) {
+    throw new Error("Avvio rifiutato (AGE-6934): confine della Verifica incompleto: "
+      + ko.map((row) => `${String(row.controllo)} ${String(row.dettaglio ?? "")}`.trim()).join("; "));
+  }
+}
+
 /** Il task con la descrizione allineata alla Verifica autorevole (la riga in tabella vince sulla sezione salvata). */
 export async function withAuthoritativeVerifica<T extends { id: string; description: string | null }>(
   db: Db,
@@ -109,7 +143,7 @@ export type VerificaWriter = {
 };
 
 let writer: VerificaWriter | null = null;
-/** Vero quando il server deve scrivere ogni Verifica in tabella: senza connessione esclusiva non crea task con Verifica. */
+/** Vero quando il server deve scrivere ogni Verifica in tabella: senza demone non crea task con Verifica. */
 let required = false;
 
 export function getVerificaWriter(): VerificaWriter | null {
@@ -156,78 +190,32 @@ export async function writeFirstVerifica(input: {
   return esito === "scritta" ? "scritta" : "gia-presente";
 }
 
-export function createSqlVerificaWriter(writerDb: Db): VerificaWriter {
-  return {
-    async insert(input) {
-      const testo = normalizeVerificaText(input.testo);
-      const result = await writerDb.execute(sql`
-        insert into verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id, scritta_per_utente_id)
-        values (${input.issueId}, ${input.companyId}, ${testo}, 'crea-task',
-          ${input.agentId ?? null}, ${input.userId ?? null})
-        on conflict (issue_id) do nothing
-        returning issue_id`);
-      if (rowsOf(result).length > 0) return "scritta";
-      const existing = rowsOf(await writerDb.execute(sql`
-        select testo, company_id from verifica.issue_verifiche where issue_id = ${input.issueId}`))[0];
-      if (!existing) throw new Error(`Verifica di ${input.issueId}: conflitto senza riga`);
-      return String(existing.company_id) === input.companyId && normalizeVerificaText(String(existing.testo)) === testo
-        ? "uguale" : "diversa";
-    },
-    async updateApproved(input) {
-      const result = await writerDb.execute(sql`
-        update verifica.issue_verifiche
-        set testo = ${normalizeVerificaText(input.testo)}, origine = 'modifica-approvata', approvazione_id = ${input.approvalId}
-        where issue_id = ${input.issueId}
-        returning issue_id`);
-      if (rowsOf(result).length === 0) throw new Error(`Verifica di ${input.issueId} non trovata`);
-    },
-  };
-}
-
 /**
- * La credenziale esclusiva vale solo se gli agenti non la possono leggere. Il server non parte se gira con lo stesso
- * utente di sistema degli agenti (PAPERCLIP_AGENTI_UTENTE, di norma `agenzia`: un file leggibile dal server lo
- * leggerebbero anche loro) o se il file non è suo e solo suo (0400/0600).
- */
-export function assertCredentialIsolated(file: string, env: NodeJS.ProcessEnv = process.env,
-  current: { uid: number; username: string } = { uid: process.getuid?.() ?? -1, username: userInfo().username }) {
-  const agentiUtente = env.PAPERCLIP_AGENTI_UTENTE?.trim() || "agenzia";
-  if (current.username === agentiUtente) {
-    throw new Error(`PAPERCLIP_CREA_TASK_DATABASE_URL_FILE: il server gira come «${agentiUtente}», lo stesso utente degli agenti, `
-      + "che leggerebbero la credenziale di crea-task. Serve un utente di sistema proprio per il server (packages/db/verifica/LEGGIMI.md)");
-  }
-  const info = statSync(file);
-  if (info.uid !== current.uid || (info.mode & 0o077) !== 0) {
-    throw new Error("PAPERCLIP_CREA_TASK_DATABASE_URL_FILE deve essere del server e leggibile solo da lui (0400 o 0600)");
-  }
-}
-
-/**
- * All'avvio: apre la connessione esclusiva se PAPERCLIP_CREA_TASK_DATABASE_URL_FILE indica un file leggibile.
- * L'URL non passa mai da variabili d'ambiente in chiaro né da argomenti: si legge dal file e non si registra.
+ * All'avvio: configura il client del demone. Il server non apre una connessione crea-task e non legge il suo URL.
  */
 export function configureVerificaWriterFromEnv(env: NodeJS.ProcessEnv = process.env) {
   const serviceUrl = env.PAPERCLIP_CREA_TASK_SERVICE_URL?.trim();
+  const socket = env.PAPERCLIP_CREA_TASK_SOCKET?.trim();
+  required = Boolean(serviceUrl || socket) || env.PAPERCLIP_VERIFICA_SEPARATA?.trim() === "obbligatoria";
+  writer = null;
+  if (env.PAPERCLIP_CREA_TASK_DATABASE_URL_FILE?.trim()) {
+    throw new Error("PAPERCLIP_CREA_TASK_DATABASE_URL_FILE è riservato al demone: rimuoverlo dall'ambiente del server");
+  }
+  if (serviceUrl && socket) throw new Error("Configura solo uno fra PAPERCLIP_CREA_TASK_SERVICE_URL e PAPERCLIP_CREA_TASK_SOCKET");
   if (serviceUrl) {
-    // AGE-12202: la credenziale sta solo nel servizio crea-task (utente suo); il server non la vede mai.
-    required = true;
     writer = createHttpVerificaWriter(serviceUrl);
-    logger.info("Verifica separata: scrittura esclusiva delegata al servizio crea-task");
+    logger.info("Verifica separata: scrittura esclusiva delegata al servizio crea-task HTTP");
     return writer;
   }
-  const file = env.PAPERCLIP_CREA_TASK_DATABASE_URL_FILE?.trim();
-  required = Boolean(file) || env.PAPERCLIP_VERIFICA_SEPARATA?.trim() === "obbligatoria";
-  if (!file && required) {
-    throw new Error("PAPERCLIP_VERIFICA_SEPARATA=obbligatoria senza PAPERCLIP_CREA_TASK_DATABASE_URL_FILE: il server non parte");
+  if (!socket && required) {
+    throw new Error("PAPERCLIP_VERIFICA_SEPARATA=obbligatoria senza PAPERCLIP_CREA_TASK_SERVICE_URL o PAPERCLIP_CREA_TASK_SOCKET: il server non parte");
   }
-  if (!file) {
+  if (!socket) {
     logger.info("Verifica separata: scrittura esclusiva non configurata, resta la regola sulla descrizione (AGE-5163)");
     return null;
   }
-  assertCredentialIsolated(file, env);
-  const url = readFileSync(file, "utf8").trim();
-  if (!url) throw new Error("PAPERCLIP_CREA_TASK_DATABASE_URL_FILE è vuoto");
-  writer = createSqlVerificaWriter(createDb(url));
-  logger.info("Verifica separata: scrittura esclusiva configurata (paperclip_crea_task)");
+  if (!isAbsolute(socket)) throw new Error("PAPERCLIP_CREA_TASK_SOCKET deve essere un percorso assoluto");
+  writer = createSocketVerificaWriter(socket);
+  logger.info("Verifica separata: client del socket crea-task configurato");
   return writer;
 }

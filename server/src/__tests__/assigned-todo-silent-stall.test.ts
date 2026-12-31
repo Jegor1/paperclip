@@ -126,6 +126,7 @@ describeEmbeddedPostgres("assigned todo silent stall (AGE-7069)", () => {
   async function seedReassignedTodo(opts: {
     deferredWake?: { ageMs: number } | null;
     queuedWake?: { ageMs: number } | null;
+    priorRunSucceeded?: boolean;
   } = {}) {
     const companyId = randomUUID();
     const ctoId = randomUUID();
@@ -163,7 +164,16 @@ describeEmbeddedPostgres("assigned todo silent stall (AGE-7069)", () => {
       createdAt,
       updatedAt: new Date(Date.now() - 8 * HOURS),
     });
-    await db.insert(heartbeatRuns).values({
+    await db.insert(heartbeatRuns).values(opts.priorRunSucceeded ? {
+      id: randomUUID(),
+      companyId,
+      agentId: ctoId,
+      invocationSource: "assignment",
+      status: "succeeded",
+      startedAt: new Date(Date.now() - 8 * HOURS),
+      finishedAt: new Date(Date.now() - 8 * HOURS + 1000),
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+    } : {
       id: randomUUID(),
       companyId,
       agentId: ctoId,
@@ -209,6 +219,36 @@ describeEmbeddedPostgres("assigned todo silent stall (AGE-7069)", () => {
     expect(result.assignmentDispatched + result.dispatchRequeued).toBe(1);
     expect(result.issueIds).toEqual([issueId]);
     expect(await runsFor(mergeId)).toHaveLength(1);
+  });
+
+  it("AGE-10350: dispatches a todo reassigned after another agent's successful run, once", async () => {
+    const { mergeId, issueId } = await seedReassignedTodo({ priorRunSucceeded: true });
+    const service = heartbeatService(db);
+    const first = await service.reconcileStrandedAssignedIssues();
+    expect(first.assignmentDispatched).toBe(1);
+    expect(first.issueIds).toEqual([issueId]);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, mergeId));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]?.idempotencyKey).toMatch(/^assigned_todo_owner_changed:/);
+    await service.drainActiveRunExecutions();
+    expect((await runsFor(mergeId)).length).toBeGreaterThan(0);
+    // The same handover is never dispatched twice.
+    const second = await service.reconcileStrandedAssignedIssues();
+    expect(second.assignmentDispatched).toBe(0);
+    const handoverWakes = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, mergeId)))
+      .filter((wake) => wake.idempotencyKey?.startsWith("assigned_todo_owner_changed:"));
+    expect(handoverWakes).toHaveLength(1);
+  });
+
+  it("AGE-10350: does not dispatch again when the handover was already dispatched once", async () => {
+    const { mergeId, ctoId } = await seedReassignedTodo({ priorRunSucceeded: true });
+    const [priorRun] = await runsFor(ctoId);
+    await db.update(heartbeatRuns).set({
+      resultJson: { ownerChangedTodoDispatch: { agentId: mergeId, at: new Date().toISOString() } },
+    }).where(eq(heartbeatRuns.id, priorRun!.id));
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.assignmentDispatched).toBe(0);
+    expect(await runsFor(mergeId)).toHaveLength(0);
   });
 
   it("dispatches when an orphan queued wake for the assignee is hours old and no run exists", async () => {

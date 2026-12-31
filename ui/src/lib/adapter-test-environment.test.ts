@@ -197,6 +197,81 @@ describe("resolveAdapterTestEnvironmentId", () => {
       }),
     ).toBe("ssh-env");
   });
+
+  it("skips managed-sandbox-only redirect and throw for adapters with needsNoManagedSandbox", () => {
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: null,
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: null,
+        visibleEnvironmentIds: [],
+        needsNoManagedSandbox: true,
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: null,
+        localDefaultEnvironmentId: "local-env",
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: "managed-env",
+        visibleEnvironmentIds: ["managed-env"],
+        needsNoManagedSandbox: true,
+      }),
+    ).toBe("local-env");
+
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: "hidden-local-env",
+        instanceDefaultEnvironmentId: "managed-env",
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: "managed-env",
+        visibleEnvironmentIds: ["managed-env"],
+        needsNoManagedSandbox: true,
+      }),
+    ).toBe("hidden-local-env");
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: "managed-env",
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: "managed-env",
+        visibleEnvironmentIds: ["managed-env"],
+        needsNoManagedSandbox: true,
+      }),
+    ).toBe("managed-env");
+  });
+
+  it("enforces managed-sandbox-only and preserves explicit local environments when needsNoManagedSandbox is false (e.g. external override)", () => {
+    expect(() =>
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: null,
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: null,
+        visibleEnvironmentIds: [],
+        needsNoManagedSandbox: false,
+      }),
+    ).toThrow(ManagedSandboxUnavailableForTestError);
+
+    expect(
+      resolveAdapterTestEnvironmentId({
+        agentDefaultEnvironmentId: "local-env",
+        instanceDefaultEnvironmentId: "managed-env",
+        localDefaultEnvironmentId: "local-env",
+        managedSandboxOnly: false,
+        managedSandboxEnvironmentId: "managed-env",
+        visibleEnvironmentIds: ["local-env", "managed-env"],
+        needsNoManagedSandbox: false,
+      }),
+    ).toBe("local-env");
+  });
 });
 
 describe("resolveManagedSandboxEnvironmentId", () => {
@@ -272,6 +347,126 @@ describe("resolveManagedSandboxEnvironmentId", () => {
       }),
     ];
     expect(resolveManagedSandboxEnvironmentId(environments)).toBe("sandbox-active");
+  });
+});
+
+describe("managed plugin environments under managed-sandbox-only", () => {
+  const local = makeEnvironment({
+    id: "local-env",
+    driver: "local",
+    metadata: { managedByPaperclip: true, defaultForInstance: true },
+  });
+  const legacyPluginEnvironment = makeEnvironment({
+    id: "plugin-legacy-env",
+    name: "Paperclip Sandbox (Legacy)",
+    driver: "plugin",
+    config: { pluginKey: "example.legacy-plugin", driverKey: "tasks", driverConfig: {} },
+    metadata: {
+      managedByPaperclip: true,
+      managedPluginEnvironment: "example.legacy-plugin:tasks",
+    },
+  });
+  const pluginEnvironment = makeEnvironment({
+    id: "plugin-env",
+    name: "Paperclip Sandbox",
+    driver: "plugin",
+    config: { pluginKey: "example.remote-host-plugin", driverKey: "unikraft-tasks", driverConfig: {} },
+    metadata: {
+      managedByPaperclip: true,
+      managedPluginEnvironment: "example.remote-host-plugin:unikraft-tasks",
+    },
+  });
+  const unmarkedPluginEnvironment = makeEnvironment({
+    id: "unmarked-plugin-env",
+    name: "Custom Plugin",
+    driver: "plugin",
+    config: { pluginKey: "example.custom-plugin", driverKey: "tasks", driverConfig: {} },
+    metadata: { managedByPaperclip: true },
+  });
+  const sandbox = makeEnvironment({
+    id: "sandbox-env",
+    name: "Paperclip Sandbox (Legacy)",
+    metadata: { managedByPaperclip: true, managedSandboxProvider: "daytona" },
+  });
+  const environments = [local, sandbox, legacyPluginEnvironment, unmarkedPluginEnvironment, pluginEnvironment];
+  const resolve = (agentDefaultEnvironmentId: string | null, instanceDefaultEnvironmentId: string | null) =>
+    resolveAdapterTestEnvironmentId({
+      agentDefaultEnvironmentId,
+      instanceDefaultEnvironmentId,
+      localDefaultEnvironmentId: resolveLocalDefaultEnvironmentId(environments),
+      managedSandboxOnly: true,
+      managedSandboxEnvironmentId: resolveManagedSandboxEnvironmentId(environments),
+      visibleEnvironmentIds: [sandbox.id, legacyPluginEnvironment.id, unmarkedPluginEnvironment.id, pluginEnvironment.id],
+    });
+
+  it("prefers active non-legacy platform-managed plugin environments over legacy sandbox", () => {
+    expect(resolveManagedSandboxEnvironmentId(environments)).toBe("plugin-env");
+    expect(resolveManagedSandboxEnvironmentId([local, pluginEnvironment])).toBe("plugin-env");
+    expect(resolveManagedSandboxEnvironmentId([local, sandbox, legacyPluginEnvironment])).toBe("plugin-legacy-env");
+    expect(resolveManagedSandboxEnvironmentId([local, unmarkedPluginEnvironment])).toBeNull();
+    expect(
+      resolveManagedSandboxEnvironmentId([
+        local,
+        { ...pluginEnvironment, status: "archived" },
+        sandbox,
+      ]),
+    ).toBe("sandbox-env");
+
+    // When multiple active managed plugin environments exist, honor the server-projected
+    // `managedInstanceDefault` and `managedDeclarationOrder` markers so UI probes target
+    // the exact same environment that server dispatch selects.
+    const computerDefault = makeEnvironment({
+      id: "computer-default-env",
+      name: "Paperclip Computer",
+      driver: "plugin",
+      config: { pluginKey: "example.remote-host-plugin", driverKey: "tasks", driverConfig: {} },
+      metadata: {
+        managedByPaperclip: true,
+        managedPluginEnvironment: "example.remote-host-plugin:tasks",
+        managedDeclarationOrder: 1,
+        managedInstanceDefault: true,
+      },
+    });
+    const declaredSandboxFirst = {
+      ...pluginEnvironment,
+      metadata: {
+        ...pluginEnvironment.metadata,
+        managedDeclarationOrder: 0,
+      },
+    };
+    expect(
+      resolveManagedSandboxEnvironmentId([declaredSandboxFirst, computerDefault, sandbox]),
+    ).toBe("computer-default-env");
+
+    // Without an instanceDefault marker, declared non-legacy order wins over declared legacy rows.
+    const declaredLegacyFirst = {
+      ...legacyPluginEnvironment,
+      metadata: {
+        ...legacyPluginEnvironment.metadata,
+        managedDeclarationOrder: 0,
+      },
+    };
+    const declaredNonLegacySecond = {
+      ...pluginEnvironment,
+      metadata: {
+        ...pluginEnvironment.metadata,
+        managedDeclarationOrder: 1,
+      },
+    };
+    expect(
+      resolveManagedSandboxEnvironmentId([declaredLegacyFirst, declaredNonLegacySecond]),
+    ).toBe("plugin-env");
+  });
+
+  it("preserves explicit sandbox selection while redirecting unset defaults to the active managed plugin environment", () => {
+    expect(resolve("sandbox-env", "plugin-env")).toBe("sandbox-env");
+    // An instance whose default is unset or local redirects to the active managed plugin environment.
+    expect(resolve(null, null)).toBe("plugin-env");
+  });
+
+  it("tests an agent on the plugin environment there", () => {
+    expect(resolve("plugin-env", null)).toBe("plugin-env");
+    expect(resolve(null, "plugin-env")).toBe("plugin-env");
   });
 });
 

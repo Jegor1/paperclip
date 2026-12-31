@@ -5,6 +5,7 @@ import {
   CONNECTION_REQUEST_TOOL_DESCRIPTION,
   CONNECTIONS_SEARCH_TOOL_DESCRIPTION,
   completeConnectionIntentSchema,
+  connectionIntentPayloadSchema,
   connectionRequestInputSchema,
   connectionsSearchInputSchema,
   declineConnectionIntentSchema,
@@ -181,13 +182,29 @@ export function connectionIntentBoardRoutes(db: Db, heartbeat: Heartbeat) {
 
   router.get("/connection-intents/:interactionId/setup-options", async (req, res) => {
     const { loaded } = await addressedIntent(req);
+    const payload = connectionIntentPayloadSchema.safeParse(loaded.interaction.payload);
+    const [canManageOrganizationGrant, agentUpdateDecision] = await Promise.all([
+      canManageCompanyConnections(req, loaded.issue.companyId),
+      payload.success
+        ? access.decide({
+            actor: req.actor,
+            action: "agent_config:update",
+            resource: {
+              type: "agent",
+              companyId: loaded.issue.companyId,
+              agentId: payload.data.requestingAgentId,
+            },
+          })
+        : Promise.resolve({ allowed: false }),
+    ]);
     res.json(await service.setupOptions(req.params.interactionId as string, {
-      canManageOrganizationGrant: await canManageCompanyConnections(req, loaded.issue.companyId),
+      canManageOrganizationGrant,
+      canUpdateAgentConfig: agentUpdateDecision.allowed,
     }));
   });
 
   router.post("/connection-intents/:interactionId/phase", async (req, res) => {
-    const { userId } = await addressedIntent(req);
+    const { loaded, userId } = await addressedIntent(req);
     const phase = req.body?.phase;
     if (phase !== "requested" && phase !== "authorizing" && phase !== "needs_retry") {
       res.status(422).json({ error: "phase must be requested, authorizing, or needs_retry" });
@@ -195,6 +212,8 @@ export function connectionIntentBoardRoutes(db: Db, heartbeat: Heartbeat) {
     }
     res.json(await service.updatePhase(req.params.interactionId as string, phase, userId, {
       bypassCurrentMembershipCheck: bypassCurrentMembershipCheck(req),
+      canManageOrganizationGrant: await canManageCompanyConnections(req, loaded.issue.companyId),
+      setupAccess: connectionIntentPayloadSchema.shape.setupAccess.parse(req.body?.setupAccess),
     }));
   });
 

@@ -1,3 +1,4 @@
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -11,6 +12,7 @@ import {
   heartbeatRuns,
   issueCreateIdempotencyKeys,
   issues,
+  agentWakeupRequests,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -49,6 +51,7 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
     await db.delete(issueCreateIdempotencyKeys);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -74,6 +77,7 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
       issuePrefix: `D${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
       requireBoardApprovalForNewAgents: false,
     });
+    await seedDepartmentOwner(db, companyId);
     return companyId;
   }
 
@@ -86,6 +90,41 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
     }).returning();
     return parent;
   }
+
+  it("persists create-time blocker links and returns them in the created issue", async () => {
+    const companyId = await seedCompany();
+    const blocker = await seedParent(companyId);
+    const app = createApp();
+
+    const created = await request(app)
+      .post(`/api/companies/${companyId}/issues`)
+      .send({
+        title: "Blocked launch work",
+        status: "blocked",
+        blockedByIssueIds: [blocker.id],
+      })
+      .expect(201);
+
+    expect(created.body.blockedBy).toEqual([
+      expect.objectContaining({
+        id: blocker.id,
+        identifier: blocker.identifier,
+        title: blocker.title,
+      }),
+    ]);
+
+    const fetched = await request(app)
+      .get(`/api/issues/${created.body.id}`)
+      .expect(200);
+
+    expect(fetched.body.blockedBy).toEqual([
+      expect.objectContaining({
+        id: blocker.id,
+        identifier: blocker.identifier,
+        title: blocker.title,
+      }),
+    ]);
+  });
 
   it("replays the existing issue for the same company idempotency key", async () => {
     const companyId = await seedCompany();

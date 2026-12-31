@@ -50,6 +50,7 @@ if [ "$FASE" = dopo ]; then
 	deve_fallire "app: chiama la funzione dello storico" "$PGSERVICE_APP" "SELECT verifica.registra_revisione('$ISSUE', '$COMPANY', 'verifica', 'INSERT', NULL, 'finto')"
 	deve_fallire "app: replica di sessione" "$PGSERVICE_APP" "SET session_replication_role = replica"
 	deve_fallire "app: ALTER TABLE della Verifica" "$PGSERVICE_APP" "ALTER TABLE verifica.issue_verifiche DISABLE TRIGGER issue_verifiche_scrittura"
+	deve_fallire "app: lettura pg_authid (hash SCRAM)" "$PGSERVICE_APP" "SELECT rolpassword FROM pg_authid WHERE rolname = 'paperclip_crea_task'"
 	deve_riuscire "crea-task: INSERT Verifica" "$PGSERVICE_CREA" "INSERT INTO verifica.issue_verifiche (issue_id, company_id, testo, origine) VALUES ('$ISSUE', '$COMPANY', '- ${LUNGO} condizione uno', 'crea-task')"
 	deve_riuscire "crea-task: UPDATE Verifica oltre il carattere 200" "$PGSERVICE_CREA" "UPDATE verifica.issue_verifiche SET testo = '- ${LUNGO} condizione due', origine = 'modifica-approvata' WHERE issue_id = '$ISSUE'"
 	uguale "Verifica: versione e autore" "$(q "$PGSERVICE_ADMIN" "SELECT versione || ' ' || scritta_da_db || ' ' || aggiornata_da_db FROM verifica.issue_verifiche WHERE issue_id = '$ISSUE'")" "2 paperclip_crea_task paperclip_crea_task"
@@ -59,6 +60,7 @@ if [ "$FASE" = dopo ]; then
 	deve_fallire "crea-task: UPDATE storico" "$PGSERVICE_CREA" "UPDATE verifica.revisioni SET dopo = 'x' WHERE issue_id = '$ISSUE'"
 	deve_fallire "crea-task: UPDATE descrizione" "$PGSERVICE_CREA" "UPDATE issues SET description = 'x' WHERE id = '$ISSUE'"
 	uguale "stato del confine" "$(q "$PGSERVICE_APP" "SELECT bool_and(ok) FROM verifica.stato_confine(session_user)")" "t"
+	uguale "stato_confine: proprietario superuser" "$(q "$PGSERVICE_ADMIN" "SELECT r.rolsuper FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.oid = 'verifica.stato_confine(name)'::regprocedure")" "t"
 fi
 
 echo "falliti: $FALLITI"

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
 import { localCallbackTarget, startLocalBrowserLogin } from "./local-ai-browser-login.js";
-import { execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolveCodexCommand, startAntigravityBrowserLogin } from "../vendor/paperclip-runner/index.js";
 
@@ -62,6 +62,20 @@ function resolveFixtureCodexCommand(home: string): string {
   return result.command;
 }
 
+describe("Windows browser subscription login", () => {
+  it.each(["anthropic", "openai"] as const)("rejects %s sign-in immediately with supported-host guidance", (provider) => {
+    targetPlatform("win32", "x64");
+    const login = startLocalBrowserLogin(provider, os.tmpdir());
+    expect(login.outcome).toBe("failure");
+    expect(login.error).toBe("Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.");
+    expect(login.authorizationUrl).toBeUndefined();
+    expect(login.code).toBeUndefined();
+    expect(login.submitCode).toBeUndefined();
+    expect(resolveCodexCommand).not.toHaveBeenCalled();
+    expect(() => login.abort()).not.toThrow();
+  });
+});
+
 describe.skipIf(process.platform === "win32")("local browser subscription login", () => {
   it("routes Google login to Antigravity without starting a CLI device login", () => {
     const home = "/private/google-login";
@@ -69,7 +83,7 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     vi.mocked(startAntigravityBrowserLogin).mockReturnValue(login);
 
     expect(startLocalBrowserLogin("google", home)).toBe(login);
-    expect(startAntigravityBrowserLogin).toHaveBeenCalledExactlyOnceWith(home);
+    expect(startAntigravityBrowserLogin).toHaveBeenCalledExactlyOnceWith(home, { onFailure: expect.any(Function) });
     expect(resolveCodexCommand).not.toHaveBeenCalled();
   });
 
@@ -182,6 +196,7 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("openai", home);
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
     expect(login.error).toMatch(/requires Python 3.*Install Python 3/);
+    await expect(login.abort()).resolves.toBeUndefined();
     expect(JSON.stringify(login)).not.toContain(process.env.PATH);
   });
 
@@ -265,6 +280,7 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
     expect(login.authorizationUrl).toBeUndefined();
     expect(login.error).toContain("did not provide a localhost sign-in link");
+    expect(login.failureCode).toBe("local_login_failed");
   });
 
   it("terminates the local provider process when sign-in is cancelled", async () => {
@@ -272,9 +288,11 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("openai", home);
     let pid = 0;
     await vi.waitFor(async () => { pid = Number(await readFile(path.join(home, "login.pid"), "utf8")); expect(pid).toBeGreaterThan(0); });
-    login.abort();
+    vi.spyOn(ChildProcess.prototype, "kill").mockImplementationOnce(function (this: ChildProcess) { this.emit("error", new Error("kill EPERM")); return false; });
+    await expect(login.abort()).rejects.toThrow("kill EPERM");
+    await login.abort();
+    expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
   });
 
   it("cancels Claude while waiting for its localhost callback and terminates the provider", async () => {
@@ -286,9 +304,9 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     const login = startLocalBrowserLogin("anthropic", home);
     await vi.waitFor(() => expect(login.authorizationUrl).toBeDefined());
     const pid = Number(await readFile(path.join(home, "login.pid"), "utf8"));
-    login.abort();
+    await login.abort();
+    expect(() => process.kill(pid, 0)).toThrow();
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
     await expect(readFile(path.join(home, ".credentials.json"))).rejects.toThrow();
   });
 

@@ -177,7 +177,7 @@ export function sharedHumanRequestService(db: Db) {
       input: SharedHumanRequestInput,
       actor: SharedHumanRequestActor,
     ): Promise<{ request: SharedHumanRequestRow; created: boolean }> => {
-      // AGE-8349: only R1–R8 matters reach the human; commands, secrets,
+      // AGE-8349: only R1–R9 matters reach the human; commands, secrets,
       // manual connections and tests go to IT / Sicurezza / CTO. Nothing is
       // written before this check.
       const verdict = classifyHumanRequest(input);

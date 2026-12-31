@@ -239,7 +239,7 @@ describe("issue graph liveness classifier", () => {
     expect(findings).toEqual([]);
   });
 
-  it("ignores cancelled blockers and detects uninvokable blocker assignees deterministically", () => {
+  it("treats cancelled blockers as resolved and detects uninvokable blocker assignees deterministically", () => {
     const cancelled = classifyIssueGraphLiveness({
       issues: [
         issue(),
@@ -254,6 +254,7 @@ describe("issue graph liveness classifier", () => {
       relations: blocks,
       agents: [agent(), manager, agent({ id: "blocker-agent", name: "Paused", status: "paused" })],
     });
+    // AGE-10350: a cancelled blocker is resolved (AGE-10241), not a liveness incident.
     expect(cancelled).toEqual([]);
 
     const paused = classifyIssueGraphLiveness({
@@ -273,7 +274,7 @@ describe("issue graph liveness classifier", () => {
     expect(paused[0]?.state).toBe("blocked_by_uninvokable_assignee");
   });
 
-  it("ignores a cancelled blocker on an assigned todo source", () => {
+  it("does not flag a cancelled blocker on an assigned todo source (AGE-10350)", () => {
     const findings = classifyIssueGraphLiveness({
       issues: [
         issue({ status: "todo" }),
@@ -292,7 +293,7 @@ describe("issue graph liveness classifier", () => {
     expect(findings).toEqual([]);
   });
 
-  it("does not report a cancelled blocker on an in-review source", () => {
+  it("does not report a cancelled blocker finding for an in-review source (AGE-10350)", () => {
     const findings = classifyIssueGraphLiveness({
       issues: [
         issue({ status: "in_review" }),
