@@ -72,6 +72,10 @@ describePostgres("issue history snapshot route", () => {
       companyId: company.id, identifier: `${company.issuePrefix}-1`, title: "Fermo",
       status: "done", priority: "medium", createdAt: new Date("2026-12-20T00:00:00Z"),
     }).returning().then((rows) => rows[0]!);
+    const withoutHistory = await db.insert(issues).values({
+      companyId: company.id, identifier: `${company.issuePrefix}-2`, title: "Senza eventi",
+      status: "done", priority: "medium", createdAt: new Date("2026-12-20T00:00:00Z"),
+    }).returning().then((rows) => rows[0]!);
     const log = (at: string, action: string, prev: string | null, next: string) => db.insert(activityLog).values({
       companyId: company.id, actorType: "agent", actorId: allowed!.id, action,
       entityType: "issue", entityId: issue.id,
@@ -88,10 +92,14 @@ describePostgres("issue history snapshot route", () => {
       type: "agent", agentId: allowed!.id, companyId: company.id, runId: null, source: "agent_jwt",
     })).get(url);
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
-    expect(ok.body.items).toHaveLength(1);
-    expect(ok.body.items[0]).toMatchObject({ statusAtFrom: "todo", statusAtTo: "blocked" });
-    expect(ok.body.items[0].transitions).toHaveLength(2);
-    expect(ok.body.items[0].lastProgressAt).toBeTruthy();
+    expect(ok.body.items).toHaveLength(2);
+    const item = ok.body.items.find((row: { issueId: string }) => row.issueId === issue.id);
+    expect(item).toMatchObject({ statusAtFrom: "todo", statusAtTo: "blocked" });
+    expect(item.transitions).toHaveLength(2);
+    expect(item.lastProgressAt).toBeTruthy();
+    expect(ok.body.items.find((row: { issueId: string }) => row.issueId === withoutHistory.id))
+      .toMatchObject({ statusAtFrom: null, statusAtTo: null });
+    expect(ok.body.historyComplete).toBe(false);
 
     const no = await request(await createApp(db, {
       type: "agent", agentId: denied!.id, companyId: company.id, runId: null, source: "agent_jwt",
