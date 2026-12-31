@@ -97,8 +97,10 @@ nella cronologia della shell e con `log_statement` nei log.
 Il server legge la Verifica da `verifica.issue_verifiche` con la connessione ordinaria e invia le scritture
 al demone locale tramite il socket Unix `PAPERCLIP_CREA_TASK_SOCKET` (`server/src/services/verifica-store.ts`).
 Il server non legge il file URL né apre la connessione `paperclip_crea_task`; il demone gira come utente dedicato,
-legge il file `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` e usa la connessione esclusiva.
-Nessuna rotta accetta un URL, un ruolo o un attore dal corpo: l'attore è sempre quello autenticato (`req.actor`).
+legge `db-url` da `CREDENTIALS_DIRECTORY` e usa la connessione esclusiva. `PAPERCLIP_CREA_TASK_API_URL` fissa
+l'endpoint del server: per ogni prima scrittura il demone valida il bearer con `GET /api/agents/me` e registra
+l'ID dell'agente restituito. Il token non va nel corpo o nel journal. Le modifiche approvate usano il testo e
+l'approvatore salvati nell'approvazione nel DB, senza token dell'attore.
 Senza il socket il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la tabella, se
 c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il server senza il socket non parte.
 
@@ -147,9 +149,10 @@ la descrizione. Adesso:
 ### Prima di accendere la scrittura esclusiva (blocca il rilascio)
 
 Per la scelta C di AGE-8734 il demone deve partire tramite socket activation di systemd: l'unità `.socket`
-fornisce un solo descrittore (`LISTEN_FDS=1`) al processo `server/dist/verifica-writer-daemon.js`. Il file URL
+fornisce un solo descrittore (`LISTEN_FDS=1`) al processo `server/dist/verifica-writer-daemon.js`. Il file `db-url`
 deve essere del solo utente del demone, regolare (non symlink) e `0400` o `0600`; il demone rifiuta l'utente
-degli agenti. La configurazione del server contiene solo `PAPERCLIP_CREA_TASK_SOCKET` (percorso assoluto) e
+degli agenti. La configurazione del demone contiene `CREDENTIALS_DIRECTORY` e `PAPERCLIP_CREA_TASK_API_URL`;
+quella del server contiene solo `PAPERCLIP_CREA_TASK_SOCKET` (percorso assoluto) e
 `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria`. Se il vecchio `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` è ancora
 nell'ambiente del server, il server rifiuta l'avvio. Il demone accetta soltanto `POST /v1/insert` e
 `POST /v1/update-approved` sul descrittore Unix, con richieste limitate a 1 MiB e timeout di 5 secondi.

@@ -44,8 +44,8 @@ export function assertSystemdSocketEnv(env: NodeJS.ProcessEnv, pid: number) {
 
 async function main() {
   const credDir = process.env.CREDENTIALS_DIRECTORY?.trim();
-  const file = credDir ? resolve(credDir, "db-url") : process.env.PAPERCLIP_CREA_TASK_DATABASE_URL_FILE?.trim();
-  if (!file) throw new Error("CREDENTIALS_DIRECTORY/db-url richiesto dal demone");
+  if (!credDir) throw new Error("CREDENTIALS_DIRECTORY/db-url richiesto dal demone");
+  const file = resolve(credDir, "db-url");
   const apiUrl = process.env.PAPERCLIP_CREA_TASK_API_URL?.trim();
   if (!apiUrl || !/^https?:\/\//.test(apiUrl)) throw new Error("PAPERCLIP_CREA_TASK_API_URL (URL fisso del server) richiesto dal demone");
   assertSystemdSocketEnv(process.env, process.pid);

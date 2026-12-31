@@ -47,14 +47,14 @@ gestiscono un event trigger.
 2. Applicare le migrazioni di develop (0418 e successive; la 0336 del ramo AGE-6934 non è in develop) con una connessione amministrativa
    separata (`DATABASE_MIGRATION_URL`), poi l'`irrigidisci.sql` compatibile con
    quella migrazione, indicando il vero `app_role`. Il ruolo crea-task deve avere
-   soltanto i GRANT necessari alla transazione di creazione/approvazione provata
-   da AGE-6934, incluso `INSERT` su `public.issues`. Prima di applicare lo script,
+   soltanto i GRANT necessari al demone: scrittura su `verifica.issue_verifiche`
+   e lettura di issue, agenti e approvazioni. Non serve `INSERT` su `public.issues`.
+   Prima di applicare lo script,
    verificare che nessuna riga di `stato_confine` neghi un GRANT che lo stesso
    script concede: in quel caso correggere lo script versionato e riprovare.
-3. La password e il file URL indicato da
-   `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` sono generati e distribuiti da
-   Sicurezza; non entrano nel repository, nei task o nei log. Il file deve essere
-   montato in sola lettura per il solo processo web. Il login dell'app e quello
+3. La password e il file `db-url` in `CREDENTIALS_DIRECTORY` sono generati e
+   distribuiti da Sicurezza; non entrano nel repository, nei task o nei log.
+   Il file deve essere leggibile solo dal demone. Il login dell'app e quello
    crea-task non condividono credenziali.
 4. Con il login app eseguire `controlla-confine.sh`: ogni riga deve essere `t`.
    Verificare anche la connessione dedicata, il rifiuto `42501` della scrittura
