@@ -271,6 +271,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
       },
     }, { companyId: leaf.companyId });
 
+    console.info(`AGE-8473 candidates=${result.checked}`);
     expect(result.checked).toBeGreaterThanOrEqual(1);
     expect(wakes).toEqual([{ agentId: leaf.coderId, dependents: 5 }]);
     const [updated] = await db.select({ priority: issues.priority }).from(issues).where(eq(issues.id, leaf.blockerIssueId));
