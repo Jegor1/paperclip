@@ -276,7 +276,9 @@ import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wak
 import {
   BLOCKER_CLAIM_WAKE_REASON,
   claimBlockerVerifierWake,
+  commentLooksLikeBlockerClaim,
   releaseBlockerVerifierWake,
+  resolveBlockerVerifierAgentId,
 } from "../services/blocker-claim-wakeup.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
@@ -3535,6 +3537,17 @@ export function issueRoutes(
     opts.searchRateLimiter ?? defaultCompanySearchRateLimiter;
   const instanceSettings = instanceSettingsService(db);
   const agentsSvc = agentService(db);
+  const claimCompanyBlockerVerifierWake = async (
+    companyId: string,
+    input: Parameters<typeof claimBlockerVerifierWake>[0],
+  ) => {
+    if (!input.becameBlocked && !commentLooksLikeBlockerClaim(input.commentBody)) return null;
+    const verifierId = resolveBlockerVerifierAgentId();
+    if (!verifierId) return null;
+    const verifier = await agentsSvc.getById(verifierId);
+    if (verifier?.companyId !== companyId) return null;
+    return claimBlockerVerifierWake({ ...input, verifierAgentId: verifierId });
+  };
   const projectsSvc = projectService(db);
   const goalsSvc = goalService(db);
   const issueApprovalsSvc = issueApprovalService(db);
@@ -16266,7 +16279,7 @@ export function issueRoutes(
         }
 
         {
-          const claim = claimBlockerVerifierWake({
+          const claim = await claimCompanyBlockerVerifierWake(issue.companyId, {
             issueId: issue.id,
             issueStatus: issue.status,
             becameBlocked: issue.status === "blocked" && existing.status !== "blocked",
@@ -19772,7 +19785,7 @@ export function issueRoutes(
         }
 
         {
-          const claim = claimBlockerVerifierWake({
+          const claim = await claimCompanyBlockerVerifierWake(currentIssue.companyId, {
             issueId: currentIssue.id,
             issueStatus: currentIssue.status,
             becameBlocked: false,

@@ -15,6 +15,8 @@ const ASSIGNEE_AGENT_ID = "11111111-1111-4111-8111-111111111111";
 const PREVIOUS_AGENT_ID = "22222222-2222-4222-8222-222222222222";
 const MENTIONED_AGENT_ID = "33333333-3333-4333-8333-333333333333";
 const SOURCE_RUN_ID = "44444444-4444-4444-8444-444444444444";
+const VERIFIER_AGENT_ID = "bbb4ae45-26b6-48d2-ad9c-51cc096e0f45";
+const mockAgentGetById = vi.hoisted(() => vi.fn());
 
 const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -78,7 +80,7 @@ vi.mock("../services/index.js", () => ({
     hasPermission: vi.fn(async () => true),
   }),
   agentService: () => ({
-    getById: vi.fn(async () => null),
+    getById: mockAgentGetById,
     resolveByReference: vi.fn(async (_companyId: string, raw: string) => ({
       ambiguous: false,
       agent: { id: raw },
@@ -156,7 +158,7 @@ function registerModuleMocks() {
       hasPermission: vi.fn(async () => true),
     }),
     agentService: () => ({
-      getById: vi.fn(async () => null),
+      getById: mockAgentGetById,
       resolveByReference: vi.fn(async (_companyId: string, raw: string) => ({
         ambiguous: false,
         agent: { id: raw },
@@ -291,6 +293,8 @@ describe("issue update comment wakeups", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    mockAgentGetById.mockImplementation(async (id: string) =>
+      id === VERIFIER_AGENT_ID ? { id, companyId: "company-1" } : null);
     mockAccessDecide.mockImplementation(async (input) => ({ allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed by test grant." }));
     mockPauseGate.mockResolvedValue(null);
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
@@ -667,7 +671,7 @@ describe("issue update comment wakeups", () => {
   });
 
   describe("blocker claim wakes the Sbloccatore (AGE-12115)", () => {
-    const VERIFIER = "bbb4ae45-26b6-48d2-ad9c-51cc096e0f45";
+    const VERIFIER = VERIFIER_AGENT_ID;
     const verifierCalls = () =>
       mockHeartbeatService.wakeup.mock.calls.filter(([agentId]) => agentId === VERIFIER);
 
@@ -683,6 +687,37 @@ describe("issue update comment wakeups", () => {
         payload: { issueId: existing.id, trigger: "blocked" },
         contextSnapshot: { issueId: existing.id, taskId: existing.id },
       });
+    });
+
+    it.each(["patch", "post"] as const)("keeps a %s blocker claim inside the issue company", async (method) => {
+      const existing = makeIssue({
+        id: `99999999-0000-4000-8000-00000000001${method === "patch" ? "0" : "1"}`,
+        companyId: "company-1",
+        assigneeAgentId: null,
+        assigneeUserId: "local-board",
+        status: "in_progress",
+      });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockIssueService.update.mockResolvedValue(existing);
+      mockIssueService.addComment.mockResolvedValue({
+        id: "c-other-company",
+        issueId: existing.id,
+        companyId: existing.companyId,
+        body: "Manca il file /x",
+      });
+      mockAgentGetById.mockResolvedValue({ id: VERIFIER, companyId: "company-2" });
+      const app = await createApp();
+      const sendClaim = () => method === "patch"
+        ? request(app).patch(`/api/issues/${existing.id}`).send({ comment: "Manca il file /x" })
+        : request(app).post(`/api/issues/${existing.id}/comments`).send({ body: "Manca il file /x" });
+
+      expect((await sendClaim()).status).toBe(method === "patch" ? 200 : 201);
+      await vi.waitFor(() => expect(mockAgentGetById).toHaveBeenCalledWith(VERIFIER));
+      expect(verifierCalls()).toHaveLength(0);
+
+      mockAgentGetById.mockResolvedValue({ id: VERIFIER, companyId: existing.companyId });
+      expect((await sendClaim()).status).toBe(method === "patch" ? 200 : 201);
+      await vi.waitFor(() => expect(verifierCalls()).toHaveLength(1));
     });
 
     it("wakes it on a comment that says «manca», only once per 10 minutes", async () => {
