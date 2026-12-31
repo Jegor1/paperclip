@@ -10,6 +10,7 @@ export interface IssueHistorySnapshotItem {
   issueId: string;
   identifier: string | null;
   title: string;
+  createdAt: string;
   projectId: string | null;
   assigneeAgentId: string | null;
   statusAtFrom: string | null;
@@ -71,7 +72,7 @@ export function issueHistorySnapshotService(db: Db) {
                order by a.created_at desc, a.id desc limit 1)) as status_to
           from scoped s
         )
-        select s.id, s.identifier, s.title, s.project_id, s.assignee_agent_id,
+        select s.id, s.identifier, s.title, s.created_at, s.project_id, s.assignee_agent_id,
           st.status_from, st.status_to,
           coalesce((select jsonb_agg(jsonb_build_object('at', c.created_at, 'from', c.prev_status, 'to', c.new_status, 'actorType', c.actor_type) order by c.created_at)
                     from changes c where c.issue_id = s.id and c.created_at <= ${toIso}::timestamptz), '[]'::jsonb) as transitions,
@@ -83,7 +84,9 @@ export function issueHistorySnapshotService(db: Db) {
              and a.created_at <= ${toIso}::timestamptz order by a.created_at desc limit 1) as last_activity_action
         from scoped s join status_at st on st.id = s.id
         where st.status_from in ('todo','in_progress','blocked') or st.status_to in ('todo','in_progress','blocked')
-        order by s.identifier
+          or (st.status_from is null and s.created_at <= ${fromIso}::timestamptz) or st.status_to is null
+        order by case when st.status_from in ('todo','in_progress','blocked')
+                       or st.status_to in ('todo','in_progress','blocked') then 0 else 1 end, s.identifier
         limit ${MAX_ISSUES}
       `);
       const rows = (result as unknown as { rows?: any[] }).rows ?? (result as unknown as any[]);
@@ -96,6 +99,7 @@ export function issueHistorySnapshotService(db: Db) {
           issueId: r.id,
           identifier: r.identifier,
           title: r.title,
+          createdAt: new Date(r.created_at).toISOString(),
           projectId: r.project_id,
           assigneeAgentId: r.assignee_agent_id,
           statusAtFrom: r.status_from,
@@ -106,7 +110,10 @@ export function issueHistorySnapshotService(db: Db) {
           lastProgressAction: last && !useComment ? r.last_activity_action : null,
         };
       });
-      return { from: fromIso, to: toIso, openStatuses: [...OPEN_STATUSES], truncated: items.length >= MAX_ISSUES, items };
+      const truncated = items.length >= MAX_ISSUES;
+      const historyComplete = !truncated && items.every((item) =>
+        item.statusAtTo !== null && (item.statusAtFrom !== null || item.createdAt > fromIso));
+      return { from: fromIso, to: toIso, openStatuses: [...OPEN_STATUSES], truncated, historyComplete, items };
     },
   };
 }
