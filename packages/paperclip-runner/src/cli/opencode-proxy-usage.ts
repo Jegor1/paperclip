@@ -132,3 +132,36 @@ export class OpenCodeProxyUsageLedger {
     this.#messagesByTurn.clear();
   }
 }
+
+export function openCodeProxyUpstreamUsage(
+  value: unknown,
+): { upstreamProvider?: string; providerRequestId?: string } {
+  const usage = record(value);
+  const field = (name: string) => {
+    const entry = usage[name];
+    return typeof entry === "string" && entry.length > 0 && entry.length <= 240 ? entry : undefined;
+  };
+  const upstreamProvider = field("upstreamProvider");
+  if (!upstreamProvider) return {};
+  const providerRequestId = field("providerRequestId");
+  return { upstreamProvider, ...(providerRequestId ? { providerRequestId } : {}) };
+}
+
+export function openCodeProxyContextUsage(
+  value: unknown,
+): { context?: { usedTokens: number; windowTokens: number } } {
+  const context = record(record(value).context);
+  const usedTokens = context.usedTokens;
+  const windowTokens = context.windowTokens;
+  if (
+    typeof usedTokens === "number" &&
+    Number.isSafeInteger(usedTokens) &&
+    usedTokens >= 0 &&
+    typeof windowTokens === "number" &&
+    Number.isSafeInteger(windowTokens) &&
+    windowTokens > 0
+  ) {
+    return { context: { usedTokens, windowTokens } };
+  }
+  return {};
+}

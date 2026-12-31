@@ -1,7 +1,10 @@
+import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
+import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { acquireGlobalRunAdmission } from "../heartbeat/global-run-admission.js";
+import { assertAgentRunSlotFree } from "../heartbeat/run-slot-admission.js";
 import { claimNativeReviewExecutionLock, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
 /** The run, wake, and issue lock form one reviewer admission claim. */
@@ -34,7 +37,11 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
     )).for("update");
     if (!run || run.status !== "queued" || run.wakeupRequestId !== input.run.wakeupRequestId) return null;
     if ((run.contextSnapshot as Record<string, unknown> | null)?.issueId !== issueId) return null;
-    // Same instance-wide admission as ordinary claims, taken before the
+    await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
+      await assertNoExternalOverlap(tx, run.companyId, run.agentId);
+      await assertAgentRunSlotFree(tx, run);
+    });
+    // Same instance-wide admission as ordinary claims (AGE-6398), taken before the
     // execution lock is written so a refusal leaves nothing to roll back.
     if (!(await acquireGlobalRunAdmission(tx as unknown as Db)).admitted) return null;
     const locked = await claimNativeReviewExecutionLock(tx as unknown as Db, {
@@ -42,6 +49,7 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
       contextSnapshot: context, agentNameKey: input.agentNameKey, claimedAt: input.claimedAt,
     });
     if (!locked) return null;
+    await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
     const [claimed] = await tx.update(heartbeatRuns).set({
       ...input.claimValues, status: "running", startedAt: run.startedAt ?? input.claimedAt,
       updatedAt: input.claimedAt,

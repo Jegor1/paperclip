@@ -1,4 +1,4 @@
-// Vendored from Jegor1/clipcity packages/generator/src/generate.ts @ 7f2e67e. Do not edit here: change it in clipcity and copy it again.
+// Vendored from Jegor1/clipcity packages/generator/src/generate.ts @ 7b41c7c. Do not edit here: change it in clipcity and copy it again.
 /**
  * Slot generator (plan, «Generatore della città a slot»). Deterministic: the layout is a function of the seed and
  * of the set of entities, not of their order. Every zone owns a sequence of lots (towers nearest to the centre,
@@ -7,12 +7,12 @@
  */
 import type { Cell } from "./iso-types.js";
 import { planBuildArea } from "./build-area.js";
-import { LOT, blocksFromCols, cityStructure, placeInLot, type CityStructure, type Lot } from "./grid.js";
+import { LOT, cityStructure, growStructure, placeInLot, structureFromRoads, type CityStructure, type GrowSide, type Lot } from "./grid.js";
 import { footprintOf, objectId, placeholderSprite, zoneOf } from "./inventory.js";
 import { rngFor } from "./rng.js";
-import { segmentsFromCells } from "./roads.js";
+import { roadCells, segmentsFromCells } from "./roads.js";
 import { footprintsClash } from "./validate.js";
-import type { CityInput, CityLayout, CityObject, EntityInput, RoadCell, Zone } from "./types.js";
+import type { CityInput, CityLayout, CityObject, EntityInput, RoadCell, RoadSegment, Zone } from "./types.js";
 
 const SECTOR_ZONES: readonly Zone[] = ["civic", "offices", "industrial", "residential"];
 const ZONE_ORDER: readonly Zone[] = ["downtown", ...SECTOR_ZONES];
@@ -166,56 +166,102 @@ export interface AddResult {
   unplaced: EntityInput[];
 }
 
+/** Free lot nearest to the zone of `e`: lots whose nearest building is of the same zone first (FR-015), any lot after. */
+function freeLotFor(s: CityStructure, objects: readonly CityObject[], e: EntityInput): Lot | null {
+  const zone = zoneOf(e.kind);
+  const mates = objects.filter((o) => o.zone === zone);
+  const centre = { col: s.cityCols / 2, row: s.cityRows / 2 };
+  const target = mates.length
+    ? { col: mates.reduce((a, o) => a + o.anchorCol, 0) / mates.length, row: mates.reduce((a, o) => a + o.anchorRow, 0) / mates.length }
+    : centre;
+  const { width, depth } = footprintOf(e.kind);
+  const city = objects.filter((o) => o.zone !== "build");
+  let best: Lot | null = null;
+  let bestScore: [number, number] = [Infinity, Infinity];
+  for (const lot of s.lots) {
+    const box = { ...placeInLot(lot, width, depth), width, depth };
+    if (city.some((o) => footprintsClash(o, box, 1))) continue;
+    let nearest: CityObject | null = null;
+    let nd = Infinity;
+    for (const o of city) {
+      const d = Math.hypot(o.anchorCol + o.width / 2 - (lot.col + LOT / 2), o.anchorRow + o.depth / 2 - (lot.row + LOT / 2));
+      if (d < nd) {
+        nd = d;
+        nearest = o;
+      }
+    }
+    const score: [number, number] = [!mates.length || nearest?.zone === zone ? 0 : 1, Math.hypot(lot.col - target.col, lot.row - target.row)];
+    if (score[0] < bestScore[0] || (score[0] === bestScore[0] && score[1] < bestScore[1])) {
+      bestScore = score;
+      best = lot;
+    }
+  }
+  return best;
+}
+
+const segKey = (r: RoadSegment) => `${r.fromCol},${r.fromRow},${r.toCol},${r.toRow}`;
+const segOrder = (a: RoadSegment, b: RoadSegment) => a.fromRow - b.fromRow || a.fromCol - b.fromCol || a.toRow - b.toRow || a.toCol - b.toCol;
+
+/**
+ * FR-015a: east only while the city has no build area (the yard and its gate road lie east, and containers never
+ * move), and only when it has no more block columns than block rows, so the city stays close to a square.
+ */
+function growSide(s: CityStructure, layout: CityLayout): GrowSide {
+  const hasYard = layout.buildArea !== null || layout.roads.some((r) => r.kind === "gate_road");
+  return !hasYard && s.colLines.length - 1 <= s.blockRows.length ? "east" : "south";
+}
+
 /**
  * FR-015: entities that are not in the city yet take the free lot nearest to their zone; existing buildings, and
- * above all the locked ones, never move.
+ * above all the locked ones, never move. FR-015a: when no lot is left the city grows by a row or column of blocks
+ * made only of new cells, so roads, water and buildings already there stay as they are.
  */
 export function addNewEntities(layout: CityLayout, entities: readonly EntityInput[]): AddResult {
   const present = new Set(layout.objects.map((o) => o.id));
   const fresh = sortEntities(entities).filter((e) => !present.has(objectId(e)));
   if (fresh.length === 0) return { layout, added: [], unplaced: [] };
 
-  const s = cityStructure(layout.seed, blocksFromCols(layout.cityCols));
+  let s = structureFromRoads(layout.roads);
+  let grew = false;
   const objects = [...layout.objects];
   const added: CityObject[] = [];
   const unplaced: EntityInput[] = [];
-  const centre = { col: s.cityCols / 2, row: s.cityRows / 2 };
   for (const e of fresh) {
-    const zone = zoneOf(e.kind);
-    const mates = objects.filter((o) => o.zone === zone);
-    const target = mates.length
-      ? { col: mates.reduce((a, o) => a + o.anchorCol, 0) / mates.length, row: mates.reduce((a, o) => a + o.anchorRow, 0) / mates.length }
-      : centre;
-    const { width, depth } = footprintOf(e.kind);
-    const city = objects.filter((o) => o.zone !== "build");
-    // a free lot belongs to the zone of its nearest building: lots of the right zone first (FR-015), any lot after
-    let best: Lot | null = null;
-    let bestScore: [number, number] = [Infinity, Infinity];
-    for (const lot of s.lots) {
-      const box = { ...placeInLot(lot, width, depth), width, depth };
-      if (city.some((o) => footprintsClash(o, box, 1))) continue;
-      let nearest: CityObject | null = null;
-      let nd = Infinity;
-      for (const o of city) {
-        const d = Math.hypot(o.anchorCol + o.width / 2 - (lot.col + LOT / 2), o.anchorRow + o.depth / 2 - (lot.row + LOT / 2));
-        if (d < nd) {
-          nd = d;
-          nearest = o;
-        }
-      }
-      const score: [number, number] = [!mates.length || nearest?.zone === zone ? 0 : 1, Math.hypot(lot.col - target.col, lot.row - target.row)];
-      if (score[0] < bestScore[0] || (score[0] === bestScore[0] && score[1] < bestScore[1])) {
-        bestScore = score;
-        best = lot;
-      }
+    let lot = freeLotFor(s, objects, e);
+    for (let step = 0; !lot && step < MAX_BLOCKS; step++) {
+      s = growStructure(s, growSide(s, layout));
+      grew = true;
+      lot = freeLotFor(s, objects, e);
     }
-    if (!best) {
+    if (!lot) {
       unplaced.push(e);
       continue;
     }
-    const o = makeObject(e, best, floorsFor(e, mates.length, mates.length + 1));
+    const mates = objects.filter((o) => o.zone === zoneOf(e.kind)).length;
+    const o = makeObject(e, lot, floorsFor(e, mates, mates + 1));
     objects.push(o);
     added.push(o);
   }
-  return { layout: { ...layout, objects, parks: parksOf(layout.seed, s, objects.filter((o) => o.zone !== "build")) }, added, unplaced };
+  const parks = parksOf(layout.seed, s, objects.filter((o) => o.zone !== "build"));
+  if (!grew) return { layout: { ...layout, objects, parks }, added, unplaced };
+
+  // the stored segments stay exactly as they are; only segments touching a new cell are added
+  const known = new Set(layout.roads.map(segKey));
+  const cells = new Map([...s.roadCells, ...roadCells(layout)].map((c) => [`${c.col},${c.row}`, c]));
+  const roads = [...layout.roads, ...segmentsFromCells([...cells.values()]).filter((r) => !known.has(segKey(r)))].sort(segOrder);
+  return {
+    layout: {
+      ...layout,
+      cityCols: s.cityCols,
+      cityRows: s.cityRows,
+      gridCols: Math.max(layout.gridCols, s.cityCols),
+      gridRows: Math.max(layout.gridRows, s.cityRows),
+      objects,
+      roads,
+      water: s.water,
+      parks,
+    },
+    added,
+    unplaced,
+  };
 }

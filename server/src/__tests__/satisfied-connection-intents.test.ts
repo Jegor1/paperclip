@@ -1,30 +1,24 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, connectionGrants, connectionGrantDelegations,
-  connectionIntentDeliveries, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions, issues, projects, toolApplications,
-  toolCatalogEntries, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles, toolPolicies,
-} from "@paperclipai/db";
-import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
-import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
-import { findSatisfiedToolConnection, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { agents, authUsers, companies, companyMemberships, connectionGrants, connectionIntentDeliveries, createDb, heartbeatRuns, issueThreadInteractions, issues, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles } from "@paperclipai/db";
+import { satisfiedConnectionIntentService, retireAiConnectionIntentsAfterSuccessfulRun } from "../services/satisfied-connection-intents.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
-import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
-import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/legacy-execution-recovery.js";
-import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 
-const support = await getEmbeddedPostgresTestSupport();
+// Upstream pruned the broad suite (#22831); only our AI-request retirement cases remain.
+const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_SATISFIED_CONNECTION_TEST_DATABASE_URL");
+const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
 
 describePostgres("already available connection requests", () => {
   let db!: ReturnType<typeof createDb>;
   let temp!: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   beforeAll(async () => {
-    temp = await startEmbeddedPostgresTestDatabase("paperclip-satisfied-connections-");
-    db = createDb(temp.connectionString);
-    await db.insert(authUsers).values({ id: "connection-owner", name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() });
+    if (!externalUrl) temp = await startEmbeddedPostgresTestDatabase("paperclip-satisfied-connections-");
+    db = createDb(externalUrl ?? temp.connectionString);
+    await db.insert(authUsers).values({ id: "connection-owner", name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
   }, 20_000);
   beforeEach(async () => { await db.execute(sql`truncate table companies cascade`); });
   afterAll(async () => { await db.$client.end({ timeout: 1 }); await temp?.cleanup(); });
@@ -48,341 +42,56 @@ describePostgres("already available connection requests", () => {
     await db.insert(toolProfileBindings).values({ companyId, profileId: profile!.id, targetType: "agent", targetId: agentId });
     return { companyId, agentId, issueId, task: task!, intent: intent!, connection: connection!, grant: grant!, tool: tool!, profile: profile! };
   }
-  async function retry(f: Awaited<ReturnType<typeof seed>>) {
+  it("retires only older AI requests for the successful run's agent and provider", async () => {
+    const f = await seed();
+    const [otherAgent] = await db.insert(agents).values({ companyId: f.companyId, name: "Other", adapterType: "claude_local" }).returning();
+    const aiPayload = (agentId: string, serviceSlug: string) => ({ version: 1 as const, purpose: "ai" as const,
+      serviceSlug, serviceName: serviceSlug, requestingAgentId: agentId, requestingAgentName: "Agent", phase: "requested" as const });
+    await db.update(issueThreadInteractions).set({ payload: aiPayload(f.agentId, "anthropic"), createdAt: new Date("2026-01-01") });
+    const [otherProvider] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "connection_intent",
+      status: "pending", payload: aiPayload(f.agentId, "openai"), createdAt: new Date("2026-01-01") }).returning();
+    const [otherOwner] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "connection_intent",
+      status: "pending", payload: aiPayload(otherAgent.id, "anthropic"), createdAt: new Date("2026-01-01") }).returning();
+    const [later] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "connection_intent",
+      status: "pending", payload: aiPayload(f.agentId, "anthropic"), createdAt: new Date("2026-12-01") }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
-      status: "scheduled_retry", scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(), runtimeMode: "legacy",
-      responsibleUserId: "connection-owner", contextSnapshot: { issueId: f.issueId }, resultJson: { conversationContinuation: "continue_conversation_v1" } }).returning();
-    return run!;
-  }
+      status: "succeeded", runtimeMode: "legacy", createdAt: new Date("2026-06-01"), finishedAt: new Date("2026-06-01"), usageJson: { provider: "anthropic" } }).returning();
 
-  it("ignores an already available connection before the worker retires its card", async () => {
-    const f = await seed(); const run = await retry(f);
-    expect(await createPostgresRunDispatchAdapter(db).evaluateScheduledRetryGate({ companyId: f.companyId, runId: run.id, now: new Date() })).toMatchObject({ allowed: true });
-    expect((await db.select().from(issueThreadInteractions))[0].status).toBe("pending");
-  });
-
-  it("keeps a retry under another user's identity waiting for its response", async () => {
-    const f = await seed(); const run = await retry(f);
-    await db.update(heartbeatRuns).set({ responsibleUserId: "someone-else" }).where(eq(heartbeatRuns.id, run.id));
-    expect(await createPostgresRunDispatchAdapter(db).evaluateScheduledRetryGate({ companyId: f.companyId, runId: run.id, now: new Date() })).toMatchObject({ allowed: false, errorCode: "issue_waiting_for_response" });
-  });
-
-  it("notifies an idle worker when a new connection request commits", async () => {
-    const f = await seed(); const source = await retry(f);
-    await db.delete(issueThreadInteractions);
-    const wakeup = vi.fn().mockResolvedValue(null);
-    const worker = connectionIntentDeliveryService(db, { wakeup });
-    expect(await worker.hasPending()).toBe(false);
-    const notified = vi.fn();
-    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.connection, notified);
+    const reviewNotified = vi.fn();
+    const chatNotified = vi.fn();
+    const stopReview = subscribeDeliveryWork(db, DELIVERY_QUEUES.nativeReviewResponse, reviewNotified);
+    const stopChat = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatTerminalConfirmations, chatNotified);
     try {
-      await issueThreadInteractionService(db).createConnectionIntent({ id: f.issueId, companyId: f.companyId }, {
-        payload: f.intent.payload, sourceRunId: source.id, addresseeUserId: "connection-owner", idempotencyKey: "new-card",
-      });
-      expect(notified).toHaveBeenCalledOnce();
-      expect(await worker.hasPending()).toBe(true);
-      await worker.sweepPending();
-      expect(wakeup).toHaveBeenCalledOnce();
-    } finally { unsubscribe(); }
+      expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(1);
+      expect(reviewNotified).toHaveBeenCalledOnce();
+      expect(chatNotified).toHaveBeenCalledOnce();
+    } finally { stopReview(); stopChat(); }
+    expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(0);
+    const states = await db.select().from(issueThreadInteractions);
+    expect(states.find(row => row.id === f.intent.id)).toMatchObject({ status: "expired", result: { outcome: "expired" }, resolvedByUserId: null });
+    for (const id of [otherProvider.id, otherOwner.id, later.id]) expect(states.find(row => row.id === id)?.status).toBe("pending");
+    expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.intent.id))).toHaveLength(0);
   });
 
-  it.each(["wrong_identity", "revoked", "disabled", "removed_member", "denied_policy"] as const)("rechecks %s after the card retires", async (reason) => {
-    const f = await seed(); const run = await retry(f);
-    await satisfiedConnectionIntentService(db).sweepPending();
-    if (reason === "wrong_identity") await db.update(heartbeatRuns).set({ responsibleUserId: "someone-else" });
-    if (reason === "revoked") await db.update(connectionGrants).set({ status: "revoked" });
-    if (reason === "disabled") await db.update(toolConnections).set({ enabled: false });
-    if (reason === "removed_member") await db.delete(companyMemberships);
-    if (reason === "denied_policy") await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Block this task", policyType: "block", selectors: { issueId: f.issueId } });
-    expect(await createPostgresRunDispatchAdapter(db).evaluateScheduledRetryGate({ companyId: f.companyId, runId: run.id, now: new Date() })).toMatchObject({ allowed: false, errorCode: "issue_waiting_for_response" });
-  });
-
-  it.each(["company", "issue", "project"] as const)("uses %s policy when deciding whether tools are ready", async (scope) => {
+  it("does not retire AI requests from failed runs or unknown providers", async () => {
     const f = await seed();
-    const selectors = scope === "issue" ? { issueId: f.issueId } : scope === "project" ? { projectId: randomUUID() } : {};
-    if (scope === "project") {
-      const projectId = (selectors as { projectId: string }).projectId;
-      await db.insert(projects).values({ id: projectId, companyId: f.companyId, name: "Tools" });
-      await db.update(issues).set({ projectId });
-    }
-    await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Block tools", policyType: "block", selectors });
-    expect(await satisfiedConnectionIntentService(db).sweepPending()).toMatchObject({ satisfied: 0 });
-    expect((await db.select().from(issueThreadInteractions))[0].status).toBe("pending");
+    await db.update(issueThreadInteractions).set({ payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Anthropic",
+      requestingAgentId: f.agentId, requestingAgentName: "Assignee", phase: "requested" }, createdAt: new Date("2026-01-01") });
+    const runs = await db.insert(heartbeatRuns).values(["failed", "succeeded"].map((status) => ({ companyId: f.companyId,
+      agentId: f.agentId, issueId: f.issueId, status: status as "failed" | "succeeded", runtimeMode: "legacy" as const,
+      createdAt: new Date("2026-06-01"), finishedAt: new Date("2026-06-01"), usageJson: { provider: status === "failed" ? "anthropic" : "unknown" } }))).returning();
+    for (const run of runs) expect(await retireAiConnectionIntentsAfterSuccessfulRun(db, run.id)).toBe(0);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.intent.id)))[0]?.status).toBe("pending");
   });
 
-  it("retains invocation approval when the authorized connection's tools require it", async () => {
+  it("reconciles historical AI requests on the existing connection maintenance sweep", async () => {
     const f = await seed();
-    await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Ask before use", policyType: "require_approval", selectors: { issueId: f.issueId } });
-    expect(await satisfiedConnectionIntentService(db).sweepPending()).toMatchObject({ satisfied: 1 });
-    expect((await db.select().from(toolPolicies))[0].policyType).toBe("require_approval");
-    expect(await db.select().from(approvals)).toHaveLength(0);
-    expect((await db.select().from(issueThreadInteractions))[0].resolvedByUserId).toBeNull();
-  });
-
-  async function addWait(f: Awaited<ReturnType<typeof seed>>, kind: "question" | "approval") {
-    if (kind === "question") {
-      const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
-        kind: "ask_user_questions", status: "pending", payload: { version: 1, questions: [] } }).returning();
-      return async () => { await db.update(issueThreadInteractions).set({ status: "answered" }).where(eq(issueThreadInteractions.id, question!.id)); };
-    }
-    const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "tool_action", status: "pending", payload: {} }).returning();
-    await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval!.id });
-    return async () => { await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id)); };
-  }
-
-  it.each(["question", "approval"] as const)("defers the saved system continuation for another %s", async (kind) => {
-    const f = await seed(); const clearWait = await addWait(f, kind);
-    const wakeup = vi.fn().mockResolvedValue(null);
-    const worker = connectionIntentDeliveryService(db, { wakeup });
-    await worker.sweepPending();
-    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.intent.id)))[0].status).toBe("expired");
-    expect(wakeup).not.toHaveBeenCalled();
-    expect((await db.select().from(connectionIntentDeliveries))[0].deliveredAt).toBeNull();
-    await clearWait();
-    await db.update(connectionIntentDeliveries).set({ nextAttemptAt: new Date() });
-    await worker.sweepPending();
-    expect(wakeup).toHaveBeenCalledOnce();
-  });
-
-  it.each(["question", "approval", "revoked"] as const)("rechecks a queued system continuation after %s changes", async (kind) => {
-    const f = await seed(); const run = await retry(f);
+    await db.update(issueThreadInteractions).set({ payload: { version: 1, purpose: "ai", serviceSlug: "anthropic", serviceName: "Anthropic",
+      requestingAgentId: f.agentId, requestingAgentName: "Assignee", phase: "requested" }, createdAt: new Date("2026-01-01") });
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      status: "succeeded", runtimeMode: "legacy", createdAt: new Date("2026-06-01"), finishedAt: new Date("2026-06-01"),
+      usageJson: { provider: "anthropic" } });
     await satisfiedConnectionIntentService(db).sweepPending();
-    await db.update(heartbeatRuns).set({ status: "queued", contextSnapshot: { issueId: f.issueId,
-      connectionIntentResolution: "existing_connection", interactionKind: "connection_intent", interactionStatus: "expired",
-      mutation: "interaction", wakeReason: "issue_commented", source: "connection_intent.resolved" } }).where(eq(heartbeatRuns.id, run.id));
-    if (kind === "revoked") await db.update(connectionGrants).set({ status: "revoked" });
-    else await addWait(f, kind);
-    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId, runId: run.id,
-      expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled", errorCode: "issue_waiting_for_response" });
-  });
-
-  async function replaceAccount(f: Awaited<ReturnType<typeof seed>>) {
-    await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, f.connection.id));
-    await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.grant.id));
-    const [connection] = await db.insert(toolConnections).values({ ...f.connection, id: randomUUID(), uid: "sentry-replacement", name: "Replacement Sentry" }).returning();
-    await db.insert(connectionGrants).values({ ...f.grant, id: randomUUID(), connectionId: connection!.id, status: "active" });
-    await db.insert(toolConnectionInstalls).values({ companyId: f.companyId, connectionId: connection!.id, targetType: "agent", targetId: f.agentId });
-    await db.insert(toolCatalogEntries).values({ ...f.tool, id: randomUUID(), connectionId: connection!.id });
-    return connection!;
-  }
-
-  it("allows a later approved replacement instead of permanently binding retries to an old account", async () => {
-    const f = await seed(); const run = await retry(f);
-    await satisfiedConnectionIntentService(db).sweepPending();
-    const replacement = await replaceAccount(f);
-    await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "connection_intent",
-      status: "accepted", payload: f.intent.payload, addresseeUserId: "connection-owner", resolvedByUserId: "connection-owner",
-      result: { version: 1, outcome: "accepted", connectionId: replacement.id }, resolvedAt: new Date() });
-    expect(await createPostgresRunDispatchAdapter(db).evaluateScheduledRetryGate({ companyId: f.companyId, runId: run.id, now: new Date() })).toMatchObject({ allowed: true });
-  });
-
-  it("refreshes only the system observation for an already authorized replacement", async () => {
-    const f = await seed(); const run = await retry(f);
-    await satisfiedConnectionIntentService(db).sweepPending();
-    const replacement = await replaceAccount(f);
-    const input = { db, companyId: f.companyId, issueId: f.issueId, runId: run.id, agentId: f.agentId, interactionIds: [f.intent.id] };
-    await expect(materializeNativeInteractionResponses(input)).rejects.toMatchObject({ code: "native_interaction_unresolved" });
-    await connectionIntentDeliveryService(db, { wakeup: vi.fn().mockResolvedValue(null) }).sweepPending();
-    expect((await db.select().from(issueThreadInteractions))[0]).toMatchObject({ status: "expired", resolvedByUserId: null,
-      result: { outcome: "expired", connectionId: replacement.id } });
-    expect(await materializeNativeInteractionResponses(input)).toEqual([expect.objectContaining({
-      response: expect.objectContaining({ result: expect.objectContaining({ connectionId: replacement.id }) }) })]);
-    expect(await db.select().from(activityLog)).toEqual(expect.arrayContaining([expect.objectContaining({ actorType: "system",
-      details: expect.objectContaining({ previousConnectionId: f.connection.id, connectionId: replacement.id }) })]));
-  });
-
-  it.each(["queued", "running"] as const)("rearms an unstarted %s wait without manufacturing a workspace repair hold", async (status) => {
-    const f = await seed(); const run = await retry(f);
-    await satisfiedConnectionIntentService(db).sweepPending();
-    const key = `connection-intent:${f.intent.id}:expired`;
-    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
-      source: "automation", status: "claimed", idempotencyKey: key, runId: run.id }).returning();
-    await db.update(connectionIntentDeliveries).set({ deliveredAt: new Date() });
-    await db.update(heartbeatRuns).set({ status, startedAt: status === "running" ? new Date() : null,
-      runtimeModeResolvedAt: status === "running" ? new Date() : null,
-      controllerBootId: status === "running" ? randomUUID() : null,
-      executionStage: status === "running" ? "preparing" : null, wakeupRequestId: wake!.id, resultJson: null,
-      contextSnapshot: { issueId: f.issueId, interactionId: f.intent.id, connectionIntentResolution: "existing_connection",
-        interactionKind: "connection_intent", interactionStatus: "expired", mutation: "interaction", wakeReason: "issue_commented", source: "connection_intent.resolved" } }).where(eq(heartbeatRuns.id, run.id));
-    await db.update(connectionGrants).set({ status: "revoked" });
-    const dispatch = createPostgresRunDispatchAdapter(db);
-    if (status === "queued") {
-      expect(await dispatch.cancelStaleQueuedRun({ companyId: f.companyId, runId: run.id,
-        expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled", errorCode: "issue_waiting_for_response" });
-    } else {
-      const invoke = vi.fn(async () => null);
-      expect(await dispatch.dispatchResolvedInteractionIfCurrent({ companyId: f.companyId, runId: run.id,
-        expectedStatus: "running", now: new Date(), dispatch: invoke })).toMatchObject({ dispatched: false,
-          cancellation: { outcome: "cancelled", errorCode: "issue_waiting_for_response" } });
-      expect(invoke).not.toHaveBeenCalled();
-    }
-    const cancelled = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0];
-    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, cancelled)).toBe(false);
-    expect((await db.select().from(connectionIntentDeliveries))[0].deliveredAt).toBeNull();
-    expect((await db.select().from(agentWakeupRequests))[0].status).toBe("skipped");
-    await db.update(connectionGrants).set({ status: "active" });
-    const wakeup = vi.fn(async () => {
-      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation", status: "queued", idempotencyKey: key });
-      return null;
-    });
-    await connectionIntentDeliveryService(db, { wakeup }).sweepPending();
-    expect(wakeup).toHaveBeenCalledOnce();
-    expect((await db.select().from(connectionIntentDeliveries))[0].deliveredAt).not.toBeNull();
-    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: run.id, agentId: f.agentId,
-      seq: 2, eventType: "adapter.invoke" });
-    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, cancelled)).toBe(true);
-  });
-
-  it("does not let an old delivery complete after cancellation rearms its continuation", async () => {
-    const f = await seed(); const run = await retry(f);
-    await satisfiedConnectionIntentService(db).sweepPending();
-    const key = `connection-intent:${f.intent.id}:expired`;
-    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
-      source: "automation", status: "claimed", idempotencyKey: key, runId: run.id }).returning();
-    await db.update(heartbeatRuns).set({ status: "queued", wakeupRequestId: wake!.id,
-      contextSnapshot: { issueId: f.issueId, interactionId: f.intent.id, connectionIntentResolution: "existing_connection",
-        interactionKind: "connection_intent", interactionStatus: "expired", mutation: "interaction", source: "connection_intent.resolved" } }).where(eq(heartbeatRuns.id, run.id));
-    let cancelled = false;
-    // Pause precisely after durableWake() succeeds, before its completion write.
-    const racingDb = new Proxy(db, { get(target, property) {
-      if (property !== "update") return Reflect.get(target, property);
-      return (table: Parameters<typeof db.update>[0]) => {
-        const builder = db.update(table);
-        if (table !== connectionIntentDeliveries) return builder;
-        return { set(values: Parameters<typeof builder.set>[0]) {
-          const update = builder.set(values);
-          if (!values.deliveredAt) return update;
-          return { async where(condition: Parameters<typeof update.where>[0]) {
-            await db.update(connectionGrants).set({ status: "revoked" });
-            expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId,
-              runId: run.id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled" });
-            cancelled = true;
-            return update.where(condition);
-          } };
-        } };
-      };
-    } });
-    await connectionIntentDeliveryService(racingDb, { wakeup: vi.fn() }).deliver(f.intent.id);
-    expect(cancelled).toBe(true);
-    expect((await db.select().from(connectionIntentDeliveries))[0].deliveredAt).toBeNull();
-    await db.update(connectionGrants).set({ status: "active" });
-    const wakeup = vi.fn(async () => { await db.insert(agentWakeupRequests).values({ companyId: f.companyId,
-      agentId: f.agentId, source: "automation", status: "queued", idempotencyKey: key }); return null; });
-    await connectionIntentDeliveryService(db, { wakeup }).sweepPending();
-    expect(wakeup).toHaveBeenCalledOnce();
-    expect((await db.select().from(connectionIntentDeliveries))[0].deliveredAt).not.toBeNull();
-  });
-
-  it("records a system completion and one durable continuation with a one-connection pool", async () => {
-    const f = await seed();
-    const single = createDb(temp.connectionString, { maxConnections: 1 });
-    try {
-      const outcomes = await Promise.all([satisfiedConnectionIntentService(single).sweepPending(), satisfiedConnectionIntentService(db).sweepPending()]);
-      expect(outcomes.reduce((sum, outcome) => sum + outcome.satisfied, 0)).toBe(1);
-      expect((await db.select().from(issueThreadInteractions))[0]).toMatchObject({ status: "expired", resolvedByUserId: null, result: { outcome: "expired", connectionId: f.connection.id } });
-      expect(await db.select().from(connectionIntentDeliveries)).toHaveLength(1);
-      expect(await db.select().from(activityLog)).toEqual([expect.objectContaining({ actorType: "system", action: "issue.thread_interaction_resolved" })]);
-      expect(await db.select().from(connectionGrantDelegations)).toHaveLength(0);
-      expect(await db.select().from(toolPolicies)).toHaveLength(0);
-      expect(await db.select().from(connectionGrants)).toHaveLength(1);
-      expect(await db.select().from(toolConnectionInstalls)).toHaveLength(1);
-      expect(await satisfiedConnectionIntentService(single).sweepPending()).toMatchObject({ satisfied: 0 });
-    } finally { await single.$client.end({ timeout: 1 }); }
-  });
-
-  it("discovers pending cards through the existing delivery worker", async () => {
-    const f = await seed(); const wakeup = vi.fn().mockResolvedValue(null);
-    const worker = connectionIntentDeliveryService(db, { wakeup });
-    expect(await worker.hasPending()).toBe(true);
-    await worker.sweepPending();
-    expect((await db.select().from(issueThreadInteractions))[0].status).toBe("expired");
-    expect(wakeup).toHaveBeenCalledOnce();
-    expect(wakeup).toHaveBeenCalledWith(f.agentId, expect.objectContaining({ requestedByActorType: "system", idempotencyKey: `connection-intent:${f.intent.id}:expired`, contextSnapshot: expect.objectContaining({ refreshTools: true, responsibleUserId: "connection-owner" }) }));
-  });
-
-  it("rechecks access after a restart before it delivers the saved continuation", async () => {
-    const f = await seed();
-    await satisfiedConnectionIntentService(db).sweepPending();
-    await db.update(connectionGrants).set({ status: "revoked" });
-    const wakeup = vi.fn().mockResolvedValue(null);
-    const worker = connectionIntentDeliveryService(db, { wakeup });
-    await worker.sweepPending();
-    expect(wakeup).not.toHaveBeenCalled();
-    expect((await db.select().from(connectionIntentDeliveries))[0].deliveredAt).toBeNull();
-    await db.update(connectionGrants).set({ status: "active" });
-    await db.update(connectionIntentDeliveries).set({ nextAttemptAt: new Date() });
-    await worker.sweepPending();
-    expect(wakeup).toHaveBeenCalledOnce();
-  });
-
-  it("delivers system retirement to the native runner only while the same connection remains usable", async () => {
-    const f = await seed(); const run = await retry(f);
-    await satisfiedConnectionIntentService(db).sweepPending();
-    const input = { db, companyId: f.companyId, issueId: f.issueId, runId: run.id, agentId: f.agentId, interactionIds: [f.intent.id] };
-    expect(await materializeNativeInteractionResponses(input)).toEqual([expect.objectContaining({
-      kind: "connection_intent", response: expect.objectContaining({ status: "expired", result: expect.objectContaining({ connectionId: f.connection.id }) }) })]);
-    await db.update(connectionGrants).set({ status: "revoked" });
-    await expect(materializeNativeInteractionResponses(input)).rejects.toMatchObject({ code: "native_interaction_unresolved" });
-  });
-
-  it.each(["missing_install", "denied_tools", "disabled", "unhealthy", "revoked", "wrong_user", "viewer", "removed_member", "additional_access", "ai", "channel", "upstream", "reassigned", "human_owner", "closed", "other_company"] as const)("preserves a request for %s", async (reason) => {
-    const f = await seed();
-    if (reason === "missing_install") await db.delete(toolConnectionInstalls);
-    if (reason === "denied_tools") await db.update(toolProfiles).set({ defaultAction: "deny" });
-    if (reason === "disabled") await db.update(toolConnections).set({ enabled: false });
-    if (reason === "unhealthy") await db.update(toolConnections).set({ healthStatus: "error" });
-    if (reason === "revoked") await db.update(connectionGrants).set({ status: "revoked" });
-    if (reason === "wrong_user") await db.update(connectionGrants).set({ subjectUserId: "someone-else" });
-    if (reason === "viewer") await db.update(companyMemberships).set({ membershipRole: "viewer" });
-    if (reason === "removed_member") await db.delete(companyMemberships);
-    if (["ai", "channel", "upstream", "additional_access"].includes(reason)) {
-      const extra = reason === "ai" || reason === "channel" ? { purpose: reason }
-        : reason === "upstream" ? { upstreamService: { slug: "sentry", name: "Sentry" } }
-        : { accessRequest: { connectionId: f.connection.id, connectionName: "Sentry", tools: [{ catalogEntryId: f.tool.id, toolName: f.tool.toolName, versionHash: "v1", permission: "allowed" }] } };
-      await db.update(issueThreadInteractions).set({ payload: { ...f.intent.payload, ...extra } as typeof f.intent.payload });
-    }
-    if (reason === "reassigned") await db.update(issues).set({ assigneeAgentId: null });
-    if (reason === "human_owner") await db.update(issues).set({ assigneeUserId: "connection-owner" });
-    if (reason === "closed") await db.update(issues).set({ status: "done" });
-    if (reason === "other_company") {
-      const [other] = await db.insert(companies).values({ name: "Other", issuePrefix: "OTH" }).returning();
-      await db.update(issueThreadInteractions).set({ companyId: other!.id });
-    }
-    const task = (await db.select().from(issues))[0]; const intent = (await db.select().from(issueThreadInteractions))[0];
-    expect(await findSatisfiedToolConnection(db, task, intent)).toBeNull();
-    expect(await satisfiedConnectionIntentService(db).sweepPending()).toMatchObject({ satisfied: 0 });
-    expect((await db.select().from(issueThreadInteractions))[0].status).toBe("pending");
-    expect(await db.select().from(connectionIntentDeliveries)).toHaveLength(0);
-  });
-
-  it("keeps a real question blocking even when a sibling connection is available", async () => {
-    const f = await seed(); const run = await retry(f);
-    await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "ask_user_questions", status: "pending", payload: { version: 1, questions: [] } });
-    expect(await createPostgresRunDispatchAdapter(db).evaluateScheduledRetryGate({ companyId: f.companyId, runId: run.id, now: new Date() })).toMatchObject({ allowed: false, errorCode: "issue_waiting_for_response" });
-  });
-
-  it("does not bypass a retained workspace hold after connecting", async () => {
-    const f = await seed();
-    const leaseId = randomUUID();
-    const workspaceRestoreRecovery = { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] };
-    const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, status: "interrupted", finishedAt: new Date(), runtimeMode: "legacy",
-      contextSnapshot: { issueId: f.issueId }, resultJson: { conversationContinuation: "continue_conversation_v1", workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery } }).returning();
-    const identity = { id: leaseId, companyId: f.companyId, heartbeatRunId: source!.id, provider: "daytona", providerLeaseId: `fixture-${leaseId}` };
-    await db.insert(environmentLeases).values({ ...identity, issueId: f.issueId, status: "released", leasePolicy: "retain_on_failure", releasedAt: new Date(), cleanupStatus: "success",
-      metadata: { remoteExecutionTermination: remoteTerminationReceipt(identity, { providerLeaseId: identity.providerLeaseId, state: "stopped" }) } });
-    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
-      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", ownerType: "board",
-      fingerprint: `legacy-execution:${source!.id}`, status: "resolved", outcome: "blocked",
-      nextAction: "Repair the retained workspace before continuing.", evidence: { runId: source!.id,
-        workspaceRestoreFailure: "restore_failed", automaticRecovery: { replay: "blocked" },
-        workspaceRestoreRecovery } });
-    const run = await retry(f);
-    await db.update(heartbeatRuns).set({ retryOfRunId: source!.id, contextSnapshot: { issueId: f.issueId, retryOfRunId: source!.id } }).where(eq(heartbeatRuns.id, run.id));
-    await satisfiedConnectionIntentService(db).sweepPending();
-    const dispatch = createPostgresRunDispatchAdapter(db);
-    await dispatch.promoteOrCancelDueRetry({ companyId: f.companyId, runId: run.id, now: new Date() });
-    const outcome = await dispatch.cancelStaleQueuedRun({ companyId: f.companyId, runId: run.id, expectedStatus: "queued", now: new Date() });
-    expect(outcome).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
-    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0].status).toBe("cancelled");
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.intent.id)))[0]?.status).toBe("expired");
   });
 });

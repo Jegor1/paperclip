@@ -1,5 +1,11 @@
 import { z } from "zod";
 import { multilineTextSchema } from "./text.js";
+import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
+
+export const chatExecutionDefaultsSchema = z.object({
+  projectId: z.string().uuid().nullable().optional(),
+  workspace: taskWorkspaceSelectionSchema.nullable().optional(),
+}).strict();
 import {
   CHAT_CONCURRENCY_POLICIES,
   CHAT_DELIVERY_STATES,
@@ -73,28 +79,74 @@ export const slackAppConfigurationSchema = z.object({
   command: z.string().trim().min(2).max(32).regex(/^\/[a-z0-9_-]+$/, "Start the command with / and use lowercase letters, numbers, hyphens, or underscores."),
 }).strict();
 
+export const microsoftTeamsAppVersionSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^\d+\.\d+\.\d+$/,
+    "App version must use major.minor.patch format (for example 1.0.0).",
+  );
+
+export const microsoftTeamsAppConfigurationSchema = z
+  .object({
+    shortName: z
+      .string()
+      .trim()
+      .min(1, "Enter a short Teams app name.")
+      .max(30, "Short Teams app names must be 30 characters or fewer."),
+    fullName: z
+      .string()
+      .trim()
+      .min(1, "Enter a full Teams app name.")
+      .max(100, "Full Teams app names must be 100 characters or fewer."),
+    shortDescription: z
+      .string()
+      .trim()
+      .min(1, "Enter a short description.")
+      .max(80, "Short descriptions must be 80 characters or fewer."),
+    fullDescription: multilineTextSchema.pipe(
+      z
+        .string()
+        .trim()
+        .min(1, "Enter a full description.")
+        .max(4000, "Full descriptions must be 4,000 characters or fewer."),
+    ),
+    version: microsoftTeamsAppVersionSchema.optional(),
+  })
+  .strict();
+
 export const createChatEndpointSchema = z
   .object({
     provider: chatProviderSchema.exclude(["agentmail"]),
     assignedAgentId: z.string().uuid(),
+    ownerTeamId: z.string().uuid().optional().nullable(),
     applicationId: z.string().uuid().optional(),
     name: z.string().trim().min(1).max(160).optional(),
     slackApp: slackAppConfigurationSchema.optional(),
+    slackSetupMethod: z.enum(["managed", "automatic", "manual", "existing"]).optional(),
+    teamsApp: microsoftTeamsAppConfigurationSchema.optional(),
   })
   .strict()
-  .refine(value => !value.slackApp || value.provider === "slack", {
+  .refine(value => (!value.slackApp && !value.slackSetupMethod) || value.provider === "slack", {
     message: "Slack app details only apply to Slack connections", path: ["slackApp"],
+  })
+  .refine(value => !value.teamsApp || value.provider === "microsoft-teams", {
+    message: "Microsoft Teams app details only apply to Microsoft Teams connections",
+    path: ["teamsApp"],
   });
 
 export const updateChatEndpointSchema = z
   .object({
+    executionDefaults: chatExecutionDefaultsSchema.nullable().optional(),
     communicationInstructions: multilineTextSchema.pipe(z.string().trim().max(4000)).optional(),
     slackApp: slackAppConfigurationSchema.optional(),
-    slackSetupMethod: z.enum(["automatic", "manual", "existing"]).optional(),
+    slackSetupMethod: z.enum(["managed", "automatic", "manual", "existing"]).optional(),
+    teamsApp: microsoftTeamsAppConfigurationSchema.optional(),
     allowDirectMessages: z.boolean().optional(),
     requireAtMention: z.boolean().optional(),
     allowGroupChats: z.boolean().optional(),
     allowUnlinkedPeople: z.boolean().optional(),
+    ownerTeamId: z.string().uuid().optional().nullable(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {
@@ -147,7 +199,8 @@ export const replaceChatEndpointResourcesSchema = z
         z
           .object({
             id: z.string().uuid(),
-            enabled: z.boolean(),
+            enabled: z.boolean().optional(),
+            executionDefaults: chatExecutionDefaultsSchema.nullable().optional(),
           })
           .strict(),
       )

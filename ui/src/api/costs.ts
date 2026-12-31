@@ -14,8 +14,9 @@ import type {
   FinanceByKind,
   FinanceEvent,
   ProviderQuotaResult,
+  QuotaHistory,
 } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 function dateParams(from?: string, to?: string): string {
   const params = new URLSearchParams();
@@ -27,38 +28,40 @@ function dateParams(from?: string, to?: string): string {
 }
 
 export const costsApi = {
-  dataQuality: (companyId: string, from?: string, to?: string) =>
-    api.get<CostDataQualityReport>(`/companies/${companyId}/costs/data-quality${dateParams(from, to)}`),
+  dataQuality: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<CostDataQualityReport>(`/companies/${companyId}/costs/data-quality${dateParams(from, to)}`, options),
   retryAccounting: (companyId: string, runId: string) =>
     api.post<{ accounted: boolean }>(`/companies/${companyId}/costs/retry-accounting`, { runId }),
-  summary: (companyId: string, from?: string, to?: string) =>
-    api.get<CostSummary>(`/companies/${companyId}/costs/summary${dateParams(from, to)}`),
-  byUser: (companyId: string, from?: string, to?: string) =>
-    api.get<CostByUserReport>(`/companies/${companyId}/costs/by-user${dateParams(from, to)}`),
-  byAgent: (companyId: string, from?: string, to?: string) =>
-    api.get<CostByAgent[]>(`/companies/${companyId}/costs/by-agent${dateParams(from, to)}`),
-  byAgentModel: (companyId: string, from?: string, to?: string) =>
-    api.get<CostByAgentModel[]>(`/companies/${companyId}/costs/by-agent-model${dateParams(from, to)}`),
-  byProject: (companyId: string, from?: string, to?: string) =>
-    api.get<CostByProject[]>(`/companies/${companyId}/costs/by-project${dateParams(from, to)}`),
-  byProvider: (companyId: string, from?: string, to?: string) =>
-    api.get<CostByProviderModel[]>(`/companies/${companyId}/costs/by-provider${dateParams(from, to)}`),
-  byBiller: (companyId: string, from?: string, to?: string) =>
-    api.get<CostByBiller[]>(`/companies/${companyId}/costs/by-biller${dateParams(from, to)}`),
-  financeSummary: (companyId: string, from?: string, to?: string) =>
-    api.get<FinanceSummary>(`/companies/${companyId}/costs/finance-summary${dateParams(from, to)}`),
-  financeByBiller: (companyId: string, from?: string, to?: string) =>
-    api.get<FinanceByBiller[]>(`/companies/${companyId}/costs/finance-by-biller${dateParams(from, to)}`),
-  financeByKind: (companyId: string, from?: string, to?: string) =>
-    api.get<FinanceByKind[]>(`/companies/${companyId}/costs/finance-by-kind${dateParams(from, to)}`),
-  financeEvents: (companyId: string, from?: string, to?: string, limit: number = 100) =>
-    api.get<FinanceEvent[]>(`/companies/${companyId}/costs/finance-events${dateParamsWithLimit(from, to, limit)}`),
-  windowSpend: (companyId: string) =>
-    api.get<CostWindowSpendRow[]>(`/companies/${companyId}/costs/window-spend`),
-  subscriptionTrend: (companyId: string) =>
-    api.get<SubscriptionUsageTrend>(`/companies/${companyId}/costs/subscription-trend`),
-  quotaWindows: (companyId: string) =>
-    api.get<ProviderQuotaResult[]>(`/companies/${companyId}/costs/quota-windows`),
+  summary: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<CostSummary>(`/companies/${companyId}/costs/summary${dateParams(from, to)}`, options),
+  byUser: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<CostByUserReport>(`/companies/${companyId}/costs/by-user${dateParams(from, to)}`, options),
+  byAgent: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<CostByAgent[]>(`/companies/${companyId}/costs/by-agent${dateParams(from, to)}`, options),
+  byAgentModel: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<CostByAgentModel[]>(`/companies/${companyId}/costs/by-agent-model${dateParams(from, to)}`, options),
+  byProject: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<CostByProject[]>(`/companies/${companyId}/costs/by-project${dateParams(from, to)}`, options),
+  byProvider: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<CostByProviderModel[]>(`/companies/${companyId}/costs/by-provider${dateParams(from, to)}`, options),
+  byBiller: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<CostByBiller[]>(`/companies/${companyId}/costs/by-biller${dateParams(from, to)}`, options),
+  financeSummary: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<FinanceSummary>(`/companies/${companyId}/costs/finance-summary${dateParams(from, to)}`, options),
+  financeByBiller: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<FinanceByBiller[]>(`/companies/${companyId}/costs/finance-by-biller${dateParams(from, to)}`, options),
+  financeByKind: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<FinanceByKind[]>(`/companies/${companyId}/costs/finance-by-kind${dateParams(from, to)}`, options),
+  financeEvents: (companyId: string, from?: string, to?: string, limit: number = 100, options?: RequestOptions) =>
+    api.get<FinanceEvent[]>(`/companies/${companyId}/costs/finance-events${dateParamsWithLimit(from, to, limit)}`, options),
+  windowSpend: (companyId: string, options?: RequestOptions) =>
+    api.get<CostWindowSpendRow[]>(`/companies/${companyId}/costs/window-spend`, options),
+  subscriptionTrend: (companyId: string, options?: RequestOptions) =>
+    api.get<SubscriptionUsageTrend>(`/companies/${companyId}/costs/subscription-trend`, options),
+  quotaWindows: (companyId: string, options?: RequestOptions) =>
+    api.get<ProviderQuotaResult[]>(`/companies/${companyId}/costs/quota-windows`, options),
+  quotaHistory: (companyId: string, options?: RequestOptions) =>
+    api.get<QuotaHistory>(`/companies/${companyId}/costs/quota-history`, options),
 };
 
 function dateParamsWithLimit(from?: string, to?: string, limit?: number): string {

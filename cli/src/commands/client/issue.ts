@@ -20,6 +20,9 @@ import {
   respondIssueThreadInteractionSchema,
   resolveIssueRecoveryActionSchema,
   restoreIssueDocumentRevisionSchema,
+  parseSchemaRef,
+  schemaBlockSchema,
+  type SchemaBlock,
   updateIssueSchema,
   updateIssueWorkProductSchema,
   type Issue,
@@ -47,7 +50,16 @@ interface IssueBaseOptions extends BaseClientOptions {
   status?: string;
   assigneeAgentId?: string;
   projectId?: string;
+  channel?: string;
+  kv?: string[];
   match?: string;
+}
+
+interface IssueListOptions extends IssueBaseOptions {
+  parentId?: string;
+  limit?: string;
+  fields?: string;
+  q?: string;
 }
 
 interface IssueCreateOptions extends BaseClientOptions {
@@ -62,6 +74,10 @@ interface IssueCreateOptions extends BaseClientOptions {
   standalone?: boolean;
   requestDepth?: string;
   billingCode?: string;
+  kv?: string[];
+  resultSchema?: string;
+  channel?: string;
+  schemaBlock?: string[];
 }
 
 interface IssueUpdateOptions extends BaseClientOptions {
@@ -79,11 +95,18 @@ interface IssueUpdateOptions extends BaseClientOptions {
   billingCode?: string;
   comment?: string;
   hiddenAt?: string;
+  kv?: string[];
+  unsetKv?: string[];
+  resultSchema?: string;
+  channel?: string;
+  schemaBlock?: string[];
 }
 
 interface IssueCommentOptions extends BaseClientOptions {
   body: string;
   attachmentId?: string[];
+  kv?: string[];
+  schemaBlock?: string[];
   reopen?: boolean;
   resume?: boolean;
 }
@@ -182,40 +205,95 @@ export function registerIssueCommands(program: Command): void {
       .option("--status <csv>", "Comma-separated statuses")
       .option("--assignee-agent-id <id>", "Filter by assignee agent ID")
       .option("--project-id <id>", "Filter by project ID")
-      .option("--match <text>", "Local text match on identifier/title/description")
-      .action(async (opts: IssueBaseOptions) => {
+      .option("--parent-id <id>", "Filter by parent issue ID (server-side)")
+      .option("--limit <n>", "Maximum number of issues to return (server-side, default 500, max 1000)")
+      .option("--fields <csv>", "Comma-separated issue fields to project (server-side, e.g. identifier,title,status; with --match, identifier/title/description are kept for the local refinement and not shown)")
+      .option("--q <text>", "Server-side text search over issues")
+      .option("--channel <pathOrId>", "Filter by channel path, subtree ('prefix/*'), or UUID")
+      .option("--kv <filter>", "Filter by key-value label ('key', 'key=value', or 'key=v1|v2')", collectStringOption)
+      .option(
+        "--match <text>",
+        "Local text match on identifier/title/description. Also sent to the server as q (unless --q is given) so the search runs server-side; results are then refined locally. Use --limit to widen the server page.",
+      )
+      .action(async (opts: IssueListOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
           const params = new URLSearchParams();
           if (opts.status) params.set("status", opts.status);
           if (opts.assigneeAgentId) params.set("assigneeAgentId", opts.assigneeAgentId);
           if (opts.projectId) params.set("projectId", opts.projectId);
+          if (opts.channel) params.set("channel", opts.channel);
+          for (const filterExpr of opts.kv ?? []) {
+            params.append("kvLabel", filterExpr);
+          }
+          if (opts.parentId) params.set("parentId", opts.parentId);
+          if (opts.limit !== undefined) {
+            // QA AGE-6531: validate the whole string before converting. Number.parseInt
+            // would silently turn "5abc" into 5, but this option accepts a positive
+            // integer only (so "5abc" and "5.9" must be rejected).
+            const limit = parseStrictPositiveInt(opts.limit);
+            if (limit === undefined) {
+              throw new Error("--limit must be a positive integer");
+            }
+            params.set("limit", String(limit));
+          }
+          const requestedFields = opts.fields
+            ? [...new Set(opts.fields.split(",").map((field) => field.trim()).filter(Boolean))]
+            : undefined;
+          if (requestedFields) {
+            // --match refines locally on identifier/title/description. If the
+            // projection drops those fields, valid server-side matches would be
+            // lost locally (QA AGE-6531: `--match recovery --fields identifier,status`
+            // printed [] for a row matched on its title). So when --match is present
+            // we also ask the server to keep the refinement fields, and project the
+            // output back to the requested fields after refining.
+            const serverFields = opts.match?.trim()
+              ? [...new Set([...requestedFields, "identifier", "title", "description"])]
+              : requestedFields;
+            params.set("fields", serverFields.join(","));
+          }
+          // --match stays a local filter for compatibility, but the search is also
+          // pushed to the server as q (unless --q is given) so matches outside the
+          // server page are found; rows are then refined locally as before.
+          const serverSearch = opts.q ?? opts.match;
+          if (serverSearch) params.set("q", serverSearch);
 
           const query = params.toString();
           const path = `${apiPath`/api/companies/${ctx.companyId}/issues`}${query ? `?${query}` : ""}`;
           const rows = (await ctx.api.get<Issue[]>(path)) ?? [];
 
           const filtered = filterIssueRows(rows, opts.match);
+          // Project the rows back to the fields the user asked for: with --match
+          // the server rows also carry the refinement fields (identifier/title/
+          // description) added above, which must not leak into the output.
+          const output: Record<string, unknown>[] | Issue[] = requestedFields
+            ? filtered.map((row) => projectIssueRow(row, requestedFields))
+            : filtered;
           if (ctx.json) {
-            printOutput(filtered, { json: true });
+            printOutput(output, { json: true });
             return;
           }
 
-          if (filtered.length === 0) {
+          if (output.length === 0) {
             printOutput([], { json: false });
             return;
           }
 
-          for (const item of filtered) {
+          for (const item of output) {
+            if (requestedFields) {
+              console.log(formatInlineRecord(item as Record<string, unknown>));
+              continue;
+            }
+            const issue = item as Issue;
             console.log(
               formatInlineRecord({
-                identifier: item.identifier,
-                id: item.id,
-                status: item.status,
-                priority: item.priority,
-                assigneeAgentId: item.assigneeAgentId,
-                title: item.title,
-                projectId: item.projectId,
+                identifier: issue.identifier,
+                id: issue.id,
+                status: issue.status,
+                priority: issue.priority,
+                assigneeAgentId: issue.assigneeAgentId,
+                title: issue.title,
+                projectId: issue.projectId,
               }),
             );
           }
@@ -280,7 +358,7 @@ export function registerIssueCommands(program: Command): void {
     issue
       .command("create")
       .description("Create an issue")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .requiredOption("--title <title>", "Issue title")
       .option("--description <text>", "Issue description")
       .option("--status <status>", "Issue status")
@@ -295,6 +373,14 @@ export function registerIssueCommands(program: Command): void {
       )
       .option("--request-depth <n>", "Request depth integer")
       .option("--billing-code <code>", "Billing code")
+      .option("--kv <key=value>", "Set key-value label (repeatable)", collectStringOption)
+      .option("--result-schema <ref>", "Required result schema reference (e.g. finding@1)")
+      .option("--channel <pathOrId>", "Channel path (e.g. build/auth) or UUID")
+      .option(
+        "--schema-block <ref=json>",
+        "Attach structured schema block (<name>@<ver>=<json> or JSON envelope, repeatable)",
+        collectStringOption,
+      )
       .action(async (opts: IssueCreateOptions) => {
         try {
           if (opts.standalone && opts.parentId) {
@@ -312,6 +398,10 @@ export function registerIssueCommands(program: Command): void {
             parentId: opts.standalone ? null : opts.parentId,
             requestDepth: parseOptionalInt(opts.requestDepth),
             billingCode: opts.billingCode,
+            kvLabels: parseKvPairs(opts.kv),
+            resultSchemaRef: opts.resultSchema,
+            channel: opts.channel,
+            schemaBlocks: parseSchemaBlockOptions(opts.schemaBlock),
           });
 
           const created = await ctx.api.post<Issue>(apiPath`/api/companies/${ctx.companyId}/issues`, payload);
@@ -342,6 +432,15 @@ export function registerIssueCommands(program: Command): void {
       .option("--billing-code <code>", "Billing code")
       .option("--comment <text>", "Optional comment to add with update")
       .option("--hidden-at <iso8601|null>", "Set hiddenAt timestamp or literal 'null'")
+      .option("--kv <key=value>", "Set key-value label (repeatable)", collectStringOption)
+      .option("--unset-kv <key>", "Unset key-value label key (repeatable)", collectStringOption)
+      .option("--result-schema <ref>", "Set required result schema ref, or pass 'none'/'' to clear")
+      .option("--channel <pathOrId>", "Move issue to channel path/UUID, or pass 'none'/'' to clear")
+      .option(
+        "--schema-block <ref=json>",
+        "Replace issue schema blocks (<name>@<ver>=<json> or JSON envelope, repeatable)",
+        collectStringOption,
+      )
       .action(async (issueId: string, opts: IssueUpdateOptions) => {
         try {
           const ctx = resolveCommandContext(opts);
@@ -359,6 +458,10 @@ export function registerIssueCommands(program: Command): void {
             billingCode: opts.billingCode,
             comment: opts.comment,
             hiddenAt: parseHiddenAt(opts.hiddenAt),
+            kvLabels: parseKvPatch(opts.kv, opts.unsetKv),
+            resultSchemaRef: parseNullableClearableOption(opts.resultSchema),
+            channel: parseNullableClearableOption(opts.channel),
+            schemaBlocks: parseSchemaBlockOptions(opts.schemaBlock),
           });
 
           const updated = await ctx.api.patch<Issue & { comment?: IssueComment | null }>(apiPath`/api/issues/${issueId}`, payload);
@@ -379,6 +482,12 @@ export function registerIssueCommands(program: Command): void {
         "--attachment-id <id...>",
         "Bind uploaded issue attachments to this comment",
       )
+      .option("--kv <key=value>", "Set comment key-value label (repeatable)", collectStringOption)
+      .option(
+        "--schema-block <ref=json>",
+        "Attach structured schema block (<name>@<ver>=<json> or JSON envelope, repeatable)",
+        collectStringOption,
+      )
       .option("--reopen", "Reopen if issue is done/cancelled")
       .option("--resume", "Request explicit follow-up and wake the assignee when resumable")
       .action(async (issueId: string, opts: IssueCommentOptions) => {
@@ -387,6 +496,8 @@ export function registerIssueCommands(program: Command): void {
           const payload = addIssueCommentSchema.parse({
             body: opts.body,
             attachmentIds: opts.attachmentId,
+            kvLabels: parseKvPairs(opts.kv),
+            schemaBlocks: parseSchemaBlockOptions(opts.schemaBlock),
             reopen: opts.reopen,
             resume: opts.resume,
           });
@@ -1407,6 +1518,168 @@ function resolveAssigneeUpdate(opts: IssueUpdateOptions): {
   }
   if (opts.clearAssigneeUser) return { assigneeUserId: null };
   return {};
+}
+
+/**
+ * Strict positive-integer parser for options documented as integers (QA AGE-6531):
+ * the whole string must be digits, so malformed values like "5abc" or "5.9" are
+ * rejected instead of being silently truncated by Number.parseInt. Returns
+ * undefined when the value is not a positive integer.
+ */
+function parseStrictPositiveInt(value: string): number | undefined {
+  if (!/^\d+$/.test(value)) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return parsed > 0 ? parsed : undefined;
+}
+
+/** Keeps only the given fields on a row, in the given order (like the server projection). */
+function projectIssueRow(row: object, fields: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (Object.hasOwn(row, field)) {
+      out[field] = (row as Record<string, unknown>)[field];
+    }
+  }
+  return out;
+}
+
+function collectStringOption(value: string, previous: string[] = []): string[] {
+  return [...previous, value];
+}
+
+function parseKvPairs(entries: string[] | undefined): Record<string, string> | undefined {
+  if (!entries || entries.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const raw of entries) {
+    const trimmed = raw.trim();
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) {
+      if (!trimmed) {
+        throw new Error(`Invalid --kv '${raw}': key must be non-empty`);
+      }
+      out[trimmed] = "";
+      continue;
+    }
+    if (eqIdx === 0) {
+      throw new Error(`Invalid --kv '${raw}': expected key=value or tag key`);
+    }
+    const key = trimmed.slice(0, eqIdx).trim();
+    const value = trimmed.slice(eqIdx + 1);
+    if (!key) {
+      throw new Error(`Invalid --kv '${raw}': key must be non-empty`);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+function parseKvPatch(
+  setEntries: string[] | undefined,
+  unsetKeys: string[] | undefined,
+): Record<string, string | null> | undefined {
+  if (
+    (!setEntries || setEntries.length === 0) &&
+    (!unsetKeys || unsetKeys.length === 0)
+  ) {
+    return undefined;
+  }
+  const patch: Record<string, string | null> = {};
+  for (const rawKey of unsetKeys ?? []) {
+    const key = rawKey.trim();
+    if (!key) {
+      throw new Error("Invalid --unset-kv: key must be non-empty");
+    }
+    patch[key] = null;
+  }
+  const pairs = parseKvPairs(setEntries);
+  if (pairs) {
+    for (const [key, value] of Object.entries(pairs)) {
+      if (Object.prototype.hasOwnProperty.call(patch, key) && patch[key] === null) {
+        throw new Error(`Conflicting --kv and --unset-kv for key '${key}'`);
+      }
+      patch[key] = value;
+    }
+  }
+  return patch;
+}
+
+function parseNullableClearableOption(
+  value: string | undefined,
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (
+    trimmed === "" ||
+    trimmed.toLowerCase() === "none" ||
+    trimmed.toLowerCase() === "null"
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function parseSchemaBlockOptions(
+  entries: string[] | undefined,
+): SchemaBlock[] | undefined {
+  if (!entries || entries.length === 0) return undefined;
+  return entries.map(parseSingleSchemaBlockOption);
+}
+
+function parseSingleSchemaBlockOption(raw: string): SchemaBlock {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`Invalid --schema-block JSON envelope: ${raw}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Invalid --schema-block '${raw}': expected JSON object`);
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.ref === "string" ||
+      (typeof obj.schema === "string" && obj.schema.includes("@"))
+    ) {
+      const refStr = typeof obj.ref === "string" ? obj.ref : String(obj.schema);
+      const parsedRef = parseSchemaRef(refStr.trim().toLowerCase());
+      return schemaBlockSchema.parse({
+        schema: parsedRef.name,
+        version: parsedRef.version,
+        data: obj.data,
+      });
+    }
+    return schemaBlockSchema.parse(obj);
+  }
+
+  const eqIdx = trimmed.indexOf("=");
+  if (eqIdx <= 0) {
+    throw new Error(
+      `Invalid --schema-block '${raw}': expected <name>@<version>=<json-object> or JSON envelope`,
+    );
+  }
+  const refStr = trimmed.slice(0, eqIdx).trim().toLowerCase();
+  const jsonPart = trimmed.slice(eqIdx + 1).trim();
+  const parsedRef = parseSchemaRef(refStr);
+  let parsedData: unknown;
+  try {
+    parsedData = JSON.parse(jsonPart);
+  } catch {
+    throw new Error(
+      `Invalid --schema-block '${raw}': payload after '=' must be valid JSON`,
+    );
+  }
+  if (!parsedData || typeof parsedData !== "object" || Array.isArray(parsedData)) {
+    throw new Error(
+      `Invalid --schema-block '${raw}': payload after '=' must be a JSON object`,
+    );
+  }
+  return schemaBlockSchema.parse({
+    schema: parsedRef.name,
+    version: parsedRef.version,
+    data: parsedData,
+  });
 }
 
 function parseHiddenAt(value: string | undefined): string | null | undefined {

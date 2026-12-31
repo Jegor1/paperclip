@@ -22,7 +22,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 
-// AGE-8349 (AGE-8326 points 2 and 4): only R1–R8 matters reach Jegor; commands,
+// AGE-8349 (AGE-8326 points 2 and 4): only R1–R9 matters reach Jegor; commands,
 // secrets, manual connections and tests are refused with the right owner; a
 // request has a deadline and one outcome that resumes or cancels every
 // subscribed task. A deadline never becomes a yes.
@@ -30,9 +30,17 @@ import { errorHandler } from "../middleware/index.js";
 const base = { decisionKind: "R2", action: "delete_r2_objects", title: "Cancellare oggetti R2", prompt: "Posso cancellare questi oggetti?", detailsMarkdown: null };
 
 describe("classifyHumanRequest", () => {
-  it("accepts an R1–R8 decision", () => {
+  it("accepts an R1–R9 decision", () => {
     expect(classifyHumanRequest(base)).toEqual({ ok: true });
     expect(classifyHumanRequest({ ...base, decisionKind: "r7" })).toEqual({ ok: true });
+  });
+
+  // AGE-11601: R9 (infrastruttura critica, rischio legale, posta personale di
+  // Jegor — decisioni.md) is a reserved matter like R1–R8.
+  it("accepts an R9 matter", () => {
+    const r9 = { decisionKind: "R9", action: "personal_mail", title: "Posta personale di Jegor", prompt: "Rispondo io a questa email personale o la lasci a te?", detailsMarkdown: null };
+    expect(classifyHumanRequest(r9)).toEqual({ ok: true });
+    expect(classifyHumanRequest({ ...r9, decisionKind: "r9" })).toEqual({ ok: true });
   });
 
   it.each([
@@ -55,7 +63,7 @@ describe("classifyHumanRequest", () => {
   });
 
   it("refuses a matter that is not reserved to Jegor", () => {
-    for (const decisionKind of ["R9", "R0", "merge", "D7b"]) {
+    for (const decisionKind of ["R10", "R0", "merge", "D7b"]) {
       const verdict = classifyHumanRequest({ ...base, decisionKind });
       expect(verdict.ok).toBe(false);
       if (!verdict.ok) {

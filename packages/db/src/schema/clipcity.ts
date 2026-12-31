@@ -312,7 +312,7 @@ export const CITY_LEDGER_KINDS = [
   "transfer_of_title",
 ] as const;
 
-/** Append-only: UPDATE, DELETE and TRUNCATE are rejected by a trigger (see migration). */
+/** Append-only row by row: UPDATE and DELETE are rejected by a trigger (0597). TRUNCATE, never run by the application, is allowed for admin/test cleanup (0598). */
 export const clipcityLedger = pgTable(
   "clipcity_ledger",
   {

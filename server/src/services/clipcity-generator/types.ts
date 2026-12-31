@@ -1,4 +1,4 @@
-// Vendored from Jegor1/clipcity packages/generator/src/types.ts @ 7f2e67e. Do not edit here: change it in clipcity and copy it again.
+// Vendored from Jegor1/clipcity packages/generator/src/types.ts @ 7b41c7c. Do not edit here: change it in clipcity and copy it again.
 import type { Cell } from "./iso-types.js";
 
 export type EntityType = "agent" | "project" | "client" | "product" | "provider" | "civic" | "container" | "none";

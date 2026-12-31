@@ -11,14 +11,15 @@ import { reconcileRunCosts } from "../services/run-cost-accounting.ts";
 describe("cost settlement does no per-agent lifecycle work", () => {
   beforeEach(() => reconcilePolicyHolds.mockClear());
 
-  it("deliverBudgetEnforcement never scans all agents; only an explicit agent id reconciles that one agent", async () => {
+  it("deliverBudgetEnforcement with policy enforcement off never scans, cancels or reconciles agents", async () => {
     const db = { select: vi.fn(() => { throw new Error("no db access expected"); }) };
-    await deliverBudgetEnforcement(db as never, {}, "company-1", undefined);
+    const cancelWorkForScope = vi.fn(async () => undefined);
+    await deliverBudgetEnforcement(db as never, { cancelWorkForScope }, "company-1", undefined);
+    await deliverBudgetEnforcement(db as never, { cancelWorkForScope }, "company-1", "agent-1");
+    await deliverBudgetEnforcement(db as never, { cancelWorkForScope });
     expect(reconcilePolicyHolds).not.toHaveBeenCalled();
+    expect(cancelWorkForScope).not.toHaveBeenCalled();
     expect(db.select).not.toHaveBeenCalled();
-    await deliverBudgetEnforcement(db as never, {}, "company-1", "agent-1");
-    expect(reconcilePolicyHolds).toHaveBeenCalledTimes(1);
-    expect(reconcilePolicyHolds).toHaveBeenCalledWith("company-1", "agent-1");
   });
 
   it("the cost sweep does not reconcile budget policies or touch any agent lifecycle", async () => {
