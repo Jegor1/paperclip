@@ -1475,9 +1475,9 @@ export function routineService(
           ? "skipped_paused"
           : input.reason === "agent_paused"
             ? "skipped_agent_paused"
-          : input.reason === "no_external_activity"
-            ? "skipped_no_activity"
-            : "skipped_worktree_execution_cutoff",
+            : input.reason === "no_external_activity"
+              ? "skipped_no_activity"
+              : "skipped_worktree_execution_cutoff",
         nextRunAt: input.nextRunAt,
       }, txDb);
       return createdRun;
@@ -3213,8 +3213,6 @@ export function routineService(
           continue;
         }
 
-        // Agent state can change independently of the routine. Re-read it after
-        // claiming the tick so a paused assignee does not produce a failed run.
         const assignee = row.routine.assigneeAgentId
           ? await db.select({ status: agents.status }).from(agents).where(and(
               eq(agents.id, row.routine.assigneeAgentId),
