@@ -10,7 +10,6 @@ import {
   authUsers,
   budgetPolicies,
   companies,
-  authUsers,
   companyMemberships,
   companySkills,
   costEvents,
