@@ -19,6 +19,7 @@ export const AI_CONNECTION_BLOCK_REASONS = [
   "ai_connection_default_missing",
   "ai_connection_incompatible",
   "ai_connection_responsible_user_missing",
+  "ai_connection_credential_not_shared",
 ] as const;
 
 const MIN = 60_000;
@@ -73,6 +74,8 @@ const RECOVERY_WAKE_REASON = "ai_connection_recovered";
 const STREAK_WINDOW = 5; // the longest wait is reached at the 5th consecutive failure
 const CLASSIFICATION_CACHE_MAX = 5000;
 const REFUSED_WAKE_COOLDOWN_MS = 10 * 60_000;
+const AI_CONNECTION_NEXT_ACTION =
+  "Restore the selected AI connection. Paperclip checks it and wakes the original assignee automatically once it is usable.";
 
 /**
  * Read-only check of the agent's AI connection, with the same rules the next run applies.
@@ -136,6 +139,27 @@ export function aiConnectionRecoveryService(
       createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt, responsibleUserId: heartbeatRuns.responsibleUserId,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
     return run ?? null;
+  }
+
+  /** Older connection failures were assigned to the board without an observable automatic recovery path. */
+  async function ownConnectionRecovery(companyId: string, issueId: string, actionId: string) {
+    const [updated] = await db.update(issueRecoveryActions).set({
+      ownerType: "system",
+      ownerAgentId: null,
+      ownerUserId: null,
+      nextAction: AI_CONNECTION_NEXT_ACTION,
+      monitorPolicy: { type: "ai_connection_recovery" },
+      updatedAt: new Date(),
+    }).where(and(
+      eq(issueRecoveryActions.id, actionId), eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.cause, "configuration_incomplete"),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.ownerType, "board"),
+    )).returning({ id: issueRecoveryActions.id });
+    if (updated) await logActivity(db, {
+      companyId, actorType: "system", actorId: "recovery", agentId: null, runId: null,
+      action: "issue.updated", entityType: "issue", entityId: issueId,
+      details: { source: "recovery.ai_connection_owner", recoveryActionId: actionId, ownerType: "system" },
+    });
   }
 
   /** Consecutive failed runs of this agent for this task caused by the AI connection (cancelled runs and other agents do not count). */
@@ -274,6 +298,7 @@ export function aiConnectionRecoveryService(
         const latestRunId = typeof row.evidence?.latestRunId === "string" ? row.evidence.latestRunId : null;
         const run = latestRunId ? await loadRun(row.companyId, latestRunId) : null;
         if (!run || run.status !== "failed" || run.agentId !== agentId || !(await isConnectionFailure(row.companyId, run.id))) { result.skipped += 1; continue; }
+        if (!dryRun) await ownConnectionRecovery(row.companyId, row.id, row.actionId);
 
         if (!agentCache.has(agentId)) agentCache.set(agentId, await db.select().from(agents).where(eq(agents.id, agentId)).then((r) => r[0] ?? null));
         const agent = agentCache.get(agentId);

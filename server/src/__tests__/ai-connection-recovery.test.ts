@@ -163,7 +163,7 @@ describeEmbeddedPostgres("aiConnectionRecoveryService", () => {
     return { enqueueWakeup, svc: aiConnectionRecoveryService(db, { enqueueWakeup, probe: async () => probe }) };
   }
 
-  it("does nothing and writes nothing while the connection is still unusable", async () => {
+  it("keeps the task blocked and publishes the recovery path while the connection is unusable", async () => {
     const f = await seedBlocked();
     const { svc, enqueueWakeup } = svcWith("not_ready");
     const result = await svc.reconcile();
@@ -171,7 +171,40 @@ describeEmbeddedPostgres("aiConnectionRecoveryService", () => {
     expect(enqueueWakeup).not.toHaveBeenCalled();
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).toHaveLength(0);
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
-    expect(action!.status).toBe("active");
+    expect(action).toMatchObject({ status: "active", ownerType: "system", cause: "configuration_incomplete",
+      monitorPolicy: { type: "ai_connection_recovery" } });
+  });
+
+  it("gives three blocked connection failures an observable owner and resumes all three after repair", async () => {
+    const samples = await Promise.all([
+      seedBlocked({ reason: "ai_connection_unavailable" }),
+      seedBlocked({ reason: "ai_connection_credential_not_shared" }),
+      seedBlocked({ reason: "ai_connection_incompatible" }),
+    ]);
+    let restored = false;
+    const enqueueWakeup = wakeStub();
+    const svc = aiConnectionRecoveryService(db, { enqueueWakeup, probe: async () => restored ? "ready" : "not_ready" });
+
+    expect((await svc.reconcile()).waiting).toBe(3);
+    for (const sample of samples) {
+      const action = await issueRecoveryActionService(db).getActiveForIssue(sample.companyId, sample.issueId);
+      expect(action).toMatchObject({
+        ownerType: "system", cause: "configuration_incomplete",
+        nextAction: expect.stringContaining("wakes the original assignee automatically"),
+        monitorPolicy: { type: "ai_connection_recovery" },
+      });
+    }
+
+    restored = true;
+    expect((await svc.reconcile()).restored).toBe(3);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(3);
+    for (const sample of samples) {
+      expect(enqueueWakeup).toHaveBeenCalledWith(sample.agentId, expect.objectContaining({
+        reason: "ai_connection_recovered", payload: expect.objectContaining({ issueId: sample.issueId }),
+      }));
+      const [issue] = await db.select().from(issues).where(eq(issues.id, sample.issueId));
+      expect(issue).toMatchObject({ status: "todo", assigneeAgentId: sample.agentId });
+    }
   });
 
   it("uses the default probe: an agent without a managed AI connection is ready", async () => {
