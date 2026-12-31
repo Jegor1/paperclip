@@ -64,6 +64,10 @@ describePostgres("issue history snapshot route", () => {
       companyId: company.id, name: `Agent ${i}`, role: "engineer", status: "active" as const,
       adapterType: "process", adapterConfig: {}, runtimeConfig: {},
     }))).returning();
+    await db.insert(companyMemberships).values([allowed!, denied!].map((agent) => ({
+      companyId: company.id, principalType: "agent", principalId: agent.id,
+      membershipRole: "member", status: "active" as const,
+    })));
     await db.insert(principalPermissionGrants).values({
       companyId: company.id, principalType: "agent", principalId: allowed!.id,
       permissionKey: "audit:view_issue_history", scope: null, grantedByUserId: null,
