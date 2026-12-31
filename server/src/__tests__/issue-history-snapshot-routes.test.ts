@@ -159,6 +159,14 @@ describePostgres("issue history snapshot route", () => {
       .get(`/api/companies/${company.id}/audit/agent-actions`)
       .set("Authorization", `Bearer ${permittedToken}`);
     expect(authenticatedAudit.status).toBe(403);
+    await db.insert(principalPermissionGrants).values({ companyId: company.id,
+      principalType: "user", principalId: "history-owner", permissionKey: "audit:view_agent_actions" });
+    const boardApp = await createApp(db, { type: "board", userId: "history-owner",
+      source: "session", companyIds: [company.id] });
+    expect((await request(boardApp).get(url)).status).toBe(403);
+    await db.insert(principalPermissionGrants).values({ companyId: company.id,
+      principalType: "user", principalId: "history-owner", permissionKey: "audit:view_issue_history" });
+    expect((await request(boardApp).get(url)).status).toBe(200);
   });
 
   it("intersects agent and responsible-user ACLs before filtering and paging", async () => {
@@ -186,7 +194,9 @@ describePostgres("issue history snapshot route", () => {
       { companyId: company.id, projectId: project.id, subjectType: "user", subjectId: "history-reader" },
     ]);
     const actor = { type: "agent" as const, agentId: agent.id, companyId: company.id,
-      onBehalfOfUserId: "history-reader", runId: null, source: "agent_jwt" as const };
+      onBehalfOfUserId: "history-reader",
+      onBehalfOfMemberships: [{ companyId: company.id, status: "active" as const, membershipRole: "member" as const }],
+      runId: null, source: "agent_jwt" as const };
     const app = await createApp(db, actor);
     const url = `/api/companies/${company.id}/issues/history-snapshot?from=2026-12-26T21:00:00Z&to=2026-12-27T07:00:00Z`;
     const result = await request(app).get(url);
@@ -209,6 +219,12 @@ describePostgres("issue history snapshot route", () => {
     const tasks = await db.insert(issues).values(Array.from({ length: 101 }, (_, index) => ({
       companyId: company.id, title: `Task ${index}`, createdAt: new Date("2026-12-20T00:00:00Z"),
     }))).returning();
+    const privateProject = await db.insert(projects).values({ companyId: company.id,
+      name: "Private page project", visibility: "private" }).returning().then(rows => rows[0]!);
+    const hiddenTasks = await db.insert(issues).values([
+      { companyId: company.id, title: "Private task", visibility: "private", createdAt: new Date("2026-12-20T00:00:00Z") },
+      { companyId: company.id, title: "Private project task", projectId: privateProject.id, createdAt: new Date("2026-12-20T00:00:00Z") },
+    ]).returning();
     const target = tasks[0]!;
     await db.insert(activityLog).values(Array.from({ length: 53 }, (_, index) => ({
       companyId: company.id, actorType: "agent", actorId: agent.id, action: "issue.updated",
@@ -237,6 +253,7 @@ describePostgres("issue history snapshot route", () => {
     expect(second.body.truncated).toBe(false);
     expect(second.body.nextCursor).toBeNull();
     expect(new Set([...first.body.items, ...second.body.items].map(row => row.issueId)).size).toBe(101);
+    expect([...first.body.items, ...second.body.items].some(row => hiddenTasks.some(hidden => hidden.id === row.issueId))).toBe(false);
     const eventTask = [...first.body.items, ...second.body.items].find(row => row.issueId === target.id);
     expect(eventTask.transitions).toHaveLength(50);
     expect(eventTask.transitionsTruncated).toBe(true);

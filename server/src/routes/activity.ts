@@ -254,8 +254,7 @@ export function activityRoutes(db: Db) {
       allowed = req.actor.companyId === companyId && Boolean(req.actor.agentId)
         && await access.hasPermission(companyId, "agent", req.actor.agentId!, "audit:view_issue_history");
     } else if (req.actor.type === "board") {
-      allowed = await hasAgentAuditPermission(req, companyId)
-        || Boolean(req.actor.userId && await access.canUser(companyId, req.actor.userId, "audit:view_issue_history"));
+      allowed = Boolean(req.actor.userId && await access.canUser(companyId, req.actor.userId, "audit:view_issue_history"));
     }
     if (!allowed) throw forbidden("Missing permission: audit:view_issue_history");
     const parsed = z.object({
