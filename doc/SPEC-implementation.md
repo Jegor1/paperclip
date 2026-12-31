@@ -1968,6 +1968,17 @@ agents continue independent work without repeating the deferred request.
 - request ID per API call
 - every mutation writes `activity_log`
 
+A company-scoped historical task read is available at
+`GET /api/companies/:companyId/issues/history-snapshot?from=<ISO>&to=<ISO>`.
+It accepts an optional `projectId` and a window of at most 14 days. The caller
+needs `audit:view_issue_history`; this grant does not authorize the full
+agent-action audit. The response includes task status at both window edges,
+status transitions, and the timestamp and kind of the last task comment or activity.
+It omits comment bodies, run details, and audit details. Historical status comes
+from task activity events. A missing event yields a null status and
+`historyComplete: false`; consumers must not treat the current task status as
+historical evidence. Results are capped at 2,000 tasks and report truncation.
+
 ## 15.4 Reliability Targets
 
 - API p95 latency under 250 ms for standard CRUD at 1k tasks/company
