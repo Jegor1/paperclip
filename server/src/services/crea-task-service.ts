@@ -4,9 +4,8 @@
 // `paperclip_crea_task` (systemd LoadCredential=). Il server gli parla via HTTP su 127.0.0.1 (VerificaWriter).
 // Il chiamante NON è autenticato: gli agenti sono processi figli del server e arrivano a 127.0.0.1 come lui. Perciò il
 // servizio non si fida della richiesta: ogni scrittura la ricontrolla nel DB.
-//   - insert: la riga non c'è; il task o non esiste ancora (creazione in corso, commit non ancora fatto) o è
-//     appena nato con la stessa Verifica nella descrizione, oppure c'è una richiesta di modifica approvata con quel
-//     testo. Un agente che chiama a mano non può quindi scegliere una Verifica diversa per un task già in vita.
+//   - insert: la riga non c'è; il task deve esistere già, con la stessa Verifica nella descrizione se è appena
+//     nato, oppure con una richiesta di modifica approvata. Il solo ID di un'azienda non autorizza una scrittura.
 //   - updateApproved: serve una richiesta `verification_change` approvata, legata a quel task, con quel testo come
 //     proposta, partita dalla Verifica attuale, decisa dalla board o da un agente di vendor diverso dal richiedente.
 import { createServer, type Server } from "node:http";
@@ -24,7 +23,6 @@ export type StoreApproval = { id: string; companyId: string; type: string; statu
 
 export type CreaTaskStore = {
   issue(id: string): Promise<{ companyId: string; createdAt: Date; description: string | null } | null>;
-  companyExists(id: string): Promise<boolean>;
   verifica(issueId: string): Promise<{ testo: string; companyId: string } | null>;
   approval(id: string): Promise<StoreApproval | null>;
   approvalLinkedToIssue(approvalId: string, issueId: string): Promise<boolean>;
@@ -105,8 +103,7 @@ export function createCreaTaskHandler(store: CreaTaskStore, now: () => Date = ()
     }
     const issue = await store.issue(issueId);
     if (!issue) {
-      // creazione in corso: il commit del task viene dopo questa scrittura. L'azienda deve almeno esistere.
-      if (!(await store.companyExists(companyId))) throw new RefusedError(403, "azienda_sconosciuta", "Scrittura rifiutata: azienda inesistente.");
+      throw new RefusedError(403, "task_inesistente", "Scrittura rifiutata: il task non esiste.");
     } else {
       if (issue.companyId !== companyId) throw new RefusedError(403, "azienda_diversa", "Scrittura rifiutata: il task è di un'altra azienda.");
       const fresh = now().getTime() - issue.createdAt.getTime() <= FRESH_ISSUE_WINDOW_MS;
@@ -161,9 +158,6 @@ export function createSqlCreaTaskStore(db: Db): CreaTaskStore {
     async issue(id) {
       const r = rowsOf(await db.execute(sql`select company_id, created_at, description from public.issues where id = ${id}`))[0];
       return r ? { companyId: String(r.company_id), createdAt: new Date(r.created_at), description: r.description == null ? null : String(r.description) } : null;
-    },
-    async companyExists(id) {
-      return rowsOf(await db.execute(sql`select 1 as x from public.companies where id = ${id}`)).length > 0;
     },
     async verifica(issueId) {
       const r = rowsOf(await db.execute(sql`select testo, company_id from verifica.issue_verifiche where issue_id = ${issueId}`))[0];

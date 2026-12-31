@@ -103,16 +103,14 @@ Nessuna rotta accetta un URL, un ruolo o un attore dal corpo: l'attore è sempre
 Senza uno dei due servizi il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la
 tabella, se c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il server senza servizio non parte.
 
-Con il socket (o con `obbligatoria`) ogni prima scrittura è obbligatoria: la riga si scrive con la connessione
-esclusiva prima del commit del task, e se la connessione manca o fallisce (password scaduta, rete) la richiesta
-riceve **503** (`verifica_scrittura_fallita`, `verifica_scrittura_non_configurata`) e il task non nasce né cambia.
-Non c'è mai un 201/200 senza la riga autorevole. Le due connessioni però non condividono il commit: se dopo la
-scrittura il task non arriva al commit (anche nella transazione di chi chiama `create`), la riga resta, e il DB non
-la lascia cancellare. Non può diventare la Verifica di un altro testo:
+Con la scrittura esclusiva obbligatoria, il task viene confermato prima della chiamata a crea-task. Il servizio
+può quindi confrontare la prima Verifica con la descrizione del task già visibile. Un ID inesistente è rifiutato
+anche se l'azienda esiste. Se la connessione manca o fallisce, l'API risponde **503**
+(`verifica_scrittura_fallita`, `verifica_scrittura_non_configurata`); il task già confermato resta con la sezione
+`## Verifica` nella descrizione, da recuperare. Non c'è mai un 201 senza la riga autorevole.
 
-- alla creazione, un nuovo tentativo con lo stesso `issue_id` e lo stesso testo la riusa; con un testo (o
-  un'azienda) diverso riceve **409** `verifica_presente_diversa` e la riga resta com'era. Con gli id generati dal
-  server la riga resta solo come storico, senza nessun task che la legga;
+- alla creazione, un nuovo tentativo con lo stesso `issue_id` e lo stesso testo riusa la riga; con un testo (o
+  un'azienda) diverso riceve **409** `verifica_presente_diversa` e la riga resta com'era;
 - su un task che esiste già (prima PATCH, `POST /verifica`) la riga è la sua Verifica autorevole e ogni lettura la
   mostra: lo stesso testo completa la copia nella descrizione, un testo diverso è una modifica (403 o 409).
 
@@ -121,7 +119,7 @@ Le righe senza task si contano con
 
 | percorso | cosa succede |
 |---|---|
-| `POST /api/companies/:id/issues` (CLI `paperclipai issue create`, `pc.crea_task`) | la sezione `## Verifica` della descrizione diventa la riga in tabella, `origine = 'crea-task'`, nella stessa transazione del task; 503 e nessun task se la scrittura non riesce |
+| `POST /api/companies/:id/issues` (CLI `paperclipai issue create`, `pc.crea_task`) | la sezione `## Verifica` della descrizione diventa la riga in tabella, `origine = 'crea-task'`, dopo il commit del task; 503 e task da recuperare se la scrittura non riesce |
 | `POST /api/issues/:id/verifica` `{testo}` | solo prima scrittura, su un task che non ne ha; 409 se c'è già; 503 e niente cambia se la scrittura non riesce |
 | `GET /api/issues/:id` e `GET /api/issues/:id/verifica` | campo `verifica` `{testo, fonte, versione, origine, scrittaIl, aggiornataIl}`; la sezione della descrizione è sempre quella della tabella |
 | `PATCH /api/issues/:id` senza la sezione | la descrizione ordinaria si salva, il server rimette in fondo la Verifica uguale |
@@ -188,10 +186,10 @@ ricontrollata nel DB, con la sua connessione:
 - `POST /verifica/update-approved`: serve una richiesta `verification_change` approvata, collegata a quel task e a
   quell'azienda, con quel testo come proposta, che parte dalla Verifica attuale (una richiesta già applicata non
   si ripete), decisa dalla board o da un agente di vendor diverso dal richiedente (non il richiedente stesso);
-- `POST /verifica/insert`: la riga non deve esserci già. Il task o non esiste ancora (creazione, commit dopo la
-  scrittura), o è nato da meno di 5 minuti e la Verifica coincide con la sua descrizione nel DB, oppure serve
-  `approvalId` di una richiesta approvata valida. Un agente che chiama a mano non sceglie una Verifica diversa per
-  un task appena nato. `POST /verifica` su un task vecchio senza riga richiede la richiesta approvata.
+- `POST /verifica/insert`: la riga non deve esserci già e il task deve esistere. Se è nato da meno di 5 minuti,
+  la Verifica deve coincidere con la sua descrizione nel DB; altrimenti serve `approvalId` di una richiesta
+  approvata valida. Un task inesistente riceve 403 senza creare righe. `POST /verifica` su un task vecchio senza
+  riga richiede la richiesta approvata.
 
 Per Sicurezza e IT:
 

@@ -20,10 +20,10 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { parseVerifica } from "../services/issue-verification.js";
-import { issueService } from "../services/issues.js";
 import { assertVerificaBoundary, configureVerificaWriterFromEnv, setVerificaWriter, type VerificaWriter } from "../services/verifica-store.js";
 import { createSqlVerificaWriter } from "../services/verifica-sql-writer.js";
 import { createVerificaSocketServer } from "../services/verifica-socket.js";
+import { createCreaTaskHandler, createSqlCreaTaskStore, startCreaTaskServer, createHttpVerificaWriter } from "../services/crea-task-service.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -149,6 +149,30 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
       insert into verifica.issue_verifiche (issue_id, company_id, testo, origine)
       values (${randomUUID()}, ${companyId}, '- altra', 'crea-task')`);
     await expect(insert).rejects.toBeTruthy();
+  });
+
+  it("il servizio HTTP rifiuta il task inesistente e consente la creazione ordinaria", async () => {
+    const daemon = await startCreaTaskServer(createCreaTaskHandler(createSqlCreaTaskStore(writerDb)), 0);
+    const port = (daemon.address() as { port: number }).port;
+    try {
+      const { companyId, app } = await seed();
+      const missingId = randomUUID();
+      const denied = await fetch(`http://127.0.0.1:${port}/verifica/insert`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: missingId, companyId, testo: VERIFICA }),
+      });
+      expect(denied.status).toBe(403);
+      expect(await storedRows(missingId)).toHaveLength(0);
+
+      setVerificaWriter(createHttpVerificaWriter(`http://127.0.0.1:${port}`));
+      const created = await request(app).post(`/api/companies/${companyId}/issues`)
+        .send({ title: "Creazione normale", description: DESC, status: "todo" });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      expect((await storedRows(created.body.id))[0]).toMatchObject({ testo: VERIFICA, origine: "crea-task" });
+    } finally {
+      setVerificaWriter(realWriter);
+      await new Promise<void>((resolve) => daemon.close(() => resolve()));
+    }
   });
 
   it("PATCH agente che cambia la sezione: 403, dati invariati, un tentativo e un KO", async () => {
@@ -371,7 +395,7 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     return (await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId))).length;
   }
 
-  it("creazione con la scrittura esclusiva che fallisce: 503 e nessun task", async () => {
+  it("creazione con la scrittura esclusiva che fallisce: 503 e task recuperabile dalla descrizione", async () => {
     const { companyId, app } = await seed();
     const before = await issueCount(companyId);
     setVerificaWriter(failingWriter({ insert: async () => { throw new Error("password scaduta"); } }));
@@ -379,10 +403,10 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
       .send({ title: "Altro", description: DESC, status: "todo" });
     expect(res.status, JSON.stringify(res.body)).toBe(503);
     expect(res.body.details?.code ?? res.body.code).toBe("verifica_scrittura_fallita");
-    expect(await issueCount(companyId)).toBe(before);
+    expect(await issueCount(companyId)).toBe(before + 1);
   });
 
-  it("creazione con la scrittura esclusiva richiesta ma assente: 503 e nessun task", async () => {
+  it("creazione con la scrittura esclusiva richiesta ma assente: 503 e task recuperabile dalla descrizione", async () => {
     const { companyId, app } = await seed();
     const before = await issueCount(companyId);
     setVerificaWriter(null, { required: true });
@@ -390,7 +414,7 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
       .send({ title: "Altro", description: DESC, status: "todo" });
     expect(res.status, JSON.stringify(res.body)).toBe(503);
     expect(res.body.details?.code ?? res.body.code).toBe("verifica_scrittura_non_configurata");
-    expect(await issueCount(companyId)).toBe(before);
+    expect(await issueCount(companyId)).toBe(before + 1);
   });
 
   it("prima Verifica via PATCH con la scrittura esclusiva che fallisce: 503 e descrizione invariata", async () => {
@@ -470,10 +494,8 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     expect(parseVerifica(got.body.description).text).toBe(nuova);
   });
 
-  // QA su 46b832430d: la riga si scrive su un'altra connessione prima del commit del task. Se il task poi non arriva
-  // al commit la riga resta (il DB non la lascia cancellare): non deve diventare la Verifica di un testo diverso.
-  it("errore dopo la scrittura alla creazione: nessun task; lo stesso id con un testo diverso riceve 409", async () => {
-    const { companyId, agentId, app } = await seed();
+  it("errore dopo la scrittura alla creazione: task e Verifica restano allineati", async () => {
+    const { companyId, app } = await seed();
     const before = await issueCount(companyId);
     let orphanId = "";
     setVerificaWriter(failingWriter({
@@ -486,21 +508,8 @@ describeEmbeddedPostgres("Verifica separata (AGE-5951)", () => {
     const res = await request(app).post(`/api/companies/${companyId}/issues`)
       .send({ title: "Altro", description: DESC, status: "todo" });
     expect(res.status, JSON.stringify(res.body)).toBe(503);
-    expect(await issueCount(companyId)).toBe(before);
+    expect(await issueCount(companyId)).toBe(before + 1);
     expect((await storedRows(orphanId))[0]).toMatchObject({ testo: VERIFICA });
-
-    setVerificaWriter(realWriter);
-    const altra = "- un'altra condizione, scritta dopo";
-    await expect(issueService(db).create(companyId, {
-      id: orphanId, title: "Riprova", description: `Fai la cosa.\n\n## Verifica\n\n${altra}\n`, status: "todo", assigneeAgentId: agentId,
-    } as never)).rejects.toMatchObject({ status: 409, details: { code: "verifica_presente_diversa" } });
-    expect(await issueCount(companyId)).toBe(before);
-    expect((await storedRows(orphanId))[0]).toMatchObject({ testo: VERIFICA, origine: "crea-task" });
-
-    const ripreso = await issueService(db).create(companyId, {
-      id: orphanId, title: "Riprova", description: DESC, status: "todo", assigneeAgentId: agentId,
-    } as never);
-    expect(ripreso.id).toBe(orphanId);
     const got = await request(app).get(`/api/issues/${orphanId}`).expect(200);
     expect(got.body.verifica).toMatchObject({ testo: VERIFICA, fonte: "tabella", versione: 1 });
   });

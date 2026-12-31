@@ -158,14 +158,12 @@ export function setVerificaWriter(next: VerificaWriter | null, options: { requir
 
 /**
  * Prima scrittura della Verifica (creazione del task, o prima Verifica di un task che non l'aveva). Si chiama per
- * ultima prima del commit del task: se la scrittura esclusiva non riesce l'errore risale e il task non nasce (né
- * cambia), così nessuna risposta 201/200 arriva senza la riga autorevole. Senza connessione esclusiva, e se non è
- * richiesta, il server resta esplicitamente sulla regola della descrizione (AGE-5163).
+ * dopo il commit del task: il servizio privilegiato deve poter leggere il task nel DB prima di autorizzarla.
+ * Se la scrittura non riesce l'API risponde 503, ma il task già confermato conserva la sezione nella descrizione.
+ * Senza connessione esclusiva, e se non è richiesta, resta la regola della descrizione (AGE-5163).
  *
- * Le due connessioni non condividono il commit: se il task non arriva al commit dopo la scrittura, la riga resta.
- * Non la si può cancellare (il DB lo vieta), quindi non deve poter diventare la Verifica di un altro testo: un nuovo
- * tentativo sullo stesso task con lo stesso testo la riusa ("gia-presente"), con un testo diverso riceve 409 e la
- * riga resta com'era.
+ * Le due connessioni non condividono il commit; la riga autorevole viene scritta solo per un task già visibile.
+ * Un nuovo tentativo con lo stesso testo riusa la riga ("gia-presente"); con un testo diverso riceve 409.
  */
 export async function writeFirstVerifica(input: {
   issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null; approvalId?: string | null;

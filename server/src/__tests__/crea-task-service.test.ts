@@ -21,7 +21,6 @@ function fakeStore(opts: { issue?: { companyId: string; createdAt: Date; descrip
   let verifica = opts.verifica === undefined ? null : opts.verifica;
   const store: CreaTaskStore = {
     async issue() { return opts.issue === undefined ? null : opts.issue; },
-    async companyExists() { return true; },
     async verifica() { return verifica === null ? null : { testo: verifica, companyId: COMPANY }; },
     async approval() { return opts.approval === null ? null : { id: APPROVAL, companyId: COMPANY, type: "verification_change", status: "approved", payload: payload(), ...opts.approval }; },
     async approvalLinkedToIssue() { return opts.linked ?? true; },
@@ -87,10 +86,18 @@ describe("servizio crea-task: modifica approvata", () => {
 describe("servizio crea-task: prima scrittura", () => {
   const ins = { issueId: ISSUE, companyId: COMPANY, testo: ATTUALE };
 
-  it("scrive per un task in creazione (non ancora in tabella issues)", async () => {
-    const f = fakeStore();
+  it("scrive per un task appena creato e confermato nel database", async () => {
+    const f = fakeStore({ issue: { companyId: COMPANY, createdAt: NOW, description: `## Verifica\n${ATTUALE}` } });
     const r = await createCreaTaskHandler(f.store, () => NOW)("POST", "/verifica/insert", ins);
     expect(r).toEqual({ status: 200, body: { esito: "scritta" } });
+  });
+
+  it("rifiuta la prima scrittura locale per un task inesistente senza lasciare una Verifica", async () => {
+    const f = fakeStore();
+    const r = await createCreaTaskHandler(f.store, () => NOW)("POST", "/verifica/insert", ins);
+    expect(r).toMatchObject({ status: 403, body: { code: "task_inesistente" } });
+    expect(f.current()).toBeNull();
+    expect(f.calls).toEqual([]);
   });
 
   it("riusa la riga con lo stesso testo e dice «diversa» con un altro, senza toccarla", async () => {
@@ -136,6 +143,24 @@ describe("servizio crea-task: prima scrittura", () => {
 });
 
 describe("servizio crea-task: HTTP", () => {
+  it("rifiuta il POST locale senza task e non inserisce alcuna riga", async () => {
+    const f = fakeStore();
+    const server = await startCreaTaskServer(createCreaTaskHandler(f.store, () => NOW), 0);
+    const port = (server.address() as { port: number }).port;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/verifica/insert`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ issueId: ISSUE, companyId: COMPANY, testo: ATTUALE }),
+      });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: "task_inesistente" });
+      expect(f.current()).toBeNull();
+      expect(f.calls).toEqual([]);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   it("il client del server e il servizio parlano, e il rifiuto arriva come errore", async () => {
     const f = fakeStore({ verifica: ATTUALE, approval: { status: "pending" } });
     const server = await startCreaTaskServer(createCreaTaskHandler(f.store), 0);

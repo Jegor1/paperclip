@@ -12572,6 +12572,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           }
         }
       })();
+      const childVerifica = parseVerifica(child.description);
+      if (childVerifica.count === 1 && childVerifica.text) {
+        await writeFirstVerifica({ issueId: child.id, companyId: parent.companyId, testo: childVerifica.text,
+          agentId: childInput.createdByAgentId ?? null, userId: childInput.createdByUserId ?? null });
+      }
       const parentAdjusted = child.parentAdjusted;
       [child] = await withIssueRelationSummaries(parent.companyId, [child], childDb);
       child = withParentAdjustment(child, parentAdjusted ?? null);
@@ -13807,19 +13812,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           [enriched],
           tx,
         );
-        // Verifica separata (AGE-5951): la scrive crea-task con la sua connessione esclusiva, per ultima prima del
-        // commit. Se non riesce l'errore annulla la transazione: nessun task senza la sua Verifica autorevole. Una
-        // riga rimasta da un tentativo non arrivato al commit vale solo con lo stesso testo (altrimenti 409).
-        const verifica = parseVerifica(issue.description);
-        if (verifica.count === 1 && verifica.text) {
-          await writeFirstVerifica({
-            issueId: issue.id,
-            companyId,
-            testo: verifica.text,
-            agentId: issueData.createdByAgentId ?? null,
-            userId: issueData.createdByUserId ?? null,
-          });
-        }
         insertedNewIssue = true;
         return withRelations;
       };
@@ -13827,6 +13819,18 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       const created = dbOrTx === db
         ? await db.transaction(persist)
         : await persist(dbOrTx as DbTransaction);
+      // Il servizio privilegiato accetta solo task già confermati nel DB. Se il chiamante gestisce una
+      // transazione esterna, è sua responsabilità completare la scrittura dopo il commit.
+      if (insertedNewIssue && dbOrTx === db) {
+        const verifica = parseVerifica(created.description);
+        if (verifica.count === 1 && verifica.text) {
+          await writeFirstVerifica({
+            issueId: created.id, companyId, testo: verifica.text,
+            agentId: issueData.createdByAgentId ?? null,
+            userId: issueData.createdByUserId ?? null,
+          });
+        }
+      }
       // Deduplicated returns are existing rows; only a fresh insert reports an adjustment.
       return withParentAdjustment(created, insertedNewIssue ? parentAdjustment : null);
     },
