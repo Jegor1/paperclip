@@ -68,6 +68,18 @@ Review: `operation-reviewed`.
 
 Read task collections, navigation projections and blocked counts; distinguish domain reads from browser layout state.
 
+### `read-history-snapshot`
+
+API: `present` — GET /api/companies/{companyId}/issues/history-snapshot with `from`, `to`, optional `projectId` and `after` cursor.
+
+Agent access: `partial` — REST bearer with explicit `audit:view_issue_history`; no default agent grant. This does not grant `/audit/agent-actions`.
+
+Policy: Company boundary plus current canonical task and project privacy ACLs, including inherited task grants and the responsible user's access. Pages contain at most 100 readable tasks and 50 transitions per task; `truncated` and `transitionsTruncated` distinguish each limit. A three-second statement timeout bounds permission scans. The window is at most 14 days and returned progress/events lie within it.
+
+Evidence: `source-only` — [activity.ts](../../server/src/routes/activity.ts), [issue-history-snapshot.ts](../../server/src/services/issue-history-snapshot.ts), [issue-history-snapshot-routes.test.ts](../../server/src/__tests__/issue-history-snapshot-routes.test.ts).
+
+Verification: `not-run` — Exercise an authenticated Controllore bearer and a denied bearer; compare private task/project ACLs with filters and paging, exact-page truncation, transition overflow and out-of-window events. A separate CISO review is required before provisioning.
+
 ### `list-filter-page`
 
 API: `present` — GET /api/companies/{companyId}/issues; optional view=compact.

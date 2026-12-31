@@ -12,7 +12,7 @@ import { agentActionAuditService } from "../services/agent-action-audit.js";
 import { issueHistorySnapshotService } from "../services/issue-history-snapshot.js";
 import { logActivity } from "../services/activity-log.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
-import { issueReadSqlCondition } from "../services/authorization.js";
+import { issueReadSqlCondition, projectReadSqlCondition } from "../services/authorization.js";
 import { caseActivityReadSqlCondition } from "../services/case-activity-access.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
@@ -262,9 +262,13 @@ export function activityRoutes(db: Db) {
       from: z.coerce.date(),
       to: z.coerce.date(),
       projectId: z.string().guid().optional(),
+      after: z.string().uuid().optional(),
     }).safeParse(req.query);
     if (!parsed.success) throw badRequest("Invalid issue history query", parsed.error.issues);
-    res.json(await issueHistory.snapshot({ companyId, ...parsed.data }));
+    res.json(await issueHistory.snapshot({ companyId, ...parsed.data,
+      issueReadCondition: await issueReadSqlCondition(db, req.actor, { enforcePrivacy: true }),
+      projectReadCondition: await projectReadSqlCondition(db, req.actor, { enforcePrivacy: true }),
+    }));
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -11,8 +12,11 @@ import {
   companyMemberships,
   createDb,
   issueComments,
+  issueAccessGrants,
   issues,
   principalPermissionGrants,
+  projectAccessMembers,
+  projects,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -61,9 +65,12 @@ describePostgres("issue history snapshot route", () => {
     await db.delete(issueComments);
     await db.delete(principalPermissionGrants);
     await db.delete(agentApiKeys);
+    await db.delete(issueAccessGrants);
+    await db.delete(projectAccessMembers);
     await db.delete(companyMemberships);
     await db.delete(authUsers);
     await db.delete(issues);
+    await db.delete(projects);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -152,5 +159,97 @@ describePostgres("issue history snapshot route", () => {
       .get(`/api/companies/${company.id}/audit/agent-actions`)
       .set("Authorization", `Bearer ${permittedToken}`);
     expect(authenticatedAudit.status).toBe(403);
+  });
+
+  it("intersects agent and responsible-user ACLs before filtering and paging", async () => {
+    const company = await db.insert(companies).values({ name: "Private history", issuePrefix: "PH" }).returning().then(rows => rows[0]!);
+    const agent = await db.insert(agents).values({ companyId: company.id, name: "Reader", adapterType: "process" }).returning().then(rows => rows[0]!);
+    await db.insert(principalPermissionGrants).values({ companyId: company.id, principalType: "agent", principalId: agent.id, permissionKey: "audit:view_issue_history" });
+    await db.insert(authUsers).values({ id: "history-reader", name: "Reader", email: "history-reader@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: "history-reader", membershipRole: "member", status: "active" });
+    const project = await db.insert(projects).values({ companyId: company.id, name: "Hidden", visibility: "private" }).returning().then(rows => rows[0]!);
+    const [root, child, hidden, projectTask] = await db.insert(issues).values([
+      { companyId: company.id, title: "root", visibility: "private", createdByUserId: "other", createdAt: new Date("2026-12-20T00:00:00Z") },
+      { companyId: company.id, title: "child", visibility: "private", createdByUserId: "other", createdAt: new Date("2026-12-20T00:00:00Z") },
+      { companyId: company.id, title: "hidden", visibility: "private", createdByUserId: "other", createdAt: new Date("2026-12-20T00:00:00Z") },
+      { companyId: company.id, title: "project", projectId: project.id, createdByUserId: "other", createdAt: new Date("2026-12-20T00:00:00Z") },
+    ]).returning();
+    await db.update(issues).set({ privacyParentIssueId: root!.id }).where(eq(issues.id, child!.id));
+    await db.insert(issueAccessGrants).values([
+      { issueId: root!.id, subjectType: "agent", subjectId: agent.id, source: "explicit" },
+      { issueId: root!.id, subjectType: "user", subjectId: "history-reader", source: "explicit" },
+      { issueId: hidden!.id, subjectType: "agent", subjectId: agent.id, source: "explicit" },
+    ]);
+    await db.insert(projectAccessMembers).values([
+      { companyId: company.id, projectId: project.id, subjectType: "agent", subjectId: agent.id },
+      { companyId: company.id, projectId: project.id, subjectType: "user", subjectId: "history-reader" },
+    ]);
+    const actor = { type: "agent" as const, agentId: agent.id, companyId: company.id,
+      onBehalfOfUserId: "history-reader", runId: null, source: "agent_jwt" as const };
+    const app = await createApp(db, actor);
+    const url = `/api/companies/${company.id}/issues/history-snapshot?from=2026-12-26T21:00:00Z&to=2026-12-27T07:00:00Z`;
+    const result = await request(app).get(url);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body.items.map((row: { issueId: string }) => row.issueId).sort())
+      .toEqual([root!.id, child!.id, projectTask!.id].sort());
+    expect(result.body.items.some((row: { issueId: string }) => row.issueId === hidden!.id)).toBe(false);
+    const filtered = await request(app).get(`${url}&projectId=${project.id}`);
+    expect(filtered.status, JSON.stringify(filtered.body)).toBe(200);
+    expect(filtered.body.items.map((row: { issueId: string }) => row.issueId)).toEqual([projectTask!.id]);
+    await db.delete(projectAccessMembers).where(eq(projectAccessMembers.subjectType, "user"));
+    const revoked = await request(app).get(`${url}&projectId=${project.id}`);
+    expect(revoked.body.items).toEqual([]);
+  });
+
+  it("pages exactly and caps in-window transitions per task", async () => {
+    const company = await db.insert(companies).values({ name: "Bounded history", issuePrefix: "BH" }).returning().then(rows => rows[0]!);
+    const agent = await db.insert(agents).values({ companyId: company.id, name: "Reader", adapterType: "process" }).returning().then(rows => rows[0]!);
+    await db.insert(principalPermissionGrants).values({ companyId: company.id, principalType: "agent", principalId: agent.id, permissionKey: "audit:view_issue_history" });
+    const tasks = await db.insert(issues).values(Array.from({ length: 101 }, (_, index) => ({
+      companyId: company.id, title: `Task ${index}`, createdAt: new Date("2026-12-20T00:00:00Z"),
+    }))).returning();
+    const target = tasks[0]!;
+    await db.insert(activityLog).values(Array.from({ length: 53 }, (_, index) => ({
+      companyId: company.id, actorType: "agent", actorId: agent.id, action: "issue.updated",
+      entityType: "issue", entityId: target.id,
+      details: { status: "blocked", _previous: { status: "todo" } },
+      createdAt: new Date(Date.parse("2026-12-26T21:00:00Z") + (index + 1) * 60_000),
+    })));
+    await db.insert(activityLog).values([
+      { companyId: company.id, actorType: "agent", actorId: agent.id, action: "issue.created",
+        entityType: "issue", entityId: target.id, details: { status: "todo" },
+        createdAt: new Date("2026-12-20T00:00:00Z") },
+      { companyId: company.id, actorType: "agent", actorId: agent.id, action: "issue.updated",
+        entityType: "issue", entityId: target.id, details: { status: "done", _previous: { status: "blocked" } },
+        createdAt: new Date("2026-12-27T08:00:00Z") },
+    ]);
+    const app = await createApp(db, { type: "agent", agentId: agent.id, companyId: company.id, runId: null, source: "agent_jwt" });
+    const url = `/api/companies/${company.id}/issues/history-snapshot?from=2026-12-26T21:00:00Z&to=2026-12-27T07:00:00Z`;
+    const first = await request(app).get(url);
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body.items).toHaveLength(100);
+    expect(first.body.truncated).toBe(true);
+    expect(first.body.nextCursor).toBeTruthy();
+    const second = await request(app).get(`${url}&after=${first.body.nextCursor}`);
+    expect(second.status).toBe(200);
+    expect(second.body.items).toHaveLength(1);
+    expect(second.body.truncated).toBe(false);
+    expect(second.body.nextCursor).toBeNull();
+    expect(new Set([...first.body.items, ...second.body.items].map(row => row.issueId)).size).toBe(101);
+    const eventTask = [...first.body.items, ...second.body.items].find(row => row.issueId === target.id);
+    expect(eventTask.transitions).toHaveLength(50);
+    expect(eventTask.transitionsTruncated).toBe(true);
+    expect(eventTask.statusAtFrom).toBe("todo");
+    expect(eventTask.statusAtTo).toBe("blocked");
+    expect(eventTask.lastProgressAt).toBe("2026-12-26T21:53:00.000Z");
+    expect(eventTask).not.toHaveProperty("title");
+    expect(eventTask).not.toHaveProperty("lastProgressAction");
+    expect(eventTask.transitions[0]).not.toHaveProperty("actorType");
+    await db.delete(issues).where(eq(issues.id, tasks[100]!.id));
+    const exactlyFull = await request(app).get(url);
+    expect(exactlyFull.body.items).toHaveLength(100);
+    expect(exactlyFull.body.truncated).toBe(false);
+    expect(exactlyFull.body.nextCursor).toBeNull();
   });
 });

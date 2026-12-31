@@ -670,8 +670,8 @@ export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: Au
 }
 
 /** Filter every externally reachable task query with the same privacy predicate. */
-export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  if (actor.authorizingUserId) return issuePrivacyCondition(actor);
+export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor, options?: { enforcePrivacy?: boolean }): Promise<SQL<boolean>> {
+  if (actor.authorizingUserId || options?.enforcePrivacy) return issuePrivacyCondition(actor);
   if (issuePrivacyMode() !== "enforce") return sql<boolean>`true`;
   if (actor.source === "local_implicit" || actor.isInstanceAdmin) return sql<boolean>`true`;
   if (actor.type === "board" && !actor.ignoreInstanceAdmin && actor.source !== "cloud_tenant"
@@ -682,8 +682,8 @@ export async function issueReadSqlCondition(db: Db | DbTransaction, actor: Autho
 }
 
 /** SQL equivalent used for project list/search pushdown. */
-export async function projectReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  if (actor.authorizingUserId) return projectPrivacyCondition(actor);
+export async function projectReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor, options?: { enforcePrivacy?: boolean }): Promise<SQL<boolean>> {
+  if (actor.authorizingUserId || options?.enforcePrivacy) return projectPrivacyCondition(actor);
   if (issuePrivacyMode() !== "enforce") return sql<boolean>`true`;
   if (actor.source === "local_implicit" || actor.isInstanceAdmin) return sql<boolean>`true`;
   if (
