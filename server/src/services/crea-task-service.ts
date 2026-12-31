@@ -64,9 +64,12 @@ function approvedByEntitled(payload: any): boolean {
   if (approver.board === true) return true;
   if (!approver.agentId) return false;
   const mine = vendorsOf(approver.vendor);
-  const theirs = vendorsOf(payload?.richiedente?.vendor);
-  if (mine.length === 0 || theirs.length === 0) return false;
+  if (mine.length === 0) return false;
+  // Una richiesta di una persona non ha vendor: può approvarla qualunque agente titolato.
+  if (!payload?.richiedente?.agentId) return true;
   if (payload?.richiedente?.agentId && payload.richiedente.agentId === approver.agentId) return false;
+  const theirs = vendorsOf(payload?.richiedente?.vendor);
+  if (theirs.length === 0) return false;
   return !mine.some((v) => theirs.includes(v));
 }
 

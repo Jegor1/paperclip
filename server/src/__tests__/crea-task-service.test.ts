@@ -46,6 +46,11 @@ describe("servizio crea-task: modifica approvata", () => {
     expect((await createCreaTaskHandler(f.store)("POST", "/verifica/update-approved", upd)).status).toBe(200);
   });
 
+  it("scrive una richiesta di una persona approvata da un agente", async () => {
+    const f = fakeStore({ verifica: ATTUALE, approval: { payload: payload({ richiedente: { userId: "u1" } }) } });
+    expect((await createCreaTaskHandler(f.store)("POST", "/verifica/update-approved", upd)).status).toBe(200);
+  });
+
   const rifiuti: Array<[string, Parameters<typeof fakeStore>[0], Record<string, any>?]> = [
     ["richiesta inesistente", { verifica: ATTUALE, approval: null }],
     ["richiesta ancora in attesa", { verifica: ATTUALE, approval: { status: "pending" } }],
