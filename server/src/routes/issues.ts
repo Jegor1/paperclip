@@ -273,6 +273,11 @@ import {
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import {
+  BLOCKER_CLAIM_WAKE_REASON,
+  claimBlockerVerifierWake,
+  releaseBlockerVerifierWake,
+} from "../services/blocker-claim-wakeup.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
 import {
@@ -15811,6 +15816,7 @@ export function issueRoutes(
           string,
           { agentId: string; wakeup: WakeupRequest }
         >();
+        let blockerClaim: ReturnType<typeof claimBlockerVerifierWake> = null;
         const addWakeup = (agentId: string, wakeup: WakeupRequest) => {
           const wakeIssueId =
             wakeup.payload &&
@@ -16259,10 +16265,42 @@ export function issueRoutes(
           }
         }
 
+        {
+          const claim = claimBlockerVerifierWake({
+            issueId: issue.id,
+            issueStatus: issue.status,
+            becameBlocked: issue.status === "blocked" && existing.status !== "blocked",
+            commentBody: comment?.body ?? commentBody,
+            commentId: comment?.id ?? null,
+            actorAgentId: actor.agentId,
+          });
+          if (claim) {
+            blockerClaim = claim;
+            addWakeup(claim.agentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: BLOCKER_CLAIM_WAKE_REASON,
+              payload: { issueId: issue.id, ...(comment ? { commentId: comment.id } : {}), mutation: "blocker_claim", trigger: claim.trigger },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: issue.id,
+                taskId: issue.id,
+                ...(comment ? { commentId: comment.id, wakeCommentId: comment.id } : {}),
+                source: "issue.blocker_claim",
+                wakeReason: BLOCKER_CLAIM_WAKE_REASON,
+              },
+            });
+          }
+        }
+
         for (const { agentId, wakeup } of wakeups.values()) {
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
+              if (!wakeRun && blockerClaim?.agentId === agentId && wakeup.contextSnapshot?.issueId === issue.id) {
+                releaseBlockerVerifierWake(issue.id, blockerClaim.claimId);
+              }
               if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
@@ -16296,12 +16334,15 @@ export function issueRoutes(
                 },
               });
             })
-            .catch((err) =>
+            .catch((err) => {
+              if (blockerClaim?.agentId === agentId && wakeup.contextSnapshot?.issueId === issue.id) {
+                releaseBlockerVerifierWake(issue.id, blockerClaim.claimId);
+              }
               logger.warn(
                 { err, issueId: issue.id, agentId },
                 "failed to wake agent on issue update",
-              ),
-            );
+              );
+            });
         }
       })().catch((err) =>
         logger.error({ err, issueId: issue.id }, "issue update follow-up failed"),
@@ -19450,6 +19491,7 @@ export function issueRoutes(
           string,
           { agentId: string; wakeup: WakeupRequest }
         >();
+        let blockerClaim: ReturnType<typeof claimBlockerVerifierWake> = null;
         const addWakeup = (agentId: string, wakeup: WakeupRequest) => {
           const wakeIssueId =
             wakeup.payload &&
@@ -19729,10 +19771,42 @@ export function issueRoutes(
           }
         }
 
+        {
+          const claim = claimBlockerVerifierWake({
+            issueId: currentIssue.id,
+            issueStatus: currentIssue.status,
+            becameBlocked: false,
+            commentBody: comment.body,
+            commentId: comment.id,
+            actorAgentId: actor.agentId,
+          });
+          if (claim) {
+            blockerClaim = claim;
+            addWakeup(claim.agentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: BLOCKER_CLAIM_WAKE_REASON,
+              payload: { issueId: currentIssue.id, commentId: comment.id, mutation: "blocker_claim", trigger: claim.trigger },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: currentIssue.id,
+                taskId: currentIssue.id,
+                commentId: comment.id, wakeCommentId: comment.id,
+                source: "issue.blocker_claim",
+                wakeReason: BLOCKER_CLAIM_WAKE_REASON,
+              },
+            });
+          }
+        }
+
         for (const { agentId, wakeup } of wakeups.values()) {
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
+              if (!wakeRun && blockerClaim?.agentId === agentId && wakeup.contextSnapshot?.issueId === currentIssue.id) {
+                releaseBlockerVerifierWake(currentIssue.id, blockerClaim.claimId);
+              }
               if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
@@ -19766,12 +19840,15 @@ export function issueRoutes(
                 },
               });
             })
-            .catch((err) =>
+            .catch((err) => {
+              if (blockerClaim?.agentId === agentId && wakeup.contextSnapshot?.issueId === currentIssue.id) {
+                releaseBlockerVerifierWake(currentIssue.id, blockerClaim.claimId);
+              }
               logger.warn(
                 { err, issueId: currentIssue.id, agentId },
                 "failed to wake agent on issue comment",
-              ),
-            );
+              );
+            });
         }
       })().catch((err) =>
         logger.error(
