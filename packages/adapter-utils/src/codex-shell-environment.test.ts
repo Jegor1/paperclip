@@ -42,3 +42,12 @@ it("passes the run's GitHub broker capability so the gh and git launchers can fe
   expect(names).not.toContain("PAPERCLIP_GITHUB_BRIDGE_TOKEN");
   expect(JSON.stringify(names)).not.toContain("capability");
 });
+
+it("passes only the sandbox proxy variable names to Codex shell commands when an allowlist sandbox is active", () => {
+  const environment = { PAPERCLIP_API_URL: "http://paperclip.example:3100" };
+  const proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
+  const sandboxNames = codexShellEnvironmentKeys(environment, {}, true, true);
+  expect(sandboxNames).toEqual(expect.arrayContaining(proxyKeys));
+  expect(codexShellEnvironmentKeys(environment, {}, true)).not.toEqual(expect.arrayContaining(proxyKeys));
+  expect(JSON.stringify(sandboxNames)).not.toContain("127.0.0.1:31337");
+});

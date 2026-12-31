@@ -9,6 +9,8 @@ const PROVIDER_ONLY_KEYS: ReadonlySet<string> = new Set([
 const IDENTITY_KEYS = ["PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY"];
 // Paperclip's gh and git launchers in the shell fetch the run's GitHub credential with this capability.
 const GITHUB_LAUNCHER_KEYS = ["PAPERCLIP_GITHUB_BROKER_TOKEN", "PAPERCLIP_GITHUB_BRIDGE_TOKEN"];
+// The local network sandbox adds these after the adapter computes shell keys.
+const SANDBOX_PROXY_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
 
 /** Only resolved adapter configuration can opt a service secret into shell access.
  * The launch environment here is Paperclip-built, never ambient process.env.
@@ -18,6 +20,7 @@ export function codexShellEnvironmentKeys(
   environment: Record<string, string>,
   configuredEnvironment: Record<string, unknown>,
   hasAgentIdentity: boolean,
+  hasNetworkAllowlistSandbox = false,
 ): string[] {
   const configuredSecrets = new Set(Object.entries(configuredEnvironment)
     .filter(([key, value]) => ENVIRONMENT_NAME.test(key) && typeof value === "string" && typeof environment[key] === "string"
@@ -30,5 +33,6 @@ export function codexShellEnvironmentKeys(
       && (key === "PAPERCLIP_API_KEY" || configuredSecrets.has(key) || !SECRET_NAME.test(key))),
     ...GITHUB_LAUNCHER_KEYS.filter(key => environment[key]),
     ...(hasAgentIdentity ? IDENTITY_KEYS : []),
+    ...(hasNetworkAllowlistSandbox ? SANDBOX_PROXY_KEYS : []),
   ])].sort();
 }
