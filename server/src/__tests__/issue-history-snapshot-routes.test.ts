@@ -1,10 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
+  agentApiKeys,
   agents,
+  authUsers,
   companies,
   companyMemberships,
   createDb,
@@ -13,6 +15,7 @@ import {
   principalPermissionGrants,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { actorMiddleware } from "../middleware/auth.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -26,6 +29,16 @@ async function createApp(db: Db, actor: Express.Request["actor"]) {
     req.actor = actor;
     next();
   });
+  app.use("/api", activityRoutes(db));
+  app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(error.status ?? 500).json({ error: error.message ?? "Internal server error" });
+  });
+  return app;
+}
+
+function createAuthenticatedApp(db: Db) {
+  const app = express();
+  app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
   app.use("/api", activityRoutes(db));
   app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(error.status ?? 500).json({ error: error.message ?? "Internal server error" });
@@ -47,7 +60,9 @@ describePostgres("issue history snapshot route", () => {
     await db.delete(activityLog);
     await db.delete(issueComments);
     await db.delete(principalPermissionGrants);
+    await db.delete(agentApiKeys);
     await db.delete(companyMemberships);
+    await db.delete(authUsers);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
@@ -109,5 +124,33 @@ describePostgres("issue history snapshot route", () => {
       type: "agent", agentId: allowed!.id, companyId: company.id, runId: null, source: "agent_jwt",
     })).get(`/api/companies/${company.id}/audit/agent-actions`);
     expect(audit.status).toBe(403);
+
+    await db.insert(authUsers).values({
+      id: "history-owner", name: "History owner", email: "history-owner@example.test",
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: "history-owner",
+      membershipRole: "member", status: "active",
+    });
+    const permittedToken = `pc_test_${randomUUID()}`;
+    const deniedToken = `pc_test_${randomUUID()}`;
+    await db.insert(agentApiKeys).values([
+      { companyId: company.id, agentId: allowed!.id, name: "permitted", responsibleUserId: "history-owner",
+        keyHash: createHash("sha256").update(permittedToken).digest("hex") },
+      { companyId: company.id, agentId: denied!.id, name: "denied", responsibleUserId: "history-owner",
+        keyHash: createHash("sha256").update(deniedToken).digest("hex") },
+    ]);
+    const authenticatedApp = createAuthenticatedApp(db);
+    const authenticatedSnapshot = await request(authenticatedApp).get(url)
+      .set("Authorization", `Bearer ${permittedToken}`);
+    expect(authenticatedSnapshot.status).toBe(200);
+    const authenticatedDenied = await request(authenticatedApp).get(url)
+      .set("Authorization", `Bearer ${deniedToken}`);
+    expect(authenticatedDenied.status).toBe(403);
+    const authenticatedAudit = await request(authenticatedApp)
+      .get(`/api/companies/${company.id}/audit/agent-actions`)
+      .set("Authorization", `Bearer ${permittedToken}`);
+    expect(authenticatedAudit.status).toBe(403);
   });
 });
