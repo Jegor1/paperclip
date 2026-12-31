@@ -5,6 +5,7 @@ navigation: {"section":"Automation and structured work","sectionOrder":60,"order
 # Routines, schedules, and triggers
 
 Operators define repeatable work, configure its inputs and triggers, run it on demand or automatically, and inspect the execution history and resulting tasks.
+Scheduled ticks assigned to a paused agent record a skipped run with a readable reason and advance the schedule. Resuming the agent permits future ticks only while the routine itself remains active; a manual routine pause remains in effect.
 
 Feature ID: `routines`.
 

@@ -38,6 +38,7 @@ export function dedupedTriggerLabel(
 const SKIP_REASON_LABELS: Record<string, string> = {
   no_external_activity: "Skipped — no activity since last run",
   paused: "Skipped — routine paused",
+  agent_paused: "Skipped — assigned agent paused",
   worktree_execution_cutoff: "Skipped — worktree execution cutoff",
 };
 

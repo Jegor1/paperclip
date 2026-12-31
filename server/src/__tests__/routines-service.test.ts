@@ -2884,6 +2884,43 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(runsAfterResume.some((run) => run.status === "issue_created")).toBe(true);
   });
 
+  it("skips two scheduled ticks for a paused agent and preserves a manually paused routine", async () => {
+    const { companyId, agentId, routine, svc, wakeups } = await seedFixture();
+    const { trigger } = await svc.createTrigger(routine.id, {
+      kind: "schedule",
+      cronExpression: "0 * * * *",
+      timezone: "UTC",
+    }, {});
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    await db.update(routineTriggers).set({ nextRunAt: new Date("2026-07-16T01:00:00Z") }).where(eq(routineTriggers.id, trigger.id));
+
+    for (const hour of [1, 2]) {
+      expect(await svc.tickScheduledTriggers(new Date(`2026-07-16T0${hour}:05:00Z`))).toEqual({ triggered: 0 });
+    }
+    const skipped = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(skipped).toHaveLength(2);
+    expect(skipped.every((run) => run.status === "skipped" && run.failureReason === "agent_paused" && run.linkedIssueId === null)).toBe(true);
+    expect(wakeups).toHaveLength(0);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
+    const afterSkips = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id)).then((rows) => rows[0]);
+    expect(afterSkips?.nextRunAt).toEqual(new Date("2026-07-16T03:00:00Z"));
+    expect(afterSkips?.lastResult).toBe("Skipped because the assigned agent is paused");
+
+    await db.update(agents).set({ status: "active" }).where(eq(agents.id, agentId));
+    expect(await svc.tickScheduledTriggers(new Date("2026-07-16T03:05:00Z"))).toEqual({ triggered: 1 });
+    expect(wakeups).toHaveLength(1);
+    const resumedRuns = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(resumedRuns.filter((run) => run.status === "issue_created")).toHaveLength(1);
+
+    await svc.update(routine.id, { status: "paused" }, {});
+    const beforeManualPauseTick = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id)).then((rows) => rows[0]);
+    expect(await svc.tickScheduledTriggers(new Date("2026-07-16T04:05:00Z"))).toEqual({ triggered: 0 });
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id))).toHaveLength(3);
+    const afterManualPauseTick = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id)).then((rows) => rows[0]);
+    expect(afterManualPauseTick?.nextRunAt).toEqual(beforeManualPauseTick?.nextRunAt);
+    expect(wakeups).toHaveLength(1);
+  });
+
   it("skips a gated scheduled tick when quiet without advancing the activity window", async () => {
     const { companyId, routine, svc } = await seedFixture();
     await db.update(routines).set({
