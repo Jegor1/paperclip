@@ -76,13 +76,16 @@ describePostgres("issue history snapshot route", () => {
       companyId: company.id, identifier: `${company.issuePrefix}-1`, title: "Fermo",
       status: "done", priority: "medium", createdAt: new Date("2026-12-20T00:00:00Z"),
     }).returning().then((rows) => rows[0]!);
-    const log = (at: string, prev: string, next: string) => db.insert(activityLog).values({
-      companyId: company.id, actorType: "agent", actorId: allowed!.id, action: "issue.updated",
-      entityType: "issue", entityId: issue.id, details: { status: next, _previous: { status: prev } },
+    const log = (at: string, action: string, prev: string | null, next: string) => db.insert(activityLog).values({
+      companyId: company.id, actorType: "agent", actorId: allowed!.id, action,
+      entityType: "issue", entityId: issue.id,
+      details: { status: next, ...(prev ? { _previous: { status: prev } } : {}) },
       createdAt: new Date(at),
     });
-    await log("2026-12-26T23:00:00Z", "todo", "blocked"); // inside window
-    await log("2026-12-27T09:00:00Z", "blocked", "done"); // after window
+    await log("2026-12-20T00:00:00Z", "issue.created", null, "todo");
+    await log("2026-12-26T23:00:00Z", "issue.checked_out", "todo", "in_progress");
+    await log("2026-12-27T03:00:00Z", "issue.updated", "in_progress", "blocked");
+    // The current row is done, but no later event can justify using it for the window.
 
     const url = `/api/companies/${company.id}/issues/history-snapshot?from=2026-12-26T21:00:00Z&to=2026-12-27T07:00:00Z`;
     const ok = await request(await createApp(db, {
@@ -91,7 +94,7 @@ describePostgres("issue history snapshot route", () => {
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
     expect(ok.body.items).toHaveLength(1);
     expect(ok.body.items[0]).toMatchObject({ statusAtFrom: "todo", statusAtTo: "blocked" });
-    expect(ok.body.items[0].transitions).toHaveLength(1);
+    expect(ok.body.items[0].transitions).toHaveLength(2);
     expect(ok.body.items[0].lastProgressAt).toBeTruthy();
 
     const no = await request(await createApp(db, {
