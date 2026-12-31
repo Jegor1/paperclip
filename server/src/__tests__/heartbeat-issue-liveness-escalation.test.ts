@@ -81,6 +81,7 @@ import { attentionService } from "../services/attention.ts";
 import { issueService } from "../services/issues.ts";
 import { toolActionDeliveryService } from "../services/tool-action-delivery.ts";
 import { escalateExhaustedIssueReviewPathRecovery } from "../services/recovery/review-path-recovery-escalation.ts";
+import { reconcileTerminalBlockerWakes } from "../services/recovery/terminal-blocker-wake.ts";
 import { runningProcesses } from "../adapters/index.ts";
 import {
   buildIssueBlockersResolvedWakeStateKey,
@@ -243,6 +244,39 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
 
     return { companyId, managerId, coderId, blockedIssueId, blockerIssueId };
   }
+
+  it("wakes an assigned leaf blocking five tasks and raises its priority (AGE-8473)", async () => {
+    const leaf = await seedBlockedChain({ blockerAssigneeAgentId: "coder", outsideLookback: true });
+    const blockedIds = Array.from({ length: 4 }, () => randomUUID());
+    await db.insert(issues).values(blockedIds.map((id, index) => ({
+      id,
+      companyId: leaf.companyId,
+      title: `Blocked chain task ${index + 1}`,
+      status: "blocked",
+      priority: "medium",
+      issueNumber: index + 3,
+      identifier: `CHAIN-${index + 3}-${id.slice(0, 6)}`,
+    })));
+    await db.insert(issueRelations).values(blockedIds.map((id) => ({
+      companyId: leaf.companyId,
+      issueId: leaf.blockerIssueId,
+      relatedIssueId: id,
+      type: "blocks",
+    })));
+
+    const wakes: Array<{ agentId: string; dependents: unknown }> = [];
+    const result = await reconcileTerminalBlockerWakes(db, {
+      enqueueWakeup: async (agentId, opts) => {
+        wakes.push({ agentId, dependents: opts.payload.dependents });
+        return { id: randomUUID() };
+      },
+    }, { companyId: leaf.companyId });
+
+    expect(result.checked).toBeGreaterThanOrEqual(1);
+    expect(wakes).toEqual([{ agentId: leaf.coderId, dependents: 5 }]);
+    const [updated] = await db.select({ priority: issues.priority }).from(issues).where(eq(issues.id, leaf.blockerIssueId));
+    expect(updated?.priority).toBe("high");
+  });
 
   async function seedResolvedDependencyBackstopFixture(opts: {
     workspaceState?: "none" | "not_finalized" | "finalized";
