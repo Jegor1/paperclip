@@ -653,7 +653,6 @@ export async function createApp(
       ? serverTelemetry.resolveTelemetryRequestContextMiddleware()
       : null;
   if (telemetryRequestContext) app.use(telemetryRequestContext);
-  app.use(verificaActorContextMiddleware());
   const privateHostnameGateEnabled = shouldEnablePrivateHostnameGuard({
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
@@ -772,6 +771,7 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  app.use(verificaActorContextMiddleware());
   // Chiave del gateway caselle: solo due GET, tutto il resto 403 prima di ogni altro gestore (AGE-8899).
   app.use(mailboxGatewayScopeGuard(db));
   app.use("/api", runtimePerfActivityMiddleware(runtimePerfTelemetry));

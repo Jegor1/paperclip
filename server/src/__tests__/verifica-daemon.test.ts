@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  createAgentsMeIdentify, createDaemonWriter, ORPHAN_ROWS_PER_HOUR, VerificaDaemonError, type DaemonStore, type JournalEntry,
+  createAgentsMeIdentify, createBoardSessionIdentify, createDaemonWriter, ORPHAN_ROWS_PER_HOUR, VerificaDaemonError, type DaemonStore, type JournalEntry,
 } from "../services/verifica-daemon.js";
 import { VERIFICATION_APPROVAL_TYPE } from "../services/issue-verification.js";
 
@@ -12,14 +12,16 @@ const ISSUE = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const ISSUE2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const APPR = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const APPR2 = "99999999-9999-4999-8999-999999999999";
+const USER = "user-alice";
 const TOKENS: Record<string, { agentId: string; companyId: string }> = {
   "tok-alice": { agentId: ALICE, companyId: COMPANY }, "tok-bob": { agentId: BOB, companyId: COMPANY },
 };
 
 function fake() {
-  const rows = new Map<string, { companyId: string; testo: string; attoreId: string | null; approvazioneId: string | null; at: number }>();
-  const issues = new Map<string, { companyId: string; createdByAgentId: string | null }>();
+  const rows = new Map<string, { companyId: string; testo: string; attoreId: string | null; utenteId: string | null; approvazioneId: string | null; at: number }>();
+  const issues = new Map<string, { companyId: string; createdByAgentId: string | null; createdByUserId?: string | null }>();
   const approvals = new Map<string, any>();
+  const consumed = new Set<string>();
   const links = new Set<string>();
   const agents = new Map<string, any>([
     [ALICE, { companyId: COMPANY, adapterType: "claude_local", adapterConfig: { model: "claude-opus-4" } }],
@@ -29,26 +31,36 @@ function fake() {
   let clock = 1_000_000_000;
   const store: DaemonStore = {
     async findRow(id) { const r = rows.get(id); return r ? { ...r } : null; },
-    async findIssue(id) { return issues.get(id) ?? null; },
-    async countOrphansByActor(actor, since) {
-      return [...rows.entries()].filter(([id, r]) => r.attoreId === actor && r.at > since && !issues.has(id)).length;
+    async findIssue(id) { const i = issues.get(id); return i ? { ...i, createdByUserId: i.createdByUserId ?? null } : null; },
+    async countOrphansByActor(identity, since) {
+      return [...rows.entries()].filter(([id, r]) => ("agentId" in identity
+        ? r.attoreId === identity.agentId : r.utenteId === identity.userId) && r.at > since && !issues.has(id)).length;
     },
     async insertRow(i) {
       if (rows.has(i.issueId)) return false;
-      rows.set(i.issueId, { companyId: i.companyId, testo: i.testo, attoreId: i.attoreId, approvazioneId: null, at: clock }); return true;
+      rows.set(i.issueId, { companyId: i.companyId, testo: i.testo,
+        attoreId: "agentId" in i.identity ? i.identity.agentId : null,
+        utenteId: "userId" in i.identity ? i.identity.userId : null,
+        approvazioneId: null, at: clock }); return true;
     },
     async findApproval(id) { return approvals.get(id) ?? null; },
     async approvalLinkedToIssue(a, i) { return links.has(`${a}:${i}`); },
     async findAgent(id) { return agents.get(id) ?? null; },
     async updateRow(i) {
-      if ([...rows.values()].some((r) => r.approvazioneId === i.approvalId)) return false;
-      const r = rows.get(i.issueId)!; r.testo = i.testo; r.approvazioneId = i.approvalId; return true;
+      const r = rows.get(i.issueId);
+      if (!r || r.companyId !== i.companyId) return "used";
+      if (r.approvazioneId === i.approvalId) return r.testo === i.testo ? "already_applied" : "used";
+      if (consumed.has(i.approvalId)) return "used";
+      consumed.add(i.approvalId);
+      await Promise.resolve();
+      r.testo = i.testo; r.approvazioneId = i.approvalId; return "updated";
     },
   };
   const journal: JournalEntry[] = [];
   const writer = createDaemonWriter({
     store, journal: (e) => journal.push(e), now: () => clock,
     identify: async (t) => { if (t === "boom") throw new Error("rete"); return TOKENS[t] ?? null; },
+    identifyUser: async (cookie) => cookie === "session-alice" ? { userId: USER, companyId: COMPANY } : null,
   });
   function approve(id: string, over: Record<string, unknown> = {}, issueId = ISSUE, proposta = "- nuova condizione") {
     approvals.set(id, {
@@ -93,6 +105,17 @@ describe("demone crea-task: /v1/insert", () => {
   it("rifiuta una company diversa da quella dell'attore", async () => {
     const t = fake();
     expect(await code(t.writer.insert(ins("tok-alice", { companyId: "22222222-2222-4222-8222-222222222222" })))).toBe("403:altra_company");
+  });
+
+  it("valida la sessione dell'utente e conserva il creatore verificato", async () => {
+    const t = fake();
+    expect(await t.writer.insert(ins(null, { actorCookie: "session-alice", userId: "falso" }))).toBe("scritta");
+    expect(t.rows.get(ISSUE)?.utenteId).toBe(USER);
+    expect(t.journal.at(-1)?.attore).toBe(`user:${USER}`);
+    expect(await t.writer.insert(ins(null, { actorCookie: "session-alice" }))).toBe("uguale");
+    t.issues.set(ISSUE2, { companyId: COMPANY, createdByAgentId: null, createdByUserId: "altro" });
+    expect(await code(t.writer.insert(ins(null, { issueId: ISSUE2, actorCookie: "session-alice" })))).toBe("403:non_creatore");
+    expect(await code(t.writer.insert(ins(null, { issueId: ISSUE2, actorCookie: "falsa" })))).toBe("401:token_non_valido");
   });
 
   it("riga già presente: stesso attore e testo = uguale; altro attore o testo = diversa (409)", async () => {
@@ -156,6 +179,24 @@ describe("demone crea-task: /v1/update-approved", () => {
     expect(t.rows.get(ISSUE)?.testo).toBe("- nuova condizione");
   });
 
+  it("rifiuta il replay A → B → A anche sullo stesso task", async () => {
+    const t = await seeded();
+    t.approve(APPR, {}, ISSUE, "- testo A");
+    t.approve(APPR2, {}, ISSUE, "- testo B");
+    await t.writer.updateApproved(upd());
+    await t.writer.updateApproved(upd({ approvalId: APPR2 }));
+    expect(await code(t.writer.updateApproved(upd()))).toBe("409:approvazione_gia_usata");
+    expect(t.rows.get(ISSUE)?.testo).toBe("- testo B");
+  });
+
+  it("due richieste concorrenti con la stessa approvazione la consumano una sola volta", async () => {
+    const t = await seeded(); t.approve(APPR);
+    const results = await Promise.allSettled([t.writer.updateApproved(upd()), t.writer.updateApproved(upd())]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    expect(t.rows.get(ISSUE)?.testo).toBe("- nuova condizione");
+  });
+
   it("rifiuta: non approvata, di un altro task, non collegata, stesso richiedente, stesso vendor, approvazione inesistente", async () => {
     const t = await seeded();
     t.approve(APPR, { status: "pending" });
@@ -194,5 +235,19 @@ describe("identità: GET /api/agents/me", () => {
     expect(await createAgentsMeIdentify("http://x", 100, okFetch(401))("t")).toBeNull();
     await expect(createAgentsMeIdentify("http://x", 100, okFetch(500))("t")).rejects.toThrow();
     await expect(createAgentsMeIdentify("http://x", 100, (async () => { throw new Error("rete"); }) as unknown as typeof fetch)("t")).rejects.toThrow();
+  });
+});
+
+describe("identità utente: sessione board e company", () => {
+  it("accetta solo una sessione autenticata con accesso alla company", async () => {
+    const fetchImpl = (async (url: string) => new Response(JSON.stringify(url.endsWith("get-session")
+      ? { session: { id: `paperclip:session:${USER}`, userId: USER } } : { id: COMPANY }), { status: 200 })) as typeof fetch;
+    expect(await createBoardSessionIdentify("http://x", 100, fetchImpl)("cookie", COMPANY)).toEqual({ userId: USER, companyId: COMPANY });
+    const localTrusted = (async () => new Response(JSON.stringify({ session: { id: `paperclip:local_trusted:${USER}`, userId: USER } }), { status: 200 })) as typeof fetch;
+    expect(await createBoardSessionIdentify("http://x", 100, localTrusted)("cookie", COMPANY)).toBeNull();
+    const denied = (async (url: string) => new Response(url.endsWith("get-session")
+      ? JSON.stringify({ session: { id: `paperclip:session:${USER}`, userId: USER } }) : "{}",
+    { status: url.endsWith("get-session") ? 200 : 403 })) as typeof fetch;
+    expect(await createBoardSessionIdentify("http://x", 100, denied)("cookie", COMPANY)).toBeNull();
   });
 });

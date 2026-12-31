@@ -13,8 +13,8 @@ export class VerificaDaemonError extends Error {
 export const ORPHAN_ROWS_PER_HOUR = 20;
 const HOUR_MS = 3_600_000;
 
-type Row = { companyId: string; testo: string; attoreId: string | null; approvazioneId: string | null };
-type IssueInfo = { companyId: string; createdByAgentId: string | null };
+type Row = { companyId: string; testo: string; attoreId: string | null; utenteId: string | null; approvazioneId: string | null };
+type IssueInfo = { companyId: string; createdByAgentId: string | null; createdByUserId: string | null };
 type Approval = {
   companyId: string; type: string; status: string; payload: Record<string, unknown>;
   requestedByAgentId: string | null; decidedByUserId: string | null;
@@ -25,22 +25,23 @@ type AgentInfo = { companyId: string; adapterType: string | null; adapterConfig:
 export type DaemonStore = {
   findRow(issueId: string): Promise<Row | null>;
   findIssue(issueId: string): Promise<IssueInfo | null>;
-  countOrphansByActor(actorId: string, sinceMs: number): Promise<number>;
-  insertRow(input: { issueId: string; companyId: string; testo: string; attoreId: string }): Promise<boolean>;
+  countOrphansByActor(identity: DaemonIdentity, sinceMs: number): Promise<number>;
+  insertRow(input: { issueId: string; companyId: string; testo: string; identity: DaemonIdentity }): Promise<boolean>;
   findApproval(approvalId: string): Promise<Approval | null>;
   approvalLinkedToIssue(approvalId: string, issueId: string): Promise<boolean>;
   findAgent(agentId: string): Promise<AgentInfo | null>;
-  /** false se l'approvazione è già su un'altra riga (indice univoco). */
-  updateRow(input: { issueId: string; testo: string; approvalId: string }): Promise<boolean>;
+  /** La riga e il consumo persistente dell'approvazione cambiano nella stessa transazione. */
+  updateRow(input: { issueId: string; companyId: string; testo: string; approvalId: string }): Promise<"updated" | "already_applied" | "used">;
 };
 
-export type DaemonIdentity = { agentId: string; companyId: string };
-export type JournalEntry = { attore: string | null; operazione: "insert" | "update-approved"; issueId: string | null; esito: string };
+export type DaemonIdentity = { agentId: string; companyId: string } | { userId: string; companyId: string };
+export type JournalEntry = { attore: string | null; operazione: "insert" | "update-approved" | "unknown"; issueId: string | null; esito: string };
 
 export type DaemonDeps = {
   store: DaemonStore;
   /** null = token non valido; errore = servizio non raggiungibile (si rifiuta lo stesso: fail closed). */
   identify(token: string): Promise<DaemonIdentity | null>;
+  identifyUser?: (cookie: string, companyId: string) => Promise<DaemonIdentity | null>;
   journal(entry: JournalEntry): void;
   now?: () => number;
 };
@@ -59,30 +60,35 @@ export function createDaemonWriter(deps: DaemonDeps): VerificaWriter {
     const done = <T>(esito: string, result: T): T => { log({ attore, operazione: "insert", issueId: input.issueId, esito }); return result; };
     const fail = (status: number, code: string): never => { log({ attore, operazione: "insert", issueId: input.issueId, esito: code }); throw new VerificaDaemonError(status, code); };
 
-    if (!input.actorToken) fail(401, "token_assente");
+    if (!input.actorToken && !input.actorCookie) fail(401, "token_assente");
     let identity: DaemonIdentity | null;
-    try { identity = await deps.identify(input.actorToken!); }
+    try { identity = input.actorToken
+      ? await deps.identify(input.actorToken)
+      : await deps.identifyUser?.(input.actorCookie!, input.companyId) ?? null; }
     catch { return fail(503, "identita_non_verificabile"); }
     if (!identity) return fail(401, "token_non_valido");
-    attore = identity.agentId;
+    attore = "agentId" in identity ? identity.agentId : `user:${identity.userId}`;
     if (identity.companyId !== input.companyId) return fail(403, "altra_company");
     const testo = normalizeVerificaText(input.testo);
 
     const issue = await deps.store.findIssue(input.issueId);
     if (issue) {
-      if (issue.companyId !== identity.companyId || issue.createdByAgentId !== identity.agentId) return fail(403, "non_creatore");
+      if (issue.companyId !== identity.companyId || ("agentId" in identity
+        ? issue.createdByAgentId !== identity.agentId : issue.createdByUserId !== identity.userId)) return fail(403, "non_creatore");
     }
     const compare = (row: Row) =>
-      row.companyId === input.companyId && row.attoreId === identity!.agentId && normalizeVerificaText(row.testo) === testo
+      row.companyId === input.companyId && ("agentId" in identity!
+        ? row.attoreId === identity.agentId && row.utenteId === null
+        : row.utenteId === identity.userId && row.attoreId === null) && normalizeVerificaText(row.testo) === testo
         ? done("uguale", "uguale" as const) : done("diversa", "diversa" as const);
 
     const existing = await deps.store.findRow(input.issueId);
     if (existing) return compare(existing);
     // La riga nasce prima del commit del task: finché il task non esiste conta nel tetto dell'attore.
-    if (!issue && await deps.store.countOrphansByActor(identity.agentId, now() - HOUR_MS) >= ORPHAN_ROWS_PER_HOUR) {
+    if (!issue && await deps.store.countOrphansByActor(identity, now() - HOUR_MS) >= ORPHAN_ROWS_PER_HOUR) {
       return fail(429, "troppe_righe_senza_task");
     }
-    const inserted = await deps.store.insertRow({ issueId: input.issueId, companyId: input.companyId, testo, attoreId: identity.agentId });
+    const inserted = await deps.store.insertRow({ issueId: input.issueId, companyId: input.companyId, testo, identity });
     if (inserted) return done("scritta", "scritta" as const);
     const raced = await deps.store.findRow(input.issueId);
     return raced ? compare(raced) : fail(503, "conflitto_senza_riga");
@@ -123,12 +129,12 @@ export function createDaemonWriter(deps: DaemonDeps): VerificaWriter {
       return fail(403, "approvatore_non_valido");
     }
 
-    if (row.approvazioneId === input.approvalId && normalizeVerificaText(row.testo) === testo) {
+    const result = await deps.store.updateRow({ issueId: input.issueId, companyId: approval.companyId, testo, approvalId: input.approvalId });
+    if (result === "already_applied") {
       log({ attore, operazione: "update-approved", issueId: input.issueId, esito: "gia_applicata" });
       return;
     }
-    if (row.approvazioneId === input.approvalId) return fail(409, "approvazione_gia_usata");
-    if (!(await deps.store.updateRow({ issueId: input.issueId, testo, approvalId: input.approvalId }))) return fail(409, "approvazione_gia_usata");
+    if (result === "used") return fail(409, "approvazione_gia_usata");
     log({ attore, operazione: "update-approved", issueId: input.issueId, esito: "aggiornata" });
   }
 
@@ -140,40 +146,37 @@ function rowsOf(result: unknown): Array<Record<string, unknown>> {
   return ((result as { rows?: unknown[] } | null)?.rows ?? []) as Array<Record<string, unknown>>;
 }
 
-function pgCode(error: unknown): string | null {
-  let current: unknown = error;
-  for (let depth = 0; current && depth < 4; depth += 1) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return null;
-}
-
 export function createSqlDaemonStore(db: Db): DaemonStore {
   return {
     async findRow(issueId) {
       const r = rowsOf(await db.execute(sql`
-        select company_id, testo, scritta_attore_id, approvazione_id from verifica.issue_verifiche where issue_id = ${issueId}`))[0];
+        select company_id, testo, scritta_attore_id, scritta_utente_id, approvazione_id from verifica.issue_verifiche where issue_id = ${issueId}`))[0];
       return r ? { companyId: String(r.company_id), testo: String(r.testo),
         attoreId: r.scritta_attore_id ? String(r.scritta_attore_id) : null,
+        utenteId: r.scritta_utente_id ? String(r.scritta_utente_id) : null,
         approvazioneId: r.approvazione_id ? String(r.approvazione_id) : null } : null;
     },
     async findIssue(issueId) {
-      const r = rowsOf(await db.execute(sql`select company_id, created_by_agent_id from public.issues where id = ${issueId}`))[0];
-      return r ? { companyId: String(r.company_id), createdByAgentId: r.created_by_agent_id ? String(r.created_by_agent_id) : null } : null;
+      const r = rowsOf(await db.execute(sql`select company_id, created_by_agent_id, created_by_user_id from public.issues where id = ${issueId}`))[0];
+      return r ? { companyId: String(r.company_id), createdByAgentId: r.created_by_agent_id ? String(r.created_by_agent_id) : null,
+        createdByUserId: r.created_by_user_id ? String(r.created_by_user_id) : null } : null;
     },
-    async countOrphansByActor(actorId, sinceMs) {
+    async countOrphansByActor(identity, sinceMs) {
+      const agentId = "agentId" in identity ? identity.agentId : null;
+      const userId = "userId" in identity ? identity.userId : null;
       const r = rowsOf(await db.execute(sql`
         select count(*)::int as n from verifica.issue_verifiche v
-        where v.scritta_attore_id = ${actorId} and v.scritta_il > ${new Date(sinceMs).toISOString()}::timestamptz
+        where (v.scritta_attore_id = ${agentId} or v.scritta_utente_id = ${userId})
+          and v.scritta_il > ${new Date(sinceMs).toISOString()}::timestamptz
           and not exists (select 1 from public.issues i where i.id = v.issue_id)`))[0];
       return Number(r?.n ?? 0);
     },
     async insertRow(input) {
+      const agentId = "agentId" in input.identity ? input.identity.agentId : null;
+      const userId = "userId" in input.identity ? input.identity.userId : null;
       const r = await db.execute(sql`
-        insert into verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id, scritta_attore_id)
-        values (${input.issueId}, ${input.companyId}, ${input.testo}, 'crea-task', ${input.attoreId}, ${input.attoreId})
+        insert into verifica.issue_verifiche (issue_id, company_id, testo, origine, scritta_per_agente_id, scritta_per_utente_id, scritta_attore_id, scritta_utente_id)
+        values (${input.issueId}, ${input.companyId}, ${input.testo}, 'crea-task', ${agentId}, ${userId}, ${agentId}, ${userId})
         on conflict (issue_id) do nothing returning issue_id`);
       return rowsOf(r).length > 0;
     },
@@ -193,15 +196,24 @@ export function createSqlDaemonStore(db: Db): DaemonStore {
       return r ? { companyId: String(r.company_id), adapterType: r.adapter_type ? String(r.adapter_type) : null, adapterConfig: r.adapter_config } : null;
     },
     async updateRow(input) {
-      try {
-        const r = await db.execute(sql`
+      return db.transaction(async (tx) => {
+        const current = rowsOf(await tx.execute(sql`
+          select testo, approvazione_id from verifica.issue_verifiche
+          where issue_id = ${input.issueId} and company_id = ${input.companyId} for update`))[0];
+        if (!current) return "used" as const;
+        if (current.approvazione_id === input.approvalId) {
+          return normalizeVerificaText(String(current.testo)) === input.testo ? "already_applied" as const : "used" as const;
+        }
+        const consumed = rowsOf(await tx.execute(sql`
+          insert into verifica.approvazioni_consumate (approvazione_id, issue_id, company_id)
+          values (${input.approvalId}, ${input.issueId}, ${input.companyId})
+          on conflict (approvazione_id) do nothing returning approvazione_id`));
+        if (consumed.length === 0) return "used" as const;
+        await tx.execute(sql`
           update verifica.issue_verifiche set testo = ${input.testo}, origine = 'modifica-approvata', approvazione_id = ${input.approvalId}
-          where issue_id = ${input.issueId} returning issue_id`);
-        return rowsOf(r).length > 0;
-      } catch (error) {
-        if (pgCode(error) === "23505") return false;
-        throw error;
-      }
+          where issue_id = ${input.issueId} and company_id = ${input.companyId}`);
+        return "updated" as const;
+      });
     },
   };
 }
@@ -215,5 +227,25 @@ export function createAgentsMeIdentify(baseUrl: string, timeoutMs = 3_000, fetch
     if (!res.ok) throw new Error("agents/me non disponibile");
     const body = await res.json() as { id?: unknown; companyId?: unknown };
     return isUuid(body.id) && isUuid(body.companyId) ? { agentId: body.id, companyId: body.companyId } : null;
+  };
+}
+
+/** Solo una sessione board verificata può scrivere una prima Verifica per un utente. */
+export function createBoardSessionIdentify(baseUrl: string, timeoutMs = 3_000, fetchImpl: typeof fetch = fetch) {
+  const root = baseUrl.replace(/\/+$/, "").replace(/\/api$/, "");
+  return async (cookie: string, companyId: string): Promise<DaemonIdentity | null> => {
+    if (!isUuid(companyId)) return null;
+    const options = { headers: { cookie }, signal: AbortSignal.timeout(timeoutMs), redirect: "error" as const };
+    const session = await fetchImpl(`${root}/api/auth/get-session`, options);
+    if ([401, 403, 404].includes(session.status)) return null;
+    if (!session.ok) throw new Error("sessione board non verificabile");
+    const body = await session.json() as { session?: { id?: unknown; userId?: unknown } };
+    const userId = body.session?.userId;
+    if (typeof userId !== "string" || !userId || body.session?.id !== `paperclip:session:${userId}`) return null;
+    const company = await fetchImpl(`${root}/api/companies/${companyId}`, options);
+    if ([401, 403, 404].includes(company.status)) return null;
+    if (!company.ok) throw new Error("accesso company non verificabile");
+    const access = await company.json() as { id?: unknown };
+    return access.id === companyId ? { userId, companyId } : null;
   };
 }

@@ -36,6 +36,18 @@ $$;
 ALTER TABLE verifica.issue_verifiche ADD COLUMN IF NOT EXISTS scritta_attore_id uuid;
 CREATE UNIQUE INDEX IF NOT EXISTS issue_verifiche_approvazione_uidx ON verifica.issue_verifiche (approvazione_id) WHERE approvazione_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS issue_verifiche_attore_idx ON verifica.issue_verifiche (scritta_attore_id, scritta_il);
+ALTER TABLE verifica.issue_verifiche ADD COLUMN IF NOT EXISTS scritta_utente_id text;
+CREATE INDEX IF NOT EXISTS issue_verifiche_utente_idx ON verifica.issue_verifiche (scritta_utente_id, scritta_il);
+CREATE TABLE IF NOT EXISTS verifica.approvazioni_consumate (
+  approvazione_id uuid PRIMARY KEY,
+  issue_id uuid NOT NULL,
+  company_id uuid NOT NULL,
+  consumata_il timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO verifica.approvazioni_consumate (approvazione_id, issue_id, company_id)
+  SELECT approvazione_id, issue_id, company_id FROM verifica.issue_verifiche
+  WHERE approvazione_id IS NOT NULL
+  ON CONFLICT (approvazione_id) DO NOTHING;
 
 -- Anche un ruolo preesistente deve rispettare il confine. Non si azzera la password:
 -- la rotazione avviene separatamente con password-crea-task.sh.
@@ -85,7 +97,7 @@ BEGIN
 	EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA verifica FROM %I', app);
 	EXECUTE format('REVOKE ALL ON ALL FUNCTIONS IN SCHEMA verifica FROM %I', app);
 	EXECUTE format('GRANT USAGE ON SCHEMA verifica TO %I', app);
-	EXECUTE format('GRANT SELECT ON verifica.issue_verifiche, verifica.revisioni, verifica.da_ricontrollare TO %I', app);
+	EXECUTE format('GRANT SELECT ON verifica.issue_verifiche, verifica.revisioni, verifica.da_ricontrollare, verifica.approvazioni_consumate TO %I', app);
 	EXECUTE format('GRANT EXECUTE ON FUNCTION verifica.estrai_sezione(text) TO %I', app);
 	EXECUTE format('GRANT CONNECT ON DATABASE %I TO paperclip_crea_task', current_database());
 END
@@ -98,6 +110,7 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA verifica FROM paperclip_crea_task;
 
 GRANT USAGE ON SCHEMA verifica TO paperclip_crea_task;
 GRANT SELECT, INSERT, UPDATE ON verifica.issue_verifiche TO paperclip_crea_task;
+GRANT SELECT, INSERT ON verifica.approvazioni_consumate TO paperclip_crea_task;
 GRANT SELECT ON verifica.revisioni, verifica.da_ricontrollare TO paperclip_crea_task;
 GRANT EXECUTE ON FUNCTION verifica.estrai_sezione(text) TO paperclip_crea_task;
 GRANT USAGE ON SCHEMA public TO paperclip_crea_task;

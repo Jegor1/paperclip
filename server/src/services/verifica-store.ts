@@ -15,7 +15,7 @@ import { conflict, HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeVerificaText, parseVerifica, replaceVerificaSection } from "./issue-verification.js";
 import { createSocketVerificaWriter } from "./verifica-socket.js";
-import { currentVerificaActorToken } from "./verifica-actor-context.js";
+import { currentVerificaActorCookie, currentVerificaActorToken } from "./verifica-actor-context.js";
 
 export type StoredVerifica = {
   testo: string;
@@ -137,7 +137,7 @@ export type VerificaWriter = {
    * Prima scrittura (alla creazione, o su un task che non ce l'ha). Se la riga c'è già (task che ha la sua Verifica,
    * o riga rimasta da un tentativo il cui commit non è riuscito) non la tocca e dice se il testo è lo stesso.
    */
-  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null; actorToken?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
+  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null; actorToken?: string | null; actorCookie?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
   /** Modifica approvata da un vendor diverso (o da Jegor). */
   updateApproved(input: { issueId: string; testo: string; approvalId: string }): Promise<void>;
 };
@@ -177,7 +177,7 @@ export async function writeFirstVerifica(input: {
   }
   let esito: "scritta" | "uguale" | "diversa";
   try {
-    esito = await writer.insert({ ...input, actorToken: currentVerificaActorToken() });
+    esito = await writer.insert({ ...input, actorToken: currentVerificaActorToken(), actorCookie: currentVerificaActorCookie() });
   } catch (error) {
     logger.error({ err: error, issueId: input.issueId }, "Verifica non scritta da crea-task");
     const status = (error as { status?: unknown }).status;

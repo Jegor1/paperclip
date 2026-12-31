@@ -99,8 +99,11 @@ al demone locale tramite il socket Unix `PAPERCLIP_CREA_TASK_SOCKET` (`server/sr
 Il server non legge il file URL né apre la connessione `paperclip_crea_task`; il demone gira come utente dedicato,
 legge `db-url` da `CREDENTIALS_DIRECTORY` e usa la connessione esclusiva. `PAPERCLIP_CREA_TASK_API_URL` fissa
 l'endpoint del server: per ogni prima scrittura il demone valida il bearer con `GET /api/agents/me` e registra
-l'ID dell'agente restituito. Il token non va nel corpo o nel journal. Le modifiche approvate usano il testo e
-l'approvatore salvati nell'approvazione nel DB, senza token dell'attore.
+l'ID dell'agente restituito. Per un utente autenticato, convalida il cookie di sessione con
+`GET /api/auth/get-session` e l'accesso con `GET /api/companies/:id`; una sessione locale senza cookie è
+rifiutata. Token e cookie non vanno nel corpo o nel journal. Le modifiche approvate usano il testo e
+l'approvatore salvati nell'approvazione nel DB, senza credenziale dell'attore. Ogni approvazione applicata
+entra in `verifica.approvazioni_consumate`: la stessa approvazione non può ripristinare un testo precedente.
 Senza il socket il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la tabella, se
 c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il server senza il socket non parte.
 

@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sql } from "drizzle-orm";
 import { createDb } from "@paperclipai/db";
-import { createAgentsMeIdentify, createDaemonWriter, createSqlDaemonStore } from "./services/verifica-daemon.js";
+import { createAgentsMeIdentify, createBoardSessionIdentify, createDaemonWriter, createSqlDaemonStore } from "./services/verifica-daemon.js";
 import { createVerificaSocketServer } from "./services/verifica-socket.js";
 
 /** The URL file must belong exclusively to the daemon's dedicated Unix user. */
@@ -58,15 +58,20 @@ async function main() {
   }
   const db = createDb(readIsolatedVerificaUrl(file));
   // Fail closed: senza la colonna dell'attore (migrazione 0601 / irrigidisci.sql) il demone non parte.
-  const col = await db.execute(sql`select 1 from information_schema.columns where table_schema = 'verifica' and table_name = 'issue_verifiche' and column_name = 'scritta_attore_id'`);
-  if (((col as { rows?: unknown[] }).rows ?? (col as unknown as unknown[])).length === 0) throw new Error("manca verifica.issue_verifiche.scritta_attore_id");
+  const col = await db.execute(sql`select column_name from information_schema.columns where table_schema = 'verifica' and table_name = 'issue_verifiche' and column_name in ('scritta_attore_id', 'scritta_utente_id')`);
+  if (((col as { rows?: unknown[] }).rows ?? (col as unknown as unknown[])).length !== 2) throw new Error("mancano le colonne dell'attore nella Verifica");
+  const ledger = await db.execute(sql`select 1 from information_schema.tables where table_schema = 'verifica' and table_name = 'approvazioni_consumate'`);
+  if (((ledger as { rows?: unknown[] }).rows ?? (ledger as unknown as unknown[])).length === 0) throw new Error("manca verifica.approvazioni_consumate");
   // Journal: attore, operazione, issue e esito; mai token né testi.
+  const journal = (entry: import("./services/verifica-daemon.js").JournalEntry) =>
+    process.stdout.write(`${JSON.stringify({ t: new Date().toISOString(), ...entry })}\n`);
   const writer = createDaemonWriter({
     store: createSqlDaemonStore(db),
     identify: createAgentsMeIdentify(apiUrl),
-    journal: (entry) => process.stdout.write(`${JSON.stringify({ t: new Date().toISOString(), ...entry })}\n`),
+    identifyUser: createBoardSessionIdentify(apiUrl),
+    journal,
   });
-  const server = createVerificaSocketServer(writer);
+  const server = createVerificaSocketServer(writer, journal);
   server.listen({ fd: 3 });
 }
 
