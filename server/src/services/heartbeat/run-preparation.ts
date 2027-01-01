@@ -2947,7 +2947,7 @@ export async function buildPaperclipWakePayload(input: {
     Boolean(input.agentId) &&
     recoveryAction.ownerAgentId === input.agentId &&
     (recoveryAction.returnOwnerAgentId ?? recoveryAction.previousOwnerAgentId ?? input.agentId) === input.agentId &&
-    readNonEmptyString(input.contextSnapshot.retryReason) === "issue_disposition_repair";
+    Boolean(readNonEmptyString(parseObject(input.contextSnapshot.legacyDispositionEpisode).id));
   const originalAssigneeId =
     recoveryAction?.returnOwnerAgentId ??
     recoveryAction?.previousOwnerAgentId ??

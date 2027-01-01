@@ -43,6 +43,18 @@ describe("owner disposition repair prompt (AGE-14431)", () => {
     expect(prompt).toContain("Setting the task back to todo is not a next execution path");
   });
 
+  it("keeps the assignee repair instruction after a connection-pool retry", async () => {
+    const wake = await buildWake(recoveryAction(), "owner-1", {
+      wakeReason: "ai_connection_pool_retry", retryReason: "ai_connection_pool_wait", retryOfRunId: "unstarted-repair-run",
+    });
+    const serialized = JSON.parse(stringifyPaperclipWakePayload(wake)!);
+    expect(serialized.recovery ?? null).toBeNull();
+    expect(serialized.dispositionRepair).toMatchObject({ instruction: LEGACY_DISPOSITION_REPAIR_INSTRUCTION });
+    const prompt = renderPaperclipWakePrompt(serialized);
+    expect(prompt).not.toContain("Recovery contract");
+    expect(prompt).toContain("do the work now in this run");
+  });
+
   it("keeps the recovery-owner contract for a different recovery owner", async () => {
     const wake = await buildWake(recoveryAction({ ownerAgentId: "manager-1" }), "manager-1");
     expect(wake?.recovery).toMatchObject({ cause: "deliberate_wait_without_target" });
@@ -51,7 +63,7 @@ describe("owner disposition repair prompt (AGE-14431)", () => {
   });
 
   it("keeps the recovery contract when the wake is not a disposition repair", async () => {
-    const wake = await buildWake(recoveryAction(), "owner-1", { retryReason: null, wakeReason: "stranded_issue_recovery" });
+    const wake = await buildWake(recoveryAction(), "owner-1", { legacyDispositionEpisode: null, retryReason: null, wakeReason: "stranded_issue_recovery" });
     expect(wake?.recovery).toMatchObject({ cause: "deliberate_wait_without_target" });
   });
 });
