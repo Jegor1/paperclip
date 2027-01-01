@@ -2605,6 +2605,16 @@ export async function buildPaperclipWakePayload(input: {
     readNonEmptyString(recoveryAction?.nextAction)
       ? { runId: automaticReconciliation.runId, instruction: recoveryAction!.nextAction }
       : null;
+  // The repair episode survives retries that replace retryReason, including
+  // a wait for the connection pool. Its original assignee must work rather
+  // than receive the recovery-owner hand-back contract.
+  const ownerDispositionRepair =
+    recoveryAction?.kind === "deliberate_wait_without_target" &&
+    recoveryAction.ownerType === "agent" &&
+    Boolean(input.agentId) &&
+    recoveryAction.ownerAgentId === input.agentId &&
+    (recoveryAction.returnOwnerAgentId ?? recoveryAction.previousOwnerAgentId ?? input.agentId) === input.agentId &&
+    Boolean(readNonEmptyString(parseObject(input.contextSnapshot.legacyDispositionEpisode).id));
   const originalAssigneeId =
     recoveryAction?.returnOwnerAgentId ??
     recoveryAction?.previousOwnerAgentId ??
@@ -2649,7 +2659,7 @@ export async function buildPaperclipWakePayload(input: {
     externalChatProvider,
     agentReconciliation,
     recovery:
-      recoveryStillActive
+      recoveryStillActive && !ownerDispositionRepair
         ? {
             cause: recoveryAction?.cause ?? recoveryCause,
             failureSummary: readNonEmptyString(recoveryEvidence.failureSummary),
