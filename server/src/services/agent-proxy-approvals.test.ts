@@ -1,0 +1,79 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { agentProxyApprovals, agents, authUsers, companies, companyMemberships, createDb, getEmbeddedPostgresTestSupport, issues, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
+import { agentProxyApprovalService, applyProxyEnvironment } from "./agent-proxy-approvals.js";
+
+const external = process.env.PAPERCLIP_TEST_DATABASE_URL;
+const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
+const databaseSuite = support.supported ? describe : describe.skip;
+
+it("merges the fixed proxy action without dropping unrelated environment or configuration fields", () => {
+  const config = { cwd: "/fixture", env: { NO_PROXY: "localhost", OTHER: { type: "secret_ref", secretId: "fixture" } } };
+  const result = applyProxyEnvironment(config);
+  expect(result).toEqual({ ...config, env: { ...config.env,
+    HTTP_PROXY: "http://127.0.0.1:31337", HTTPS_PROXY: "http://127.0.0.1:31337",
+    http_proxy: "http://127.0.0.1:31337", https_proxy: "http://127.0.0.1:31337",
+  } });
+  expect(config.env).toEqual({ NO_PROXY: "localhost", OTHER: { type: "secret_ref", secretId: "fixture" } });
+});
+
+databaseSuite("persistent agent proxy approvals (real PostgreSQL fixture)", () => {
+  let db: ReturnType<typeof createDb>;
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  beforeAll(async () => {
+    if (external) db = createDb(external);
+    else { temporary = await startEmbeddedPostgresTestDatabase("agent-proxy-approval-"); db = createDb(temporary.connectionString); }
+  }, 60_000);
+  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+
+  async function fixture() {
+    const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID(), otherUserId = randomUUID();
+    const now = new Date();
+    await db.insert(companies).values({ id: companyId, name: "Fixture", issuePrefix: `P${companyId.slice(0, 7)}` });
+    await db.insert(authUsers).values([userId, otherUserId].map(id => ({ id, name: "Board fixture", email: `${id}@example.invalid`, createdAt: now, updatedAt: now })));
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Archivio 3", adapterType: "codex_local",
+      adapterConfig: { cwd: "/fixture", env: { NO_PROXY: "localhost", OTHER: { type: "secret_ref", secretId: randomUUID() } } } });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const [issue] = await db.insert(issues).values({ companyId, title: "Fixture approval" }).returning();
+    const [approval] = await db.insert(agentProxyApprovals).values({ companyId, issueId: issue.id, agentId, agentName: agent.name,
+      adapterType: agent.adapterType, actionVersion: 1, expectedConfigurationRevision: agentConfigurationRevision(agent),
+      approverUserId: userId, createdByAgentId: agentId }).returning();
+    return { companyId, agentId, userId, otherUserId, approval, service: agentProxyApprovalService(db) };
+  }
+
+  it("keeps the same link actionable after eleven minutes; applies once on an authorized click", async () => {
+    const f = await fixture();
+    const before = await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(Date.now() + 11 * 60_000));
+      expect((await f.service.describe(f.approval.id, { userId: f.userId })).canApprove).toBe(true);
+      expect(await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0])).toEqual(before);
+      await expect(f.service.describe(f.approval.id, { userId: f.otherUserId })).rejects.toThrow();
+      const approved = await f.service.approve(f.approval.id, f.userId);
+      expect(approved.status).toBe("approved");
+      const after = await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0]);
+      expect(after.adapterConfig).toEqual(applyProxyEnvironment(before.adapterConfig));
+      expect((await f.service.approve(f.approval.id, f.userId)).status).toBe("approved");
+      expect(await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0])).toEqual(after);
+      expect((await f.service.describe(f.approval.id, { userId: f.userId })).canApprove).toBe(false);
+      expect(JSON.stringify(approved)).not.toContain("NO_PROXY");
+      expect(JSON.stringify(approved)).not.toContain("127.0.0.1");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("rejects a stale revision and supports revocation without applying any change", async () => {
+    const stale = await fixture();
+    await db.update(agents).set({ title: "Changed" }).where(eq(agents.id, stale.agentId));
+    expect((await stale.service.describe(stale.approval.id, { userId: stale.userId })).canApprove).toBe(false);
+    await expect(stale.service.approve(stale.approval.id, stale.userId)).rejects.toThrow("revision changed");
+    const revoked = await fixture();
+    const before = await db.select().from(agents).where(eq(agents.id, revoked.agentId)).then(rows => rows[0]);
+    expect((await revoked.service.revoke(revoked.approval.id, { agentId: revoked.agentId, companyId: revoked.companyId })).status).toBe("revoked");
+    await expect(revoked.service.approve(revoked.approval.id, revoked.userId)).rejects.toThrow("no longer pending");
+    expect(await db.select().from(agents).where(eq(agents.id, revoked.agentId)).then(rows => rows[0])).toEqual(before);
+  });
+});

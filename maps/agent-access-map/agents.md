@@ -458,3 +458,21 @@ Evidence: `source-only` — reviewed at `9ef434fe79c57d976b8b03b14c5242db270b832
 Verification: `not-run` — Compare provider and Paperclip state before/after probe, then inspect a permitted create/adopt and repeated resource reuse. Reject missing acknowledgement, unsafe resources, invalid model/version/secret/company, and viewer/agent mutations. Separately run a bounded useful task with the saved qualified profile before claiming runtime readiness.
 
 Gaps: This is a provider-specific setup path, not qualification of every managed service or deployed environment. Mocked setup and source validation do not prove live retention, remote execution, or provider availability.
+
+## `proxy-approval`
+
+Capability ID: `agents/proxy-approval`.
+
+Review: `baseline`.
+
+API: `present` — `POST /api/agent-proxy-approvals`, `GET /api/agent-proxy-approvals/{id}`, `POST /api/agent-proxy-approvals/{id}/approve`, `POST /api/agent-proxy-approvals/{id}/revoke`.
+
+Agent access: `partial` — an assigned, run-bound agent can create and inspect its own request and revoke it through REST/native API. An agent key cannot approve or read target environment values.
+
+Policy: creation checks current task checkout/execution run and company; approval requires the addressed active Board member's browser session. Target company, name, adapter type, action version and configuration revision are rechecked transactionally. Only the four fixed proxy keys can change; responses contain no configuration values.
+
+Evidence: `source-only` — [routes](../../server/src/routes/agent-proxy-approvals.ts), [service](../../server/src/services/agent-proxy-approvals.ts), [schema](../../packages/db/src/schema/agent_proxy_approvals.ts).
+
+Verification: `not-run` — run fixture tests and inspect a disposable authenticated browser flow after deployment. Confirm a pending request lasts over eleven minutes and a real target remains unchanged until click.
+
+Gaps: Deployed Board browser and production migration acceptance remain pending.

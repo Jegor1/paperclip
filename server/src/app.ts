@@ -228,6 +228,7 @@ import { authRoutes } from "./routes/auth.js";
 import { isPasswordAuthDisabled, passwordAuthGuard } from "./auth/password-auth-policy.js";
 import { assetRoutes } from "./routes/assets.js";
 import { accessRoutes } from "./routes/access.js";
+import { agentProxyApprovalRoutes } from "./routes/agent-proxy-approvals.js";
 import { pluginRoutes } from "./routes/plugins.js";
 import {
   mcpGatewayProtocolRoutes,
@@ -1249,6 +1250,7 @@ export async function createApp(
           .enableOpenAiDot === true,
     }),
   );
+  apiDispatch.use(agentProxyApprovalRoutes(db));
   apiDispatch.use(
     accessRoutes(db, {
       deploymentMode: opts.deploymentMode,
