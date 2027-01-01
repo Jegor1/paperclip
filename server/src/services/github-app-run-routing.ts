@@ -11,6 +11,7 @@ export type GitHubAppRunSource = {
   readonly projectId: string;
   readonly workspaceId: string;
   readonly executionWorkspaceId: string | null;
+  readonly sourceIssueId: string | null;
   readonly bindingRevision: number;
   readonly requestedWorkspaceId: string | null;
   readonly selectionFingerprint: string;
@@ -112,6 +113,7 @@ export function selectConfiguredRunSource(
   }, agentName);
   return Object.freeze({ projectId: source.projectId, workspaceId: source.id,
     executionWorkspaceId: boundId,
+    sourceIssueId: executionWorkspace?.sourceIssueId ?? null,
     bindingRevision: issue.workspaceBindingRevision ?? 0,
     requestedWorkspaceId: issue.projectWorkspaceId,
     selectionFingerprint: JSON.stringify(issue.workspaceSelection),
@@ -144,6 +146,7 @@ export function assertConfiguredRunSourceUnchanged(
       (executionWorkspace && (executionWorkspace.id !== selected.executionWorkspaceId ||
         executionWorkspace.status !== "active" ||
         executionWorkspace.projectId !== selected.projectId ||
+        executionWorkspace.sourceIssueId !== selected.sourceIssueId ||
         !executionWorkspace.sourceIssueId || !executionWorkspace.originIssueVerified ||
         executionWorkspace.projectWorkspaceId !== selected.workspaceId ||
         executionWorkspace.repoUrl !== selected.repoUrl ||

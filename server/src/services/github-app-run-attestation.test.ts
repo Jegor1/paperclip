@@ -13,7 +13,7 @@ const route = Object.freeze({ repository: "Example/notetaker", app: "agenzia-qa"
   appId: 101, installationId: 201,
   permissions: Object.freeze({ contents: "read" as const }) });
 const selected = Object.freeze({ projectId: "project", workspaceId: "workspace",
-  executionWorkspaceId: null, bindingRevision: 1, requestedWorkspaceId: "workspace",
+  executionWorkspaceId: null, sourceIssueId: null, bindingRevision: 1, requestedWorkspaceId: "workspace",
   selectionFingerprint: "null", inventory: Object.freeze([]),
   repoUrl: "https://github.com/Example/notetaker.git", repoRef: null, route });
 const db = {} as Db;

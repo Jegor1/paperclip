@@ -32,6 +32,7 @@ test("DB preflight selects one immutable configured source and exact app", () =>
   const selected = selectConfiguredRunSource(snapshot(), manifest, "QA Fixture");
   assert.deepEqual(selected, { projectId: "project-fixture", workspaceId: "workspace-fixture",
     executionWorkspaceId: null, bindingRevision: 1, requestedWorkspaceId: "workspace-fixture",
+    sourceIssueId: null,
     selectionFingerprint: "null", inventory: [],
     repoUrl: source.repoUrl, repoRef: null,
     route: { repository: "Example/notetaker", app: "agenzia-qa", appId: 101,
@@ -73,6 +74,7 @@ test("active reused binding selects its verified origin, never the current prima
   const selected = selectConfiguredRunSource(reused, manifest, "QA Fixture");
   assert.equal(selected.workspaceId, "bound-old");
   assert.equal(selected.executionWorkspaceId, "bound-execution");
+  assert.equal(selected.sourceIssueId, "source-task");
   assert.doesNotThrow(() => assertConfiguredRunSourceUnchanged(selected, reused));
   assert.throws(() => selectConfiguredRunSource({ ...reused, workspaces: [old,
     { id: "current-primary", projectId: issue.projectId,
@@ -84,6 +86,8 @@ test("active reused binding selects its verified origin, never the current prima
     inventory: [{ repoUrl: "https://github.com/Example/paperclip" }] }));
   assert.throws(() => assertConfiguredRunSourceUnchanged(selected, { ...reused,
     executionWorkspace: { ...bound, repoUrl: "https://github.com/Example/paperclip" } }));
+  assert.throws(() => assertConfiguredRunSourceUnchanged(selected, { ...reused,
+    executionWorkspace: { ...bound, sourceIssueId: "another-source" } }));
   assert.throws(() => selectConfiguredRunSource({ ...reused,
     executionWorkspace: { ...bound, originIssueVerified: false } }, manifest, "QA Fixture"));
   assert.throws(() => selectConfiguredRunSource({ ...reused,
