@@ -10,7 +10,7 @@ const getSession = vi.hoisted(() => vi.fn());
 const getApproval = vi.hoisted(() => vi.fn());
 const postApproval = vi.hoisted(() => vi.fn());
 vi.mock("@/api/auth", () => ({ authApi: { getSession: () => getSession() } }));
-vi.mock("@/api/client", async original => ({ ...(await original()), api: {
+vi.mock("@/api/client", async importOriginal => ({ ...(await importOriginal<typeof import("@/api/client")>()), api: {
   get: (path: string) => getApproval(path), post: (path: string, body: unknown) => postApproval(path, body),
 } }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompany: null }) }));
@@ -26,7 +26,11 @@ describe("AgentProxyApprovalPage", () => {
     container = document.createElement("div"); document.body.appendChild(container);
     getSession.mockResolvedValue({ user: { id: "board-user" } });
     getApproval.mockResolvedValue(approval);
-    postApproval.mockResolvedValue({ ...approval, status: "approved", canApprove: false });
+    postApproval.mockImplementation(async () => {
+      const resolved = { ...approval, status: "approved", canApprove: false };
+      getApproval.mockResolvedValue(resolved);
+      return resolved;
+    });
   });
   afterEach(async () => { if (root) await act(async () => root!.unmount()); container.remove(); vi.clearAllMocks(); });
 
@@ -47,6 +51,8 @@ describe("AgentProxyApprovalPage", () => {
     expect(postApproval).not.toHaveBeenCalled();
     await act(async () => button!.click());
     expect(postApproval).toHaveBeenCalledWith(`/agent-proxy-approvals/${approval.id}/approve`, {});
+    await act(async () => { await Promise.resolve(); await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(container.textContent).toContain("Reopening this link does not apply the change again");
   });
 
   it("requires sign in and withholds the action on a stale target", async () => {

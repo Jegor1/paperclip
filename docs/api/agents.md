@@ -601,3 +601,11 @@ Authorization and error responses:
 - Agents cannot set relaxed `sourcePolicy` flags (`allowExternalSources`, `allowUnpinnedOptionalSources`, `allowLocalPathSources`) on `preview` or `install` (`403`).
 - When a company enables `requireBoardApprovalForNewAgents` and the install would create or update agents, `POST .../install` returns `403` (`code: "board_hire_approval_required"`).
 - Every catalog, external, or bundled package skill written by the install (including inline package skills imported alongside agents when `include.skills` is `false`) is evaluated against the company skill policy (`403`, `code: "skill_policy_denied"`).
+
+## Durable proxy approval
+
+`POST /api/agent-proxy-approvals` accepts `{ companyId, issueId, agentId, approverUserId? }` from the agent assigned to the task in its current run. If `approverUserId` is omitted, the company must have exactly one active human member. The response includes a stable `approvalPath` (`/agent-proxy-approvals/{id}`) and metadata only. Creating the request does not change the agent or create a CLI challenge.
+
+`GET /api/agent-proxy-approvals/{id}` returns status and `configurationUnchanged` to the creator agent or addressed Board member. It contains no adapter environment, secret or Board token. `POST /api/agent-proxy-approvals/{id}/revoke` revokes a pending request for either actor.
+
+`POST /api/agent-proxy-approvals/{id}/approve` requires the addressed member's existing Board browser session. It rechecks active company membership, target name and adapter type, action version and complete configuration revision in a transaction. It then sets only `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and `https_proxy` to the fixed local proxy address, preserving other entries and fields. A repeated click returns the approved status without another update; a revoked or stale request returns a conflict. Pending requests have no idle expiry. Agent keys and Board API keys cannot call the approval endpoint.

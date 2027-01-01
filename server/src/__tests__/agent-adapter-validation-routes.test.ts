@@ -254,6 +254,18 @@ describe("agent routes adapter validation", () => {
     expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
+  it("keeps agent-key plaintext environment writes forbidden outside Board approval", async () => {
+    const existing = await mockAgentService.getById();
+    const app = await createApp({ type: "agent", agentId: existing.id, companyId: existing.companyId,
+      userId: undefined, source: "agent_api_key", runId: "00000000-0000-4000-8000-000000000001" });
+    mockAccessService.decide.mockResolvedValue({ allowed: false, reason: "deny_missing_grant", explanation: "No configuration permission" });
+    const denied = await requestApp(app, base => request(base).patch(`/api/agents/${existing.id}`).send({
+      adapterConfig: { env: { HTTP_PROXY: "http://127.0.0.1:31337" } },
+    }));
+    expect(denied.status).toBe(403);
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
   it("routes narrow roster edits through authorization, config merging and audit history", async () => {
     const existing = { ...(await mockAgentService.getById()), adapterConfig: { model: "old", cwd: "/workspace" }, runtimeConfig: { heartbeat: { intervalSec: 900 } } };
     mockAgentService.getById.mockResolvedValue(existing);

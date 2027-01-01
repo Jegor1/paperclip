@@ -11,7 +11,7 @@ export function AgentProxyApprovalPage() {
   const queryClient = useQueryClient();
   const path = `/agent-proxy-approvals/${encodeURIComponent(id)}`;
   const session = useQuery({ queryKey: ["auth", "session"], queryFn: () => authApi.getSession(), retry: false });
-  const approval = useQuery({ queryKey: ["agent-proxy-approval", id], queryFn: () => api.get<AgentProxyApprovalStatus>(path), enabled: Boolean(id) && Boolean(session.data), retry: false });
+  const approval = useQuery({ queryKey: ["agent-proxy-approval", id], queryFn: () => api.get<AgentProxyApprovalStatus>(path), enabled: Boolean(id), retry: false });
   const approve = useMutation({
     mutationFn: () => api.post<AgentProxyApprovalStatus>(`${path}/approve`, {}),
     onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: ["agent-proxy-approval", id] }); },

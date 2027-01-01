@@ -53,14 +53,14 @@ export function agentProxyApprovalService(db: Db) {
   }
 
   async function assertApprover(row: Approval, userId: string, tx: Db = db, write = false) {
-    if (row.approverUserId !== userId) throw forbidden("This approval is addressed to another Board user");
     const member = await tx.select({ id: companyMemberships.id, membershipRole: companyMemberships.membershipRole }).from(companyMemberships).where(and(
       eq(companyMemberships.companyId, row.companyId),
       eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, userId),
       eq(companyMemberships.status, "active"),
     )).then(rows => rows[0] ?? null);
-    if (!member) throw forbidden("Active company membership required");
+    if (!member) throw notFound("Approval not found");
+    if (row.approverUserId !== userId) throw forbidden("This approval is addressed to another Board user");
     if (write && member.membershipRole === "viewer") throw forbidden("Viewer access is read-only");
   }
 
@@ -71,7 +71,7 @@ export function agentProxyApprovalService(db: Db) {
     return db.transaction(async transaction => {
       const tx = transaction as unknown as Db;
       const [issue, agent] = await Promise.all([
-        tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).then(rows => rows[0] ?? null),
+        tx.select({ assigneeAgentId: issues.assigneeAgentId, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).then(rows => rows[0] ?? null),
         tx.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))).then(rows => rows[0] ?? null),
       ]);
       if (!issue || !agent) throw notFound("Approval scope not found");
@@ -107,7 +107,7 @@ export function agentProxyApprovalService(db: Db) {
     const row = await find(id);
     if (!row) throw notFound("Approval not found");
     if (viewer.userId) await assertApprover(row, viewer.userId);
-    else if (viewer.agentId !== row.createdByAgentId || viewer.companyId !== row.companyId) throw forbidden("Approval access denied");
+    else if (viewer.agentId !== row.createdByAgentId || viewer.companyId !== row.companyId) throw notFound("Approval not found");
     return publicStatus(row, Boolean(await current(row)));
   }
 
@@ -141,7 +141,7 @@ export function agentProxyApprovalService(db: Db) {
       const row = await tx.select().from(agentProxyApprovals).where(eq(agentProxyApprovals.id, id)).for("update").then(rows => rows[0] ?? null);
       if (!row) throw notFound("Approval not found");
       if (actor.userId) await assertApprover(row, actor.userId, tx, true);
-      else if (actor.agentId !== row.createdByAgentId || actor.companyId !== row.companyId) throw forbidden("Approval access denied");
+      else if (actor.agentId !== row.createdByAgentId || actor.companyId !== row.companyId) throw notFound("Approval not found");
       if (row.status !== "pending") return publicStatus(row, Boolean(await current(row, tx)));
       const [resolved] = await tx.update(agentProxyApprovals).set({ status: "revoked", resolvedAt: new Date(), resolvedByUserId: actor.userId ?? null })
         .where(eq(agentProxyApprovals.id, id)).returning();

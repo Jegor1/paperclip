@@ -1,4 +1,4 @@
-import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import { createAgentProxyApprovalSchema, createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   submitLocalAiLoginCodeSchema,
   agentIdentityPolicySchema,
@@ -1735,6 +1735,7 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/logo",
   "POST /api/companies/{companyId}/onboarding-seed",
   "POST /api/cli-auth/challenges",
+  "POST /api/agent-proxy-approvals",
   "POST /api/board-api-keys",
   "POST /api/companies",
   "POST /api/companies/{companyId}/invites",
@@ -1832,6 +1833,8 @@ function resolveOperationAuthLevel(
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
+  if (key === "POST /api/agent-proxy-approvals") return "agent_run";
+  if (key === "POST /api/agent-proxy-approvals/{id}/approve") return "board";
   if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools" || key === "POST /api/companies/{companyId}/microsoft-teams/tasks/{issueId}/tools") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
@@ -1937,6 +1940,11 @@ function applyDocumentFixups(document: any): any {
               : authLevel === "authenticated"
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
+
+      if (path === "/api/agent-proxy-approvals/{id}/approve") {
+        operation.security = [{ [BOARD_SESSION_AUTH_SCHEME]: [] }];
+        operation["x-paperclip-authorization"] = { actor: "board", sessionBound: true };
+      }
 
       if (isVoiceSessionOperation(path)) {
         operation.security = [{[BOARD_SESSION_AUTH_SCHEME]: []}];
@@ -8486,6 +8494,43 @@ registry.registerPath({
     body: jsonBody(createOpenClawInvitePromptSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agent-proxy-approvals",
+  tags: ["agents"],
+  summary: "Create a durable Board approval for four fixed agent proxy keys",
+  description: "Current assigned agent run only. Does not change the target configuration or create a CLI challenge.",
+  request: { body: jsonBody(createAgentProxyApprovalSchema) },
+  responses: { 201: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agent-proxy-approvals/{id}",
+  tags: ["agents"],
+  summary: "Read approval status without environment values",
+  request: { params: z.object({ id: z.string().uuid() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agent-proxy-approvals/{id}/approve",
+  tags: ["agents"],
+  summary: "Apply fixed proxy keys using the addressed Board member's browser session",
+  request: { params: z.object({ id: z.string().uuid() }), body: jsonBody(z.object({}).strict()) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agent-proxy-approvals/{id}/revoke",
+  tags: ["agents"],
+  summary: "Revoke a pending proxy approval",
+  request: { params: z.object({ id: z.string().uuid() }), body: jsonBody(z.object({}).strict()) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({

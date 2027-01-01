@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { agentProxyApprovals, agents, authUsers, companies, companyMemberships, createDb, getEmbeddedPostgresTestSupport, issues, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { agentProxyApprovals, agents, authUsers, companies, companyMemberships, createDb, getEmbeddedPostgresTestSupport, heartbeatRuns, issues, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 import { agentProxyApprovalService, applyProxyEnvironment } from "./agent-proxy-approvals.js";
 
@@ -43,6 +43,23 @@ databaseSuite("persistent agent proxy approvals (real PostgreSQL fixture)", () =
       approverUserId: userId, createdByAgentId: agentId }).returning();
     return { companyId, agentId, userId, otherUserId, approval, service: agentProxyApprovalService(db) };
   }
+
+  it("creates a durable request from the current assigned run without mutating its target", async () => {
+    const f = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      scopeKind: "issue", issueId: f.approval.issueId, status: "running" }).returning();
+    await db.update(issues).set({ assigneeAgentId: f.agentId, checkoutRunId: run.id }).where(eq(issues.id, f.approval.issueId));
+    const before = await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0]);
+    const created = await f.service.create({ companyId: f.companyId, issueId: f.approval.issueId,
+      agentId: f.agentId, createdByAgentId: f.agentId, runId: run.id });
+    expect(created.status).toBe("pending");
+    expect(created.canApprove).toBe(true);
+    expect((await f.service.describe(created.id, { agentId: f.agentId, companyId: f.companyId })).status).toBe("pending");
+    expect(await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0])).toEqual(before);
+    expect(JSON.stringify(created)).not.toContain("NO_PROXY");
+    await expect(f.service.create({ companyId: f.companyId, issueId: f.approval.issueId,
+      agentId: f.agentId, createdByAgentId: f.agentId, runId: randomUUID() })).rejects.toThrow("Current assigned task run required");
+  });
 
   it("keeps the same link actionable after eleven minutes; applies once on an authorized click", async () => {
     const f = await fixture();
