@@ -87,7 +87,7 @@ describe.skipIf(!support.supported)("legacy missing-worktree finalization reconc
     await db.insert(projects).values({ id: projectId, companyId, name: "Test project", status: "in_progress" });
     await db.insert(projectWorkspaces).values({ id: projectWorkspaceId, companyId, projectId, name: "Repository", cwd: repoRoot });
     await db.insert(issues).values({ id: issueId, companyId, projectId, projectWorkspaceId,
-      title: "Completed work", status: "done", identifier: "TST-12639" });
+      title: "Completed work", status: "done", identifier: `TST-${issueId.replaceAll("-", "").slice(0, 12)}` });
     await db.insert(issueComments).values({ companyId, issueId, authorAgentId: agentId,
       authorType: "agent", body: "QA evidence remains attached to the completed task." });
     await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, projectId, projectWorkspaceId,
