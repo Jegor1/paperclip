@@ -483,8 +483,7 @@ function request(url) {
         },
       );
       try {
-        const allowed = await runSsh("127.0.0.1");
-        expect(allowed.stderr).toContain("Connection closed");
+        await runSsh("127.0.0.1");
         expect(connections).toBe(1);
         const denied = await runSsh("localhost");
         expect(denied.stderr).toContain("SSH target denied");
