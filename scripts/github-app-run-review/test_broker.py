@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import asdict
 from pathlib import Path
@@ -75,7 +76,17 @@ class BrokerFixture(unittest.TestCase):
                 'dev': broker.AttestedRun('dev', 'Example/paperclip', 'agenzia-dev',
                                           102, 202, {'contents':'write'}),
             }
-            brokers, agents, listeners = {}, {}, {}
+            brokers, agents, listeners, controllers, threads = {}, {}, {}, {}, {}
+            attestations = []
+            def serve_controller(connection, role):
+                with connection:
+                    connection.settimeout(8)
+                    for _ in range(3):
+                        query = json.loads(connection.recv(4096))
+                        channel = query.get('channel')
+                        attestations.append((role, channel))
+                        attested = routes.get(role) if channel == role else None
+                        connection.sendall(json.dumps(asdict(attested) if attested else None).encode())
             try:
                 for role, other in [('qa', 'dev'), ('dev', 'qa')]:
                     config, workspace = fixture(root, role, other)
@@ -87,10 +98,15 @@ class BrokerFixture(unittest.TestCase):
                     (workspace / 'probe.py').write_text(PROBE)
                     (workspace / 'other_abs').write_text(str(root / ('config-' + other) / 'broker.sock'))
                     source = (ROOT / 'broker_fixture.py').read_text()
+                    controller, broker_channel = socket.socketpair()
+                    controllers[role] = controller
+                    threads[role] = threading.Thread(target=serve_controller, args=(controller, role), daemon=True)
+                    threads[role].start()
                     brokers[role] = subprocess.Popen([
                         'sudo', '-n', '-u', 'nobody', sys.executable, '-c', source,
-                        role, json.dumps(asdict(routes[role])),
-                    ], stdin=listener, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        role,
+                    ], stdin=listener, stdout=broker_channel, stderr=subprocess.PIPE, text=True)
+                    broker_channel.close()
                     agents[role] = launcher.launch(launcher.RunRoute(role, routes[role].repository, routes[role].app),
                                                   workspace, config, ['/usr/bin/python3', '/workspace/probe.py'],
                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -98,6 +114,7 @@ class BrokerFixture(unittest.TestCase):
                     stdout, stderr = agents[role].communicate(timeout=12)
                     self.assertEqual(agents[role].returncode, 0, f'{role}: {stderr}')
                     result = json.loads(stdout)
+                    self.assertTrue(result['own']['ok'], f'{role}: {result}; attestations={attestations}')
                     self.assertEqual(result['own']['token'], 'fixture-token-' + role)
                     self.assertEqual(result['own']['brokerUid'], 65534)
                     self.assertFalse(result['other']['ok'])
@@ -107,12 +124,16 @@ class BrokerFixture(unittest.TestCase):
                 for role in routes:
                     _, stderr = brokers[role].communicate(timeout=12)
                     self.assertEqual(brokers[role].returncode, 0, f'{role} broker: {stderr}')
+                for thread in threads.values(): thread.join(timeout=3)
+                self.assertEqual(len(attestations), 6)
+                self.assertTrue(all(role == channel for role, channel in attestations))
             finally:
                 for process in [*agents.values(), *brokers.values()]:
                     if process.poll() is None:
                         process.kill()
                         process.communicate()
                 for listener in listeners.values(): listener.close()
+                for controller in controllers.values(): controller.close()
 
 
 if __name__ == '__main__':

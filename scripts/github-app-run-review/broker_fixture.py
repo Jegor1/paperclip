@@ -55,11 +55,25 @@ def answer(channel_id: str, raw: bytes,
         attested = authorize(channel_id, request, server_attest)
         return json.dumps({"ok": True, "token": issue_fake_token(attested),
                            "brokerUid": os.geteuid()}).encode()
-    except (RouteDenied, ValueError, TypeError, UnicodeError):
+    except (RouteDenied, ValueError, TypeError, UnicodeError, OSError):
         return b'{"ok":false,"reason":"route_denied"}'
 
 
-def serve_fd(channel_id: str, attestation: AttestedRun, fake_token: str,
+def attest_over_controller_socket(controller_fd: int, channel_id: str) -> AttestedRun | None:
+    """Ask the controller for the run bound to this broker channel."""
+    with socket.fromfd(controller_fd, socket.AF_UNIX, socket.SOCK_STREAM) as controller:
+        controller.settimeout(2)
+        controller.sendall(json.dumps({"channel": channel_id}).encode())
+        raw = controller.recv(4096)
+    data = json.loads(raw)
+    if not isinstance(data, dict) or set(data) != {
+        "run_id", "repository", "app", "app_id", "installation_id", "permissions", "active"
+    } or not isinstance(data["permissions"], dict):
+        return None
+    return AttestedRun(**data)
+
+
+def serve_fd(channel_id: str, controller_fd: int, fake_token: str,
              *, max_requests: int = 4) -> None:
     """Accept on a controller-created socket passed on fd 0 to a separate UID."""
     listener = socket.socket(fileno=0)
@@ -74,15 +88,14 @@ def serve_fd(channel_id: str, attestation: AttestedRun, fake_token: str,
             try:
                 raw = connection.recv(4097)
                 response = answer(channel_id, raw,
-                                  lambda requested: attestation if requested == channel_id else None,
+                                  lambda requested: attest_over_controller_socket(controller_fd, requested),
                                   lambda _: fake_token)
                 connection.sendall(response)
-            except OSError:
+            except (OSError, ValueError, TypeError):
                 pass
 
 
 if __name__ == "__main__":
     import sys
-    channel, payload = sys.argv[1:3]
-    data = json.loads(payload)
-    serve_fd(channel, AttestedRun(**data), "fixture-token-" + channel, max_requests=3)
+    channel = sys.argv[1]
+    serve_fd(channel, 1, "fixture-token-" + channel, max_requests=3)

@@ -21,7 +21,7 @@ parent process's environment was unchanged. No credential, GitHub service, or
 live launcher was accessed.
 
 `broker_fixture.py` takes the run's identity from the controller-bound socket,
-asks its server-attestation callback for the route, and checks repository, App,
+asks the controller fixture over a private inherited socket for the route, and checks repository, App,
 App ID, installation ID and permissions before issuing a fake token. A run ID
 or digest in agent input is refused. The socket test starts the brokers under
 UID 65534, outside the two UID 1001 sandboxes; each sandbox can contact only
@@ -34,7 +34,7 @@ cd /home/agenzia/polmone/AGE-14788-sandbox
 python3 -m unittest -q test_launcher.py test_sandbox.py test_broker.py
 ```
 
-Result: 7/7 tests passed in 0.669 seconds. `id -u` reported 1001;
+Result after controller-socket integration: 7/7 tests passed in 0.639 seconds. `id -u` reported 1001;
 `/proc/sys/kernel/unprivileged_userns_clone` reported 1.
 
 ## Boundary used in the fixture
@@ -63,8 +63,10 @@ fail closed if Bubblewrap/user namespaces or the required mounts cannot be
 established. Never bind the host home, host procfs, SSH socket, secrets directory,
 or sibling run mounts into an agent sandbox.
 
-The broker's server attestation is an injected fixture callback. It is not yet
-the Paperclip server's authenticated run lookup, and the fixture emits only
+The broker receives attestation over a private controller socket inherited at
+launch; the agent request cannot supply the attested identity. The controller
+is a test fixture, not yet the Paperclip server's authenticated run lookup,
+and the fixture emits only
 fake tokens. The wrapper is not yet wired to every Paperclip adapter launch.
 These are release blockers, even though the offline socket and UID checks pass.
 
