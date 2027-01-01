@@ -1,6 +1,6 @@
 # Durable Board approval for a fixed agent proxy change
 
-An assigned, run-bound agent creates a request with `POST /api/agent-proxy-approvals`, naming its company, current task and target agent. In a company with one active Board member, Paperclip addresses that member automatically. Otherwise the caller supplies `approverUserId` for one active member. Creation returns a stable `/agent-proxy-approvals/:id` browser link and applies no configuration change. No CLI challenge or Board API key is created.
+An assigned, run-bound agent creates a request with `POST /api/agent-proxy-approvals`, naming its company, current task and the agent named Archivio 3 in that company. In a company with one active writable Board member, Paperclip addresses that member automatically. Otherwise the caller supplies `approverUserId` for an active writable member. Creation returns a stable `/agent-proxy-approvals/:id` browser link and applies no configuration change. No CLI challenge or Board API key is created.
 
 The pending request stores the target's company, agent name, adapter type, action version and HMAC configuration revision. It has no idle expiry. The creator can inspect status through `GET /api/agent-proxy-approvals/:id` or revoke through `POST /api/agent-proxy-approvals/:id/revoke`. These responses include a configuration-unchanged boolean and no environment values or credentials.
 

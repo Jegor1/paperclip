@@ -7,6 +7,7 @@ import { logActivity } from "./activity-log.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 
 const ACTION_VERSION = 1;
+const TARGET_AGENT_NAME = "Archivio 3";
 const PROXY_URL = "http://127.0.0.1:31337";
 const PROXY_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] as const;
 
@@ -74,18 +75,19 @@ export function agentProxyApprovalService(db: Db) {
         tx.select({ assigneeAgentId: issues.assigneeAgentId, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId }).from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).then(rows => rows[0] ?? null),
         tx.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))).then(rows => rows[0] ?? null),
       ]);
-      if (!issue || !agent) throw notFound("Approval scope not found");
+      if (!issue || !agent || agent.name !== TARGET_AGENT_NAME) throw notFound("Approval scope not found");
       if (issue.assigneeAgentId !== input.createdByAgentId || (issue.checkoutRunId !== input.runId && issue.executionRunId !== input.runId)) {
         throw forbidden("Current assigned task run required");
       }
-      const activeMembers = await tx.select({ principalId: companyMemberships.principalId }).from(companyMemberships).where(and(
+      const activeMembers = await tx.select({ principalId: companyMemberships.principalId, membershipRole: companyMemberships.membershipRole }).from(companyMemberships).where(and(
         eq(companyMemberships.companyId, input.companyId),
         eq(companyMemberships.principalType, "user"),
         eq(companyMemberships.status, "active"),
         ...(input.approverUserId ? [eq(companyMemberships.principalId, input.approverUserId)] : []),
       )).limit(2);
-      const approverUserId = input.approverUserId ?? (activeMembers.length === 1 ? activeMembers[0].principalId : null);
-      if (!approverUserId || activeMembers.length !== 1) {
+      const writableMembers = activeMembers.filter(member => member.membershipRole !== "viewer");
+      const approverUserId = input.approverUserId ?? (writableMembers.length === 1 ? writableMembers[0].principalId : null);
+      if (!approverUserId || writableMembers.length !== 1) {
         throw unprocessable("Choose one active Board member for this approval");
       }
       const approver = await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, approverUserId)).then(rows => rows[0] ?? null);

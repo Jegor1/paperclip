@@ -17,6 +17,8 @@ vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompan
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const approval = { id: "00000000-0000-4000-8000-000000000001", agentName: "Archivio 3", actionVersion: 1,
+  companyId: "00000000-0000-4000-8000-000000000002", issueId: "00000000-0000-4000-8000-000000000003",
+  agentId: "00000000-0000-4000-8000-000000000004",
   status: "pending", configurationUnchanged: true, canApprove: true };
 
 describe("AgentProxyApprovalPage", () => {
@@ -48,6 +50,9 @@ describe("AgentProxyApprovalPage", () => {
     await mount();
     const button = Array.from(container.querySelectorAll("button")).find(node => node.textContent === "Approve");
     expect(button).toBeTruthy();
+    expect(container.textContent).toContain(approval.companyId);
+    expect(container.textContent).toContain(approval.issueId);
+    expect(container.textContent).toContain(approval.agentId);
     expect(postApproval).not.toHaveBeenCalled();
     await act(async () => button!.click());
     expect(postApproval).toHaveBeenCalledWith(`/agent-proxy-approvals/${approval.id}/approve`, {});
