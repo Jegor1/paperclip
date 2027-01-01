@@ -24,7 +24,9 @@ export function agentProxyApprovalRoutes(db: Db, publicBaseUrl?: () => string | 
   });
 
   router.post("/agent-proxy-approvals", validate(createAgentProxyApprovalSchema), async (req, res) => {
-    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId) throw forbidden("Assigned agent run required");
+    if (req.actor.type !== "agent" || req.actor.source !== "agent_jwt" || !req.actor.agentId || !req.actor.runId) {
+      throw forbidden("Active signed agent run required");
+    }
     assertCompanyAccess(req, req.body.companyId);
     const result = await service.create({ ...req.body, createdByAgentId: req.actor.agentId, runId: req.actor.runId });
     const approvalPath = `/agent-proxy-approvals/${result.id}`;
