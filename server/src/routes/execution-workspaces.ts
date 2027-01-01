@@ -76,6 +76,9 @@ import {
   workspaceLoginHandoffFailureStatus,
 } from "../services/workspace-login-handoff-issuer.js";
 import { conflict, unprocessable } from "../errors.js";
+import { z } from "zod";
+import { reconcileLegacyMissingWorktreeFinalization } from "../services/legacy-workspace-finalization-reconciliation.js";
+import { assertInstanceAdmin } from "./authz.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 
@@ -333,6 +336,27 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
     }
     res.json(await withoutGoogleOperationsForSupportSession(db, req.actor, workspace.companyId, visibleOperations));
+  });
+
+  router.post("/execution-workspaces/:id/reconcile-legacy-finalization", validate(z.object({
+    issueId: z.string().uuid(), runId: z.string().uuid(), failedOperationId: z.string().uuid(),
+  }).strict()), async (req, res) => {
+    assertInstanceAdmin(req);
+    const workspace = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Execution workspace not found");
+    if (!workspace) return;
+    assertCompanyAccess(req, workspace.companyId);
+    const result = await reconcileLegacyMissingWorktreeFinalization(db, {
+      companyId: workspace.companyId, workspaceId: workspace.id,
+      issueId: req.body.issueId, runId: req.body.runId,
+      failedOperationId: req.body.failedOperationId, actorId: getActorInfo(req).actorId,
+    });
+    try {
+      await heartbeat.reconcileResolvedDependencyWakes({ companyId: workspace.companyId,
+        blockerIssueId: req.body.issueId, runId: req.body.runId, source: "workspace.finalize" });
+    } catch (error) {
+      logger.warn({ err: error, workspaceId: workspace.id }, "legacy finalization reconciled; dependent wake deferred");
+    }
+    res.status(result.created ? 201 : 200).json({ operation: result.operation, created: result.created });
   });
 
   async function handleExecutionWorkspaceRuntimeCommand(req: Request, res: Response) {

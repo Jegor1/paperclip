@@ -7,7 +7,8 @@ export type WorkspaceOperationPhase =
   | "workspace_repair"
   | "workspace_teardown"
   | "worktree_cleanup"
-  | "workspace_finalize";
+  | "workspace_finalize"
+  | "workspace_finalize_reconciliation";
 
 export type WorkspaceOperationStatus = "running" | "succeeded" | "failed" | "skipped";
 

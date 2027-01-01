@@ -5479,6 +5479,59 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     });
   });
 
+  it("releases only the failed legacy finalize covered by a distinct verified reconciliation", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const runId = randomUUID();
+    const failedOperationId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId,
+      agentId: f.assigneeAgentId, issueId: f.blockerId, scopeKind: "issue",
+      runtimeMode: "legacy", status: "failed", finishedAt: new Date("2026-05-23T22:05:01Z") });
+    await db.insert(workspaceOperations).values({ id: failedOperationId,
+      companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, heartbeatRunId: runId,
+      phase: "workspace_finalize", status: "failed",
+      startedAt: new Date("2026-05-23T22:05:00Z"), finishedAt: new Date("2026-05-23T22:05:01Z") });
+
+    const readiness = () => svc.getDependencyReadiness(f.dependentId);
+    await expect(readiness()).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [f.blockerId],
+    });
+    expect(await svc.listWakeableBlockedDependents(f.blockerId)).toEqual([]);
+
+    await db.insert(workspaceOperations).values({ companyId: f.companyId,
+      executionWorkspaceId: f.executionWorkspaceId, issueId: f.blockerId,
+      heartbeatRunId: runId, phase: "workspace_finalize_reconciliation", status: "succeeded",
+      metadata: { schema: "paperclip.legacy-missing-worktree-finalization.v1", sourceOperationId: failedOperationId,
+        headSha: "a".repeat(40), treeSha: "b".repeat(40),
+        rescueRef: `refs/paperclip/rescue/${f.executionWorkspaceId}/${runId}` },
+      startedAt: new Date("2026-05-23T22:06:00Z"), finishedAt: new Date("2026-05-23T22:06:00Z") });
+
+    await expect(readiness()).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+    expect((await svc.listWakeableBlockedDependents(f.blockerId)).map(issue => issue.id))
+      .toEqual([f.dependentId]);
+    expect(await db.select().from(workspaceOperations).where(and(
+      eq(workspaceOperations.companyId, f.companyId),
+      eq(workspaceOperations.executionWorkspaceId, f.executionWorkspaceId),
+      eq(workspaceOperations.phase, "workspace_finalize"),
+      eq(workspaceOperations.status, "succeeded"),
+    ))).toHaveLength(0);
+    expect((await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, failedOperationId)))[0]?.status)
+      .toBe("failed");
+
+    await db.insert(workspaceOperations).values({ companyId: f.companyId,
+      executionWorkspaceId: f.executionWorkspaceId, issueId: f.blockerId,
+      heartbeatRunId: runId, phase: "worktree_prepare", status: "succeeded",
+      startedAt: new Date("2026-05-23T22:07:00Z"), finishedAt: new Date("2026-05-23T22:07:00Z") });
+    await expect(readiness()).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [f.blockerId],
+    });
+  });
+
   it.each([
     ["covered", "succeeded", true],
     ["foreign-run", "succeeded", false],

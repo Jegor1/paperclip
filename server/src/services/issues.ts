@@ -2823,10 +2823,11 @@ function pendingFinalizeBlockerCondition(companyId: string, issueId: SQL, worksp
   return sql`${workspaceId} is not null and exists (
     select 1 from (values (1)) seed(value)
     left join lateral (
-      select phase, status, started_at, created_at, finished_at, heartbeat_run_id from workspace_operations blocker_operation
+      select id, phase, status, started_at, created_at, finished_at, heartbeat_run_id from workspace_operations blocker_operation
       where blocker_operation.company_id = ${companyId}::uuid
         and blocker_operation.execution_workspace_id = ${workspaceId}
         and blocker_operation.issue_id = ${issueId}
+        and blocker_operation.phase <> 'workspace_finalize_reconciliation'
       order by blocker_operation.started_at desc, blocker_operation.created_at desc, blocker_operation.id desc limit 1
     ) latest_blocker_operation on true
     where coalesce(latest_blocker_operation.started_at, blocker_workspace_facts.started_at) is not null
@@ -2880,6 +2881,23 @@ function pendingFinalizeBlockerCondition(companyId: string, issueId: SQL, worksp
             and settled_run_finalize.phase = 'workspace_finalize' and settled_run_finalize.status = 'succeeded'
             and (settled_run_finalize.execution_workspace_id is null
               or settled_run_finalize.execution_workspace_id = ${workspaceId})
+        )
+      )
+      and not (
+        latest_blocker_operation.phase = 'workspace_finalize'
+        and latest_blocker_operation.status = 'failed'
+        and exists (
+          select 1 from workspace_operations reconciliation
+          where reconciliation.company_id = ${companyId}::uuid
+            and reconciliation.execution_workspace_id = ${workspaceId}
+            and reconciliation.issue_id = ${issueId}
+            and reconciliation.heartbeat_run_id = latest_blocker_operation.heartbeat_run_id
+            and reconciliation.phase = 'workspace_finalize_reconciliation'
+            and reconciliation.status = 'succeeded'
+            and reconciliation.finished_at is not null
+            and reconciliation.metadata->>'schema' = 'paperclip.legacy-missing-worktree-finalization.v1'
+            and reconciliation.metadata->>'sourceOperationId' = latest_blocker_operation.id::text
+            and reconciliation.started_at >= latest_blocker_operation.finished_at
         )
       )
   )`;
