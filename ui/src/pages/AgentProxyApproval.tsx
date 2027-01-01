@@ -38,7 +38,7 @@ export function AgentProxyApprovalPage() {
   return <div className="mx-auto max-w-xl py-10"><Card className="block p-6">
     <h1 className="text-xl font-semibold">Approve agent proxy configuration</h1>
     <p className="mt-2 text-sm text-muted-foreground">Agent: {request.agentName}. This action sets HTTP_PROXY, HTTPS_PROXY, http_proxy and https_proxy in its adapter environment. Other configuration is preserved.</p>
-    <p className="mt-2 text-sm text-muted-foreground">Company: {request.companyId}. Task: {request.issueId}. Agent ID: {request.agentId}.</p>
+    <p className="mt-2 text-sm text-muted-foreground">Company: {request.companyId}. Task: {request.issueId}. Agent ID: {request.agentId}. Action version: {request.actionVersion}.</p>
     {request.status === "approved" ? <p className="mt-4 text-sm">Approved. Reopening this link does not apply the change again.</p>
       : request.status === "revoked" ? <p className="mt-4 text-sm">This request was revoked.</p>
       : !request.configurationUnchanged ? <p className="mt-4 text-sm text-destructive">The agent configuration changed. Request a new approval.</p>
