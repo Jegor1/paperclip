@@ -43,6 +43,14 @@ it("passes the run's GitHub broker capability so the gh and git launchers can fe
   expect(JSON.stringify(names)).not.toContain("capability");
 });
 
+it.each([false, true])("keeps certificate-trust names allowed before sandbox values exist (identity %s)", (identity) => {
+  const names = codexShellEnvironmentKeys({}, {}, identity);
+  expect(names).toEqual(expect.arrayContaining([
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "DENO_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+  ]));
+  expect(names).not.toContain("OPENAI_API_KEY");
+});
+
 it("admits only the sandbox proxy variables when the local allowlist is active", () => {
   const environment = { HTTPS_PROXY: "https://untrusted-host-proxy", ALL_PROXY: "socks5://host-proxy" };
   const normal = codexShellEnvironmentKeys(environment, {}, false);

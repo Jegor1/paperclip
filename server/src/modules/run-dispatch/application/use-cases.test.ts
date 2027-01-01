@@ -12,6 +12,7 @@ function fakeReader(dueRuns: DueRetryRun[] = []): ScheduledRetryReader & { evalu
   const evaluateCalls: unknown[] = [];
   return {
     evaluateCalls,
+    async nextScheduledRetryAt() { return null; },
     async evaluateScheduledRetryGate(input) {
       evaluateCalls.push(input);
       return { allowed: true };
@@ -121,6 +122,34 @@ describe("createPromoteDueScheduledRetries", () => {
 
     expect(result.promoted).toBe(50);
     expect(result.runIds).toEqual(dueRuns.slice(0, 50).map(({ runId }) => runId));
+  });
+});
+
+describe("createPromoteDueScheduledRetries isolation", () => {
+  it("a throwing retry is deferred with backoff and does not block the next one", async () => {
+    const reader = fakeReader([
+      { runId: "bad", companyId: "company-1" },
+      { runId: "good", companyId: "company-1" },
+    ]);
+    const deferFailedRetry = vi.fn(async () => undefined);
+    const onError = vi.fn();
+    const writer = fakeWriter({
+      async promoteOrCancelDueRetry(input) {
+        if (input.runId === "bad") throw new Error("boom");
+        return { outcome: "promoted", postCommitEffects: [] };
+      },
+      deferFailedRetry,
+    });
+    const result = await createPromoteDueScheduledRetries({
+      reader,
+      promoteScheduledRetry: createPromoteScheduledRetry({ writer }),
+      writer,
+      onError,
+    })({ cutoff: null });
+
+    expect(result.runIds).toEqual(["good"]);
+    expect(deferFailedRetry).toHaveBeenCalledWith(expect.objectContaining({ runId: "bad", companyId: "company-1" }));
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ runId: "bad" }), expect.any(Error));
   });
 });
 

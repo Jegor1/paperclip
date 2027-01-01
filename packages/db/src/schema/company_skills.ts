@@ -70,6 +70,18 @@ export type CompanySkillVersionFileInventoryEntry = CompanySkillFileInventoryEnt
   executable?: boolean;
 };
 
+export const companySkillMutationReceipts = pgTable("company_skill_mutation_receipts", {
+  companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+  key: text("key").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  skillId: uuid("skill_id").notNull(),
+  versionId: uuid("version_id").notNull(),
+  response: jsonb("response").$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, table => ({
+  keyIdx: uniqueIndex("company_skill_mutation_receipts_key_idx").on(table.companyId, table.key),
+}));
+
 export type SkillPackageStorageReceipt = {
   durable?: boolean;
   format: "tar-gzip-v1";
@@ -84,6 +96,14 @@ export type SkillPackageStorageReceipt = {
   totalBytes: number;
 };
 
+export type SkillPackageUploadOwnerStamp = {
+  bootId: string;
+  pid: number;
+  processStartedAt: string | null;
+  host: string | null;
+  processSpace: string | null;
+};
+
 export type SkillPackageUpload = {
   token: string;
   legacy?: boolean;
@@ -91,6 +111,8 @@ export type SkillPackageUpload = {
   archiveKey: string;
   manifestKey: string;
   expiresAt: string;
+  claimedAt?: string;
+  ownerStamp?: SkillPackageUploadOwnerStamp;
 };
 
 /** Exact input to the v1 packager. File bodies never live in this recipe. */
@@ -151,6 +173,20 @@ export const companySkillVersions = pgTable(
     companySkillId: uuid("company_skill_id").notNull().references(() => companySkills.id, { onDelete: "cascade" }),
     repositorySnapshotId: uuid("repository_snapshot_id").references(() => companySkillRepositorySnapshots.id, { onDelete: "restrict" }),
     repositorySkillPath: text("repository_skill_path"),
+    // The portable entrypoint belongs to the version. The original tree stays shared.
+    repositoryWrapper: text("repository_wrapper"),
+    // Derived from the immutable version and its verified package manifest.
+    runtimeReceipt: jsonb("runtime_receipt").$type<{
+      version: 1;
+      packageId: string;
+      manifestSha256: string;
+      digest: string;
+      manifestDigest: string;
+      fileCount: number;
+      totalBytes: number;
+      archive: boolean;
+      policy?: string;
+    }>(),
     packageSnapshotId: uuid("package_snapshot_id").references(() => companySkillRepositorySnapshots.id, { onDelete: "restrict" }),
     packageFileMap: jsonb("package_file_map").$type<SkillPackageFileMapping[]>(),
     migrationAt: timestamp("migration_at", { withTimezone: true }).defaultNow(),

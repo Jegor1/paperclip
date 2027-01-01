@@ -1,7 +1,8 @@
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
-import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
+import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-process-start-events.js";
+import { noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 
 /** Admission denied by an existing hold is not a provider attempt. Require the
@@ -18,17 +19,45 @@ function preDispatchExecutionWaitPredicate() {
     AND (${heartbeatRuns.issueId} IS NULL OR ${heartbeatRuns.issueId}
       = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)})
     AND ${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'recoveryActionId'`)} IS NOT NULL
-    AND ${heartbeatRuns.startedAt} IS NULL AND ${heartbeatRuns.runtimeModeResolvedAt} IS NULL
+    AND ${noRetainedExecutionPredicate()}, false)`;
+}
+
+export async function isPreDispatchExecutionWaitVerified(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "errorCode" | "runtimeMode">): Promise<boolean> {
+  if (run.errorCode !== "execution_reconciliation_required" || run.runtimeMode !== "legacy") return false;
+  const [verified] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), preDispatchExecutionWaitPredicate(),
+  )).limit(1);
+  return Boolean(verified);
+}
+
+/** AGE-8749: the final dispatch gate (disposition repair) or the dependency
+ * retry gate cancelled this run before any adapter or provider was entered.
+ * Require the gate's own error code plus the absence of every execution trace:
+ * process, output, session, unsettled resource, coordinator and provider event. */
+function preDispatchCancellationPredicate() {
+  return sql`coalesce(
+    ${heartbeatRuns.runtimeMode} = 'legacy' AND ${heartbeatRuns.status} = 'cancelled'
+    AND ${heartbeatRuns.finishedAt} IS NOT NULL
+    AND ((${heartbeatRuns.errorCode} = 'legacy_disposition_repair_suppressed'
+        AND ${heartbeatRuns.error} LIKE 'Disposition repair suppressed:%')
+      OR (${heartbeatRuns.errorCode} = 'issue_dependencies_blocked'
+        AND ${heartbeatRuns.startedAt} IS NULL AND ${heartbeatRuns.runtimeModeResolvedAt} IS NULL
+        AND ${heartbeatRuns.executionStage} IS NULL))
+    AND ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)} IS NOT NULL
+    AND (${heartbeatRuns.issueId} IS NULL OR ${heartbeatRuns.issueId}
+      = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)})
     AND ${heartbeatRuns.processPid} IS NULL AND ${heartbeatRuns.processGroupId} IS NULL
     AND ${heartbeatRuns.processStartedAt} IS NULL AND ${heartbeatRuns.nativeIssueId} IS NULL
     AND ${heartbeatRuns.nativeSessionId} IS NULL AND ${heartbeatRuns.sessionIdAfter} IS NULL
-    AND ${heartbeatRuns.controllerBootId} IS NULL AND ${heartbeatRuns.controllerLeaseExpiresAt} IS NULL
-    AND ${heartbeatRuns.executionStage} IS NULL
-    AND coalesce(${heartbeatRuns.resultJson}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
+    AND ${heartbeatRuns.lastOutputSeq} = 0
+    AND coalesce(${heartbeatRuns.resultJson}->>'workspaceRestoreFailure', '') = ''
     AND coalesce(${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema', '') <> ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
     AND NOT EXISTS (SELECT 1 FROM ${environmentLeases}
       WHERE ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
-        AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id})
+        AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
+        AND (${environmentLeases.releasedAt} IS NULL OR ${environmentLeases.status} IN ('active', 'pending_cleanup')
+          OR ${environmentLeases.cleanupStatus} = 'failed'
+          OR COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'false'))
     AND NOT EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
       WHERE ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId}
         AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id})
@@ -41,10 +70,11 @@ function preDispatchExecutionWaitPredicate() {
            'provider.event', 'provider.rpc_result', 'tool.execution.started'))), false)`;
 }
 
-export async function isPreDispatchExecutionWaitVerified(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
-  if (run.errorCode !== "execution_reconciliation_required" || run.runtimeMode !== "legacy") return false;
+export async function isPreDispatchCancellationVerified(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" ||
+      !["legacy_disposition_repair_suppressed", "issue_dependencies_blocked"].includes(run.errorCode ?? "")) return false;
   const [verified] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), preDispatchExecutionWaitPredicate(),
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), preDispatchCancellationPredicate(),
   )).limit(1);
   return Boolean(verified);
 }
@@ -59,5 +89,5 @@ export function preDispatchExecutionWaitRecoveryActionPredicate() {
       WHERE ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
         AND ${heartbeatRuns.id} = ${canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)}
         AND ${issueRecoveryActions.sourceIssueId} = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)}
-        AND ${preDispatchExecutionWaitPredicate()}))`;
+        AND (${preDispatchExecutionWaitPredicate()} OR ${preDispatchCancellationPredicate()})))`;
 }

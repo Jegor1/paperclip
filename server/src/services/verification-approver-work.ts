@@ -271,5 +271,20 @@ export function verificationApproverWork(db: Db, deps: ApproverWorkDeps) {
     return work.id;
   }
 
-  return { ensure, retryPending, closeWork, findWork };
+  /**
+   * Dopo una riassegnazione (AGE-12128): il task dell'approvatore, se esiste ancora aperto, passa al nuovo approvatore
+   * e `ensure` lo sveglia (il risveglio è stato azzerato nella richiesta).
+   */
+  async function reassignWork(approvalId: string, requestedBy?: { actorType: "user" | "agent" | "system"; actorId: string | null }) {
+    const row = await db.select().from(approvals).where(eq(approvals.id, approvalId)).then((rows) => rows[0] ?? null);
+    const approver = (row?.payload as unknown as VerificationChangePayload | undefined)?.approvatoreIndicato;
+    if (!row || !approver) return null;
+    const work = await findWork(row.companyId, approvalId);
+    if (work && work.status !== "done" && work.status !== "cancelled") {
+      await db.update(issues).set({ assigneeAgentId: approver.agentId, assigneeUserId: null, updatedAt: new Date() }).where(eq(issues.id, work.id));
+    }
+    return ensure(approvalId, requestedBy);
+  }
+
+  return { ensure, retryPending, closeWork, findWork, reassignWork };
 }

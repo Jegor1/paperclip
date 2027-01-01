@@ -1,7 +1,9 @@
 import type { ProviderQuotaResult } from "@paperclipai/shared";
 import { formatDateTime } from "../lib/utils";
 import { QuotaBar } from "./QuotaBar";
-import { quotaUnavailableMessage } from "../lib/quota-refresh";
+import { quotaErrorMessage, quotaUnavailableMessage } from "../lib/quota-refresh";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 export function AccountQuotaPanels({
   accounts,
@@ -17,14 +19,14 @@ export function AccountQuotaPanels({
           className="space-y-2"
           key={account.accountKey ?? account.provider}
         >
-          <p className="text-sm font-medium">
+          <p className={cn("text-sm font-medium", ANALYTICS_MASK_CLASS)}>
             {account.accountLabel ?? "Subscription account"}
           </p>
           {(failed || !account.ok) && (
             <p className="text-sm text-muted-foreground">
-              {account.errorFamily === "credentials_unavailable"
-                ? "Connect or reconnect a subscription in AI connections to view its quota."
-                : quotaUnavailableMessage(account.windows.length > 0)}
+              {failed && account.ok
+                ? quotaUnavailableMessage(account.windows.length > 0)
+                : quotaErrorMessage(account.errorFamily, account.provider, account.windows.length > 0)}
             </p>
           )}
           {account.windows.map((window, index) => window.usedPercent == null ? (

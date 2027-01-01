@@ -13,6 +13,9 @@
 // This file only branches on that facts object; it never queries a
 // database, reads the clock, or reads the wake context payload directly.
 
+/** The error a saved wake records when a completed run already received all of its messages. */
+export const QUEUED_MESSAGES_DELIVERED_REASON = "Queued messages were already delivered to a completed run";
+
 export type WakeAdmissionFacts = {
   /** True when the active execution run's agent and this wake's own agent share an execution-agent-name key. */
   isSameExecutionAgent: boolean;
@@ -213,6 +216,8 @@ export type ReleaseRecoveryReviewParticipantFacts = {
   applies: boolean;
   /** True when the finishing run was itself a review-participant-recovery retry. */
   isExecutionReviewParticipantRecoveryRun: boolean;
+  /** A pending interaction on the issue will wake the assignee once answered, so the review is waiting rather than stalled. */
+  hasPendingWakeInteraction?: boolean;
 };
 
 export type ReleaseRecoveryImmediateFacts = {
@@ -225,6 +230,7 @@ export type ReleaseRecoveryImmediateFacts = {
   isConfigurationIncompleteFailedRun: boolean;
   /** didAutomaticRecoveryFail(run, expectedRetryReason) for the issue's own status branch. */
   automaticRecoveryAlreadyFailed: boolean;
+  automaticRecoveryRetryableBeforeProviderWork?: boolean;
   /** Exact admitted-chat lineage or a non-retryable failure forbids generic continuation. */
   sourceRequiresExplicitRecovery?: boolean;
 };
@@ -248,7 +254,7 @@ export type ReleaseRecoveryDecision =
   | { kind: "blocked_recovery_in_place" }
   | { kind: "blocked"; notice: ReleaseRecoveryBlockedNoticeKind }
   | { kind: "queue_review_participant_recovery" }
-  | { kind: "queue_recovery" };
+  | { kind: "queue_recovery"; withBackoff?: true };
 
 export type ImmediateRecoveryContextLabels = {
   retryReason: "assignment_recovery" | "issue_continuation_needed";
@@ -384,7 +390,8 @@ export function decideReleaseRecovery(facts: ReleaseRecoveryFacts): ReleaseRecov
       facts.suppressImmediateRecovery ||
       shared.hasExistingExecutionPath ||
       shared.hasPersistedMonitor ||
-      shared.suppressedByPauseHold
+      shared.suppressedByPauseHold ||
+      reviewParticipant.hasPendingWakeInteraction === true
     ) {
       return { kind: "released" };
     }
@@ -410,13 +417,15 @@ export function decideReleaseRecovery(facts: ReleaseRecoveryFacts): ReleaseRecov
   if (shared.suppressedByPauseHold) return { kind: "released" };
   if (shared.isStrandedRecoveryOrigin) return { kind: "blocked_recovery_in_place" };
 
+  // AGE-11875: only a workspace/configuration failure, or an agent that cannot
+  // be invoked at all, may park the issue. A recovery that already failed once
+  // (or whose source asks for explicit recovery) keeps going with backoff; if it
+  // failed before any provider work, the stranded sweep owns its bounded budget.
   const shouldBlockImmediately =
-    immediate.sourceRequiresExplicitRecovery === true ||
     !shared.recoveryAgentInvokable ||
     !shared.recoveryAgentPresent ||
     immediate.isWorkspaceValidationFailedRun ||
-    immediate.isConfigurationIncompleteFailedRun ||
-    immediate.automaticRecoveryAlreadyFailed;
+    immediate.isConfigurationIncompleteFailedRun;
   if (shouldBlockImmediately) {
     const notice: ReleaseRecoveryBlockedNoticeKind = immediate.isWorkspaceValidationFailedRun
       ? "workspace_validation"
@@ -424,6 +433,13 @@ export function decideReleaseRecovery(facts: ReleaseRecoveryFacts): ReleaseRecov
         ? "configuration_incomplete"
         : "immediate_execution_path";
     return { kind: "blocked", notice };
+  }
+  if (immediate.automaticRecoveryAlreadyFailed && immediate.automaticRecoveryRetryableBeforeProviderWork === true) {
+    return { kind: "released" };
+  }
+
+  if (immediate.sourceRequiresExplicitRecovery === true || immediate.automaticRecoveryAlreadyFailed) {
+    return { kind: "queue_recovery", withBackoff: true };
   }
 
   return { kind: "queue_recovery" };

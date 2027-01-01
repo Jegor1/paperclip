@@ -1,8 +1,10 @@
 import express from "express";
 import request from "supertest";
+import { getTableName } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const AGENT_ACTOR_ID = "11111111-1111-4111-8111-111111111111";
+const DIRECTION_AGENT_ID = "55555555-5555-4555-8555-555555555555";
 const AGENT_RUN_ID = "44444444-4444-4444-8444-444444444444";
 const PAUSED_AGENT_ID = "22222222-2222-4222-8222-222222222222";
 const IDLE_AGENT_ID = "33333333-3333-4333-8333-333333333333";
@@ -17,12 +19,14 @@ const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
   findOpenAncestorCreatedByAgent: vi.fn(),
   update: vi.fn(),
+  assertCheckoutOwner: vi.fn(async () => ({ adoptedFromRunId: null })),
   create: vi.fn(),
   createChild: vi.fn(),
   addComment: vi.fn(),
   findMentionedAgents: vi.fn(async () => []),
   getRelationSummaries: vi.fn(async () => ({ blockedBy: [], blocks: [] })),
   listWakeableBlockedDependents: vi.fn(async () => []),
+  resumeReadyBlockedDependent: vi.fn(async () => true),
   getWakeableParentAfterChildCompletion: vi.fn(async () => null),
   getCurrentScheduledRetry: vi.fn(async () => null),
   getDependencyReadiness: vi.fn(async () => ({
@@ -31,16 +35,21 @@ const mockIssueService = vi.hoisted(() => ({
     unresolvedBlockerCount: 0,
   })),
 }));
+const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
 
 const mockHeartbeatService = vi.hoisted(() => ({
   wakeup: vi.fn(async () => undefined),
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async () => null),
   getActiveRunForAgent: vi.fn(async () => null),
+  getQueuedAssignmentRunForIssue: vi.fn(async () => null),
   cancelRun: vi.fn(async () => null),
 }));
 
 const mockObserveCrossIssueInfluence = vi.hoisted(() => vi.fn(async () => null));
+const mockAccessDecide = vi.hoisted(() => vi.fn(async (input: { action?: string }) => ({
+  allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed by test grant.",
+})));
 
 vi.mock("../services/cross-issue-influence-limit.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../services/cross-issue-influence-limit.js")>(),
@@ -53,12 +62,7 @@ vi.mock("../services/index.js", () => ({
   }),
   accessService: () => ({
     canUser: vi.fn(async () => true),
-    decide: vi.fn(async (input: { action?: string }) => ({
-      allowed: true,
-      action: input.action,
-      reason: "allow_explicit_grant",
-      explanation: "Allowed by test grant.",
-    })),
+    decide: mockAccessDecide,
     hasPermission: vi.fn(async () => true),
   }),
   agentService: () => ({
@@ -99,7 +103,7 @@ vi.mock("../services/index.js", () => ({
     })),
     listCompanyIds: vi.fn(async () => ["company-1"]),
   }),
-  issueApprovalService: () => ({}),
+  issueApprovalService: () => ({ listApprovalsForIssue: vi.fn(async () => []) }),
   issueReferenceService: () => ({
     deleteDocumentSource: async () => undefined,
     diffIssueReferenceSummary: () => ({
@@ -119,11 +123,12 @@ vi.mock("../services/index.js", () => ({
   }),
   issueService: () => mockIssueService,
   issueThreadInteractionService: () => ({
+    listForIssue: vi.fn(async () => []),
     expireRequestConfirmationsSupersededByComment: vi.fn(async () => []),
     expireStaleRequestConfirmationsForIssueDocument: vi.fn(async () => []),
     expireRequestConfirmationsSupersededByHistoricalComments: vi.fn(async () => []),
   }),
-  logActivity: vi.fn(async () => undefined),
+  logActivity: mockLogActivity,
   projectService: () => ({}),
   routineService: () => ({
     syncRunStatusForIssue: vi.fn(async () => undefined),
@@ -146,25 +151,38 @@ function boardActor(): Actor {
   };
 }
 
-function agentActor(): Actor {
+function agentActor(agentId = AGENT_ACTOR_ID): Actor {
   return {
     type: "agent",
-    agentId: AGENT_ACTOR_ID,
+    agentId,
     companyId: "company-1",
     source: "agent_key",
     runId: AGENT_RUN_ID,
   };
 }
 
-// Minimal chainable/thenable db stub: any query resolves to an empty row set.
-// Run containment is mocked because this suite targets assignee invokability.
 function stubDb(): any {
   const query: any = {};
   for (const method of ["select", "from", "where", "innerJoin", "leftJoin", "orderBy", "limit", "groupBy", "for"]) {
     query[method] = () => query;
   }
   query.then = (resolve: (rows: unknown[]) => unknown) => Promise.resolve(resolve([]));
-  return { select: () => query };
+  return { select: () => ({ from: (table: Parameters<typeof getTableName>[0]) => {
+    const name = getTableName(table);
+    if (name !== "issues" && name !== "agents") return query;
+    const rows = async () => name === "issues"
+      ? [await mockIssueService.getById()].filter(Boolean)
+      : Object.entries(agentStatusById).map(([id, status]) => ({ id, status, companyId: "company-1", permissions: null }));
+    const result = {
+      where: () => result,
+      orderBy: () => result,
+      limit: () => result,
+      for: () => result,
+      then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+        rows().then(resolve, reject),
+    };
+    return result;
+  } }) };
 }
 
 function createApp(actor: Actor) {
@@ -175,6 +193,7 @@ function createApp(actor: Actor) {
     next();
   });
   app.use("/api", issueRoutes(stubDb() as any, {} as any));
+  app.use((err: any, _req: any, _res: any, next: any) => { if (process.env.DBG_ERR) console.error('DBGERR', err?.stack ?? err); next(err); });
   app.use(errorHandler);
   return app;
 }
@@ -210,6 +229,7 @@ describe("issue assignee invokability guard", () => {
     mockIssueService.createChild.mockReset();
     mockIssueService.addComment.mockReset();
     mockHeartbeatService.wakeup.mockClear();
+    mockLogActivity.mockClear();
     mockObserveCrossIssueInfluence.mockClear();
     mockObserveCrossIssueInfluence.mockResolvedValue(null);
   });
@@ -255,7 +275,7 @@ describe("issue assignee invokability guard", () => {
       .patch(`/api/issues/${existing.id}`)
       .send({ assigneeAgentId: IDLE_AGENT_ID });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalled();
   });
 
@@ -269,13 +289,66 @@ describe("issue assignee invokability guard", () => {
       .patch(`/api/issues/${existing.id}`)
       .send({ assigneeAgentId: PAUSED_AGENT_ID });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalled();
+  });
+});
+
+describe("agent hand-off never depends on stopping its own run (AGE-11875 H1)", () => {
+  const issueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const runningRun = {
+    id: AGENT_RUN_ID, agentId: AGENT_ACTOR_ID, companyId: "company-1", status: "running",
+    contextSnapshot: { issueId },
+  };
+
+  beforeEach(() => {
+    mockIssueService.getById.mockReset();
+    mockIssueService.update.mockReset();
+    mockHeartbeatService.wakeup.mockClear();
+    mockHeartbeatService.cancelRun.mockReset();
+    mockHeartbeatService.getRun.mockReset();
+    mockHeartbeatService.getRun.mockResolvedValue(runningRun as any);
+    mockHeartbeatService.getActiveRunForAgent.mockReset();
+    mockHeartbeatService.getActiveRunForAgent.mockResolvedValue(runningRun as any);
+  });
+
+  it.each([
+    ["rejects", () => Promise.reject(new Error("adapter stop timed out"))],
+    ["hangs", () => new Promise(() => undefined)],
+  ])("saves the hand-off to the reviewer and wakes it when cancelRun %s", async (_name, impl) => {
+    const existing = makeIssue({ status: "in_progress", executionRunId: AGENT_RUN_ID, checkoutRunId: AGENT_RUN_ID });
+    const updated = makeIssue({ status: "todo", assigneeAgentId: IDLE_AGENT_ID, executionRunId: null });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockResolvedValue(updated);
+    mockHeartbeatService.cancelRun.mockImplementation(impl as any);
+
+    const res = await request(createApp(agentActor()))
+      .patch(`/api/issues/${existing.id}`)
+      .send({ status: "todo", assigneeAgentId: IDLE_AGENT_ID })
+      .timeout(5000);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      existing.id,
+      expect.objectContaining({ status: "todo", assigneeAgentId: IDLE_AGENT_ID }),
+    );
+    await vi.waitFor(() => {
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(IDLE_AGENT_ID, expect.anything());
+    });
+    // the old run is stopped only after the save, never awaited
+    await vi.waitFor(() => expect(mockHeartbeatService.cancelRun).toHaveBeenCalled());
+    expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0])
+      .toBeGreaterThan(mockIssueService.update.mock.invocationCallOrder[0]!);
   });
 });
 
 describe("agent delegation cycle guard", () => {
   beforeEach(() => {
+    mockAccessDecide.mockReset().mockImplementation(async (input: { action?: string }) => ({
+      allowed: input.action !== "tasks:break_delegation_cycle", action: input.action,
+      reason: input.action === "tasks:break_delegation_cycle" ? "deny_missing_grant" : "allow_explicit_grant",
+      explanation: input.action === "tasks:break_delegation_cycle" ? "Missing grant" : "Allowed",
+    }));
     mockIssueService.getById.mockReset();
     mockIssueService.findOpenAncestorCreatedByAgent.mockReset();
     mockIssueService.findOpenAncestorCreatedByAgent.mockResolvedValue(null);
@@ -307,6 +380,34 @@ describe("agent delegation cycle guard", () => {
     expect(res.body.details).toMatchObject({ code: "delegation_cycle" });
     expect(mockIssueService.createChild).not.toHaveBeenCalled();
     expect(mockIssueService.findOpenAncestorCreatedByAgent).toHaveBeenCalledWith(parent.id, IDLE_AGENT_ID);
+  });
+
+  it.each([["Sicurezza", AGENT_ACTOR_ID], ["Direzione", DIRECTION_AGENT_ID]])(
+    "allows an explicit scoped grant for %s to break the delegation cycle", async (_role, actorId) => {
+      const parent = makeIssue({ assigneeAgentId: actorId });
+      mockIssueService.getById.mockResolvedValue(parent);
+      mockIssueService.findOpenAncestorCreatedByAgent.mockResolvedValue({
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", identifier: "PAP-100", status: "in_progress",
+      });
+      mockIssueService.createChild.mockResolvedValue({
+        issue: makeIssue({ id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", parentId: parent.id, assigneeAgentId: IDLE_AGENT_ID }),
+        parentBlockerAdded: false,
+      });
+      mockAccessDecide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed",
+      }));
+
+      const res = await request(createApp(agentActor(actorId))).post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Authorized return", description: "Deliberate", assigneeAgentId: IDLE_AGENT_ID });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "tasks:break_delegation_cycle",
+        scope: expect.objectContaining({ issueId: parent.id, targetAgentId: IDLE_AGENT_ID }),
+      }));
+      expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        actorType: "agent", actorId, action: "issue.delegation_cycle_authority_checked",
+      }));
   });
 
   it("allows the same child when no open ancestor was created by the assignee", async () => {

@@ -1,4 +1,4 @@
-import { createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,13 +7,24 @@ import { notFound } from "../errors.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageProvider } from "../storage/types.js";
+import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
+import { createObjectRunLogStore } from "./object-run-log-store.js";
+import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 
-export type RunLogStoreType = "local_file";
+export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
+export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
+  return value === "local_file" || value === "s3_segments" || value === "s3_archive";
+}
 
 export interface RunLogHandle {
   store: RunLogStoreType;
   logRef: string;
   attemptId?: string;
+  initialBytes?: number;
+  initialSequence?: number;
+  initialSourceCursor?: number;
+  /** Exact immutable prefix has a durable source-coverage proof, not just a max cursor. */
+  initialSourcePrefixVerified?: boolean;
 }
 
 export interface RunLogReadOptions {
@@ -22,6 +33,7 @@ export interface RunLogReadOptions {
   /** Include the start of the first NDJSON record when reading a log tail. */
   alignStartToRecord?: boolean;
   signal?: AbortSignal;
+  priority?: ObjectJournalIOPriority;
 }
 
 export interface RunLogReadResult {
@@ -50,16 +62,30 @@ export interface RunLogBeginInput {
   // began this log, so no durable prefix can exist to restore. Omitted means
   // the run may be a retry or recovery and the durable mirror is checked.
   newRun?: boolean;
+
+  assertWriterAuthority?: () => Promise<void>;
+  previousStore?: RunLogStoreType;
+  signal?: AbortSignal;
 }
 
 export interface RunLogStore {
   begin(input: RunLogBeginInput): Promise<RunLogHandle>;
   append(
     handle: RunLogHandle,
-    event: { stream: "stdout" | "stderr" | "system"; chunk: string; ts: string; seq?: number },
+    event: { stream: "stdout" | "stderr" | "system"; chunk: string; ts: string; seq?: number; sourceCursor?: number;
+      /** Caller proved this is ordered canonical output or a non-native diagnostic. */
+      preservesSourceCoverage?: boolean },
   ): Promise<number>;
-  finalize(handle: RunLogHandle): Promise<RunLogFinalizeSummary>;
+  enqueue?(
+    handle: RunLogHandle,
+    event: Parameters<RunLogStore["append"]>[1],
+  ): Promise<{ committed: Promise<number> }>;
+  flush?(handle: RunLogHandle): Promise<void>;
+  /** Record the caller's complete ordered source-prefix proof without changing log bytes. */
+  recordVerifiedSourcePrefix?(handle: RunLogHandle, sourceCursor: number): Promise<void>;
+  finalize(handle: RunLogHandle, options?: { computeDigest?: boolean }): Promise<RunLogFinalizeSummary>;
   read(handle: RunLogHandle, opts?: RunLogReadOptions): Promise<RunLogReadResult>;
+  remove?(handle: RunLogHandle, signal?: AbortSignal): Promise<void>;
   // Optional so existing fakes/fixtures keep compiling: uploads every dirty
   // in-flight mirror immediately (graceful-shutdown path). No-op when the
   // in-flight mirror is not enabled.
@@ -260,6 +286,64 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     return { bytes: bytes.subarray(0, limitBytes), nextOffset };
   }
 
+  function isS3NotFoundError(err: unknown): boolean {
+    if (!err || typeof err !== "object") return false;
+    const e = err as {
+      name?: string;
+      code?: string;
+      Code?: string;
+      status?: number;
+      statusCode?: number;
+      $metadata?: { httpStatusCode?: number };
+    };
+    return (
+      e.name === "NoSuchKey" ||
+      e.name === "NotFound" ||
+      e.code === "NoSuchKey" ||
+      e.Code === "NoSuchKey" ||
+      e.status === 404 ||
+      e.statusCode === 404 ||
+      e.$metadata?.httpStatusCode === 404
+    );
+  }
+
+  function isS3InvalidRangeError(err: unknown): boolean {
+    if (!err || typeof err !== "object") return false;
+    const e = err as {
+      name?: string;
+      code?: string;
+      Code?: string;
+      status?: number;
+      statusCode?: number;
+      $metadata?: { httpStatusCode?: number };
+    };
+    return (
+      e.name === "InvalidRange" ||
+      e.name === "RangeNotSatisfiable" ||
+      e.code === "InvalidRange" ||
+      e.Code === "InvalidRange" ||
+      e.status === 416 ||
+      e.statusCode === 416 ||
+      e.$metadata?.httpStatusCode === 416
+    );
+  }
+
+  async function readS3EmptyFallback(
+    key: string,
+    start: number,
+    signal?: AbortSignal,
+  ): Promise<RunLogByteRange> {
+    const head = await s3!.provider.headObject({ objectKey: key, signal });
+    signal?.throwIfAborted();
+    if (!head.exists) throw notFound("Run log not found");
+    const total = head.contentLength ?? 0;
+    const clampedStart = Math.max(0, Math.min(start, total));
+    return {
+      bytes: Buffer.alloc(0),
+      nextOffset: clampedStart < total ? clampedStart : undefined,
+    };
+  }
+
   async function readS3Range(
     logRef: string,
     offset: number,
@@ -269,19 +353,31 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     signal?.throwIfAborted();
     if (!s3) throw notFound("Run log not found");
     const key = s3Key(logRef);
-    const head = await s3.provider.headObject({ objectKey: key, signal });
-    signal?.throwIfAborted();
-    if (!head.exists) throw notFound("Run log not found");
-    const total = head.contentLength ?? 0;
-    const start = Math.max(0, Math.min(offset, total));
-    // Unlike local file streams, S3 rejects a range that starts at or past
-    // EOF with 416 InvalidRange, so a caught-up reader (offset === total)
-    // must short-circuit to an empty read instead of clamping end up to
-    // start and requesting `bytes=total-total`.
-    const end = Math.min(start + limitBytes - 1, total - 1);
-    if (total === 0 || start > end) return { bytes: Buffer.alloc(0), nextOffset: start < total ? start : undefined };
+    const start = Math.max(0, offset);
+    if (limitBytes <= 0) {
+      return readS3EmptyFallback(key, start, signal);
+    }
 
-    const result = await s3.provider.getObject({ objectKey: key, range: { start, end }, signal });
+    // Request one extra byte (start..start+limitBytes inclusive) in a single
+    // S3 GET so receiving > limitBytes proves another page exists without a
+    // preceding HEAD round-trip. Only 416 (0-byte object or offset >= size)
+    // falls back to HEAD to preserve exact empty/EOF/404 semantics.
+    let result;
+    try {
+      result = await s3.provider.getObject({
+        objectKey: key,
+        range: { start, end: start + limitBytes },
+        signal,
+      });
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (isS3NotFoundError(err)) throw notFound("Run log not found");
+      if (isS3InvalidRangeError(err)) {
+        return readS3EmptyFallback(key, start, signal);
+      }
+      throw err;
+    }
+
     // Destroy a body that stalls after headers arrive, including a body
     // returned just after the caller cancelled the request.
     if (signal) addAbortSignal(signal, result.stream);
@@ -290,8 +386,9 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     signal?.throwIfAborted();
-    const nextOffset = end + 1 < total ? end + 1 : undefined;
-    return { bytes: Buffer.concat(chunks), nextOffset };
+    const bytes = Buffer.concat(chunks);
+    const nextOffset = bytes.length > limitBytes ? start + limitBytes : undefined;
+    return { bytes: bytes.subarray(0, limitBytes), nextOffset };
   }
 
   async function sha256File(filePath: string): Promise<string> {
@@ -316,28 +413,30 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       // Retries share a run ID. Never truncate their earlier evidence. On a
       // new pod, restore the durable prefix before opening another attempt.
       // A proven-new run has no prefix, so skip the remote round trip.
-      const exists = await fs.stat(absPath).then(() => true, (error) => {
-        if (error.code === "ENOENT") return false;
-        throw error;
-      });
-      if (!exists && s3 && input.newRun !== true) {
-        const key = s3Key(relPath);
-        const head = await s3.provider.headObject({ objectKey: key });
-        if (head.exists) {
-          const temporary = `${absPath}.${randomUUID()}.restore`;
-          try {
-            const object = await s3.provider.getObject({ objectKey: key });
-            await pipeline(object.stream, createWriteStream(temporary, { flags: "wx", mode: 0o600 }));
-            if (typeof head.contentLength === "number" && (await fs.stat(temporary)).size !== head.contentLength) {
-              throw new Error("Durable run log restore returned an incomplete prefix");
+      if (s3 && input.newRun !== true) {
+        const exists = await fs.stat(absPath).then(() => true, (error) => {
+          if (error.code === "ENOENT") return false;
+          throw error;
+        });
+        if (!exists) {
+          const key = s3Key(relPath);
+          const head = await s3.provider.headObject({ objectKey: key });
+          if (head.exists) {
+            const temporary = `${absPath}.${randomUUID()}.restore`;
+            try {
+              const object = await s3.provider.getObject({ objectKey: key });
+              await pipeline(object.stream, createWriteStream(temporary, { flags: "wx", mode: 0o600 }));
+              if (typeof head.contentLength === "number" && (await fs.stat(temporary)).size !== head.contentLength) {
+                throw new Error("Durable run log restore returned an incomplete prefix");
+              }
+              // Publish the complete prefix without replacing a file another
+              // attempt has already restored and started appending to.
+              await fs.link(temporary, absPath).catch((error: NodeJS.ErrnoException) => {
+                if (error.code !== "EEXIST") throw error;
+              });
+            } finally {
+              await fs.rm(temporary, { force: true });
             }
-            // Publish the complete prefix without replacing a file another
-            // attempt has already restored and started appending to.
-            await fs.link(temporary, absPath).catch((error: NodeJS.ErrnoException) => {
-              if (error.code !== "EEXIST") throw error;
-            });
-          } finally {
-            await fs.rm(temporary, { force: true });
           }
         }
       }
@@ -469,6 +568,14 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       };
     },
 
+    async remove(handle, signal) {
+      if (handle.store !== "local_file") throw new Error("Invalid local run log backend");
+      signal?.throwIfAborted();
+      await retireInflightMirror(handle.logRef);
+      await fs.rm(resolveWithin(basePath, handle.logRef), { force: true });
+      if (s3) await s3.provider.deleteObject({ objectKey: s3Key(handle.logRef), signal });
+    },
+
     async flushInflightMirrors() {
       if (!s3 || inflightMirrorMs <= 0) return;
       const flushEntry = async (logRef: string, entry: InflightMirrorEntry) => {
@@ -509,7 +616,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
 // NOT redirect the product's workspace/file storage (smaller blast radius).
 // Unset RUN_LOG_S3_BUCKET -> no mirror -> local-only (safe degrade). Creds come
 // from the standard AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY chain.
-function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
+export function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
   const bucket = process.env.RUN_LOG_S3_BUCKET?.trim();
   if (!bucket) return undefined;
   const provider = createS3StorageProvider({
@@ -533,12 +640,74 @@ function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
   };
 }
 
+export function runLogBaseRef(handle: RunLogHandle): string {
+  const base = handle.store === "local_file" ? handle.logRef.replace(/\.ndjson$/, "") : handle.logRef.replace(/\.archive$/, "");
+  if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(base)) throw new Error("Invalid run log reference");
+  return base;
+}
+
+export function composeRunLogStore(local: RunLogStore, external: RunLogStore | null): RunLogStore {
+  const writer = external ?? local;
+  function writable(handle: RunLogHandle) {
+    if (handle.store === "s3_archive") throw new Error("Historical run log archives are read-only");
+    if (handle.store === "local_file") return local;
+    if (!external) throw new Error("Object run log storage is not configured");
+    return external;
+  }
+  return {
+    begin: input => {
+      if (input.previousStore === "s3_archive") throw new Error("Historical run log archives are read-only");
+      if (input.previousStore === "local_file") return local.begin(input);
+      if (input.previousStore === "s3_segments") {
+        if (!external) throw new Error("Object run log storage is not configured");
+        return external.begin(input);
+      }
+      return writer.begin(input);
+    },
+    append: (handle, event) => writable(handle).append(handle, event),
+    enqueue: (handle, event) => {
+      const store = writable(handle);
+      return store.enqueue?.(handle, event) ?? Promise.resolve({ committed: store.append(handle, event) });
+    },
+    flush: async handle => { await writable(handle).flush?.(handle); },
+    finalize: (handle, options) => writable(handle).finalize(handle, options),
+    read: (handle, opts) => {
+      if (handle.store === "s3_segments" || handle.store === "s3_archive") {
+        if (!external) throw new Error("Object run log storage is not configured");
+        return external.read(handle, opts);
+      }
+      return local.read(handle, opts);
+    },
+    remove: async (handle, signal) => {
+      if (!local.remove) throw new Error("Run log removal is unavailable");
+      const base = runLogBaseRef(handle);
+      if (external?.remove) {
+        await external.remove({ store: "s3_segments", logRef: base }, signal);
+        await external.remove({ store: "s3_archive", logRef: `${base}.archive` }, signal);
+      } else if (handle.store !== "local_file") {
+        throw new Error("Object run log storage is not configured");
+      }
+      await local.remove({ store: "local_file", logRef: `${base}.ndjson` }, signal);
+    },
+    flushInflightMirrors: async () => { await Promise.all([local.flushInflightMirrors?.(), external?.flushInflightMirrors?.()]); },
+  };
+}
+
 let cachedStore: RunLogStore | null = null;
 
 export function getRunLogStore() {
   if (cachedStore) return cachedStore;
   const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
-  cachedStore = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
+  const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
+  const s3 = resolveRunEvidenceStorage();
+  const external = s3 ? createObjectRunLogStore({
+    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    assertWriterAuthority: async input => {
+      if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
+      await input.assertWriterAuthority();
+    },
+  }) : null;
+  cachedStore = composeRunLogStore(local, external);
   return cachedStore;
 }
 
@@ -548,4 +717,50 @@ export function getRunLogStore() {
 // created or in-flight mirroring is off.
 export async function flushInFlightRunLogMirrors(): Promise<void> {
   await cachedStore?.flushInflightMirrors?.();
+}
+
+
+export async function openLegacyRunLogForMigration(logRef: string, options: { requireCanonicalLocalFile?: boolean } = {}) {
+  const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
+  const base = options.requireCanonicalLocalFile ? await fs.realpath(basePath) : basePath;
+  const file = resolveWithin(base, logRef);
+  if (options.requireCanonicalLocalFile) {
+    if (await fs.realpath(file) !== file) throw new Error("native_log_archive_source_alias");
+    const descriptor = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stat = await descriptor.stat();
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error("native_log_archive_source_not_private");
+      return {
+        stream: descriptor.createReadStream({ highWaterMark: 4 * 1024 * 1024 }), bytes: stat.size, source: "local" as const,
+        async assertUnchanged() {
+          const current = await fs.lstat(file);
+          if (await fs.realpath(file) !== file || !current.isFile() || current.nlink !== 1
+            || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size
+            || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs)
+            throw new Error("legacy_log_source_changed");
+        },
+      };
+    } catch (error) { await descriptor.close(); throw error; }
+  }
+  try {
+    const stat = await fs.stat(file);
+    if (!stat.isFile()) throw new Error("Legacy run log is not a regular file");
+    return {
+      stream: createReadStream(file), bytes: stat.size, source: "local" as const,
+      async assertUnchanged() {
+        const current = await fs.stat(file);
+        if (current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size ||
+          current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) {
+          throw new Error("legacy_log_source_changed");
+        }
+      },
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const config = resolveRunLogS3();
+  if (!config) throw notFound("Legacy run log not found");
+  const key = `${config.keyPrefix?.replace(/\/+$/, "") || "run-logs"}/${logRef}`;
+  const object = await config.provider.getObject({ objectKey: key, signal: AbortSignal.timeout(30_000) });
+  return { stream: object.stream, bytes: object.contentLength, source: "mirror" as const };
 }

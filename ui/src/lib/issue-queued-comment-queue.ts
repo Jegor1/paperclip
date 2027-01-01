@@ -11,11 +11,25 @@ import type { RunForIssue } from "../api/activity";
 export function startingQueuedCommentIds(
   queue: IssueQueuedCommentQueue | null | undefined,
   runs: readonly RunForIssue[],
+  sentWhileIdle: ReadonlySet<string> = new Set(),
 ): ReadonlySet<string> {
+  // The user's Interrupt is delivering this queue. Every page load, not only
+  // the tab that clicked, shows its messages as sent.
+  if (queue?.queueId && isQueuedInterruptHandoff(queue)) {
+    return new Set(queue.entries.flatMap(entry =>
+      !entry.source && !entry.comment.authorAgentId && !entry.comment.deletedAt ? [entry.comment.id] : []));
+  }
   if (!queue?.queueId || queue.state !== "queued" || queue.targetRunId) return new Set();
   const owners = runs.filter(run => run.contextIssueId === queue.issueId &&
     run.wakeupRequestId === queue.queueId && run.status === "queued" &&
     !run.startedAt && !run.retryOfRunId);
+  if (owners.length === 0) {
+    if (sentWhileIdle.size === 0 || queue.executionWait || runs.some(run => run.contextIssueId === queue.issueId &&
+      (run.wakeupRequestId === queue.queueId ? run.status !== "running" || Boolean(run.retryOfRunId)
+        : run.status === "running"))) return new Set();
+    return new Set(queue.entries.flatMap(entry => !entry.source && !entry.comment.deletedAt &&
+      sentWhileIdle.has(entry.comment.id) ? [entry.comment.id] : []));
+  }
   if (owners.length !== 1 || runs.some(run => run.contextIssueId === queue.issueId &&
     run.runId !== owners[0]!.runId && run.status === "running")) return new Set();
   const run = owners[0]!;
@@ -26,6 +40,22 @@ export function startingQueuedCommentIds(
     !entry.source && !entry.comment.authorAgentId && !entry.comment.deletedAt &&
     inputs.has(entry.comment.id) && new Date(entry.comment.createdAt).getTime() <= createdAt
       ? [entry.comment.id] : []));
+}
+
+export function pendingSendEntryIds(
+  queue: IssueQueuedCommentQueue | null | undefined,
+  sending: readonly (Pick<IssueComment, "body" | "authorUserId" | "createdAt"> & { clientStatus?: string })[],
+): ReadonlySet<string> {
+  const matched = new Set<string>();
+  const entries = [...(queue?.entries ?? [])].reverse();
+  for (const comment of [...sending].reverse()) {
+    if (comment.clientStatus !== "pending") continue;
+    const entry = entries.find(entry => !entry.source && !entry.comment.deletedAt && !matched.has(entry.comment.id) &&
+      entry.comment.authorUserId === comment.authorUserId && entry.comment.body === comment.body &&
+      Math.abs(new Date(entry.comment.createdAt).getTime() - new Date(comment.createdAt).getTime()) <= 60_000);
+    if (entry) matched.add(entry.comment.id);
+  }
+  return matched;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -113,6 +143,9 @@ export function normalizeIssueQueuedCommentQueue(
     executionWait: typeof wait?.reason === "string" && typeof wait?.message === "string"
       ? { reason: wait.reason, message: wait.message }
       : null,
+    ...(Array.isArray(source?.firstTurnCommentIds) ? {
+      firstTurnCommentIds: source.firstTurnCommentIds.filter((id): id is string => typeof id === "string" && id.length > 0),
+    } : {}),
   };
 }
 
@@ -182,5 +215,14 @@ export function mergePendingIssueQueuedComments(params: {
         : "unsupported"),
     entries,
     executionWait: params.authoritativeQueue?.executionWait ?? null,
+    ...(params.authoritativeQueue?.firstTurnCommentIds ? { firstTurnCommentIds: params.authoritativeQueue.firstTurnCommentIds } : {}),
   };
+}
+
+/**
+ * The user's Interrupt is delivering this deferred queue while the turn it
+ * stopped settles. Its messages count as sent, not as waiting.
+ */
+export function isQueuedInterruptHandoff(queue: Pick<IssueQueuedCommentQueue, "state" | "executionWait"> | null | undefined) {
+  return queue?.state === "deferred" && queue.executionWait?.reason === "interrupt_handoff";
 }

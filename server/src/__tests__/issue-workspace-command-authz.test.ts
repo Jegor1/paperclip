@@ -12,6 +12,7 @@ const mockIssueService = vi.hoisted(() => ({
   getRelationSummaries: vi.fn(),
   getWakeableParentAfterChildCompletion: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
+  resumeReadyBlockedDependent: vi.fn(async () => true),
   update: vi.fn(),
 }));
 
@@ -40,6 +41,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   reportRunActivity: vi.fn(),
   getRun: vi.fn(),
   getActiveRunForAgent: vi.fn(),
+  getQueuedAssignmentRunForIssue: vi.fn(),
   cancelRun: vi.fn(),
 }));
 

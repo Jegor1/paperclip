@@ -1,9 +1,15 @@
 import type { ChatProvider } from "./chat-channels.js";
+import type { SuggestRoutinePayload, SuggestRoutineResult } from "../routine-suggestions.js";
+import type { RecommendRoutineTemplatePayload, RecommendRoutineTemplateResult } from "./routine-templates.js";
+import type { ProposeResponsibilityBarPayload, ProposeResponsibilityBarResult } from "../responsibility-bars.js";
+import type { ProposeAutomationPayload, ProposeAutomationResult } from "../responsibility-automation.js";
+import type { ProposeDashboardChangesPayload, ProposeDashboardChangesResult } from "../responsibility-dashboard.js";
 import type { TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "./task-workspace.js";
 import type { ExecutionProjection, ExecutionBlocker, TaskInterruptionPresentation } from "./execution-projection.js";
 import type {
   IssueCommentAuthorType,
   IssueCommentMetadataRowType,
+  MinichatContextKind,
   IssueCommentPresentationKind,
   IssueCommentPresentationTone,
   IssueCommentPresentationDensity,
@@ -20,11 +26,14 @@ import type {
   IssueHarnessKind,
   IssueOriginKind,
   IssuePriority,
+  IssueDisplayStatus,
   IssueReviewPolicy,
   IssueRecoveryActionKind,
   IssueRecoveryActionOutcome,
   IssueRecoveryActionOwnerType,
+  IssueBlockerStallRelation,
   IssueRecoveryActionStatus,
+  IssueScope,
   IssueWorkMode,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionCanonicalResolverPolicy,
@@ -36,10 +45,12 @@ import type {
   IssueThreadInteractionStatus,
   IssueStatus,
 } from "../constants.js";
+import type { ActivityEvent } from "./activity.js";
 import type { Goal } from "./goal.js";
 import type { Project, ProjectWorkspace } from "./project.js";
 import type { ExecutionWorkspace, IssueExecutionWorkspaceSettings } from "./workspace-runtime.js";
 import type { IssueWorkProduct } from "./work-product.js";
+import type { SchemaBlock } from "../headless/schemas.js";
 import type {
   LowTrustReviewPresetPolicy,
   SourceTrustMetadata,
@@ -49,13 +60,43 @@ import type {
 export type { IssueWorkMode };
 
 export type IssueVisibility = "open" | "private";
+export interface IssuePrivacyLowTrustAssignee {
+  id: string;
+  name: string;
+}
+export interface IssuePrivacyDescendantLowTrustAssignee {
+  issueId: string;
+  identifier: string | null;
+  agentId: string;
+  agentName: string;
+}
+export interface IssuePrivacyReferencedPrivateIssue {
+  id: string;
+  identifier: string | null;
+  title: string;
+}
+export interface IssuePrivacyLinkedRestrictedDatabase {
+  id: string;
+  path: string;
+  name: string;
+  hasLowTrustWriters: boolean;
+}
 /** Management hints for this task; never includes protected project/parent identity. */
 export interface IssuePrivacyConstraints {
   publicBlockedBy: "parent" | "project" | null;
   leavesPersonalProject: boolean;
+  assignedLowTrustAgent?: IssuePrivacyLowTrustAssignee | null;
+  descendantLowTrustAssignees?: IssuePrivacyDescendantLowTrustAssignee[];
+  /** Unique low-trust agent names across the entire private subtree that sharing would auto-unassign (omits unreadable task identities). */
+  shareDescendantLowTrustAgentNames?: string[];
+  privateSubtaskCount?: number;
+  referencedPrivateIssues?: IssuePrivacyReferencedPrivateIssue[];
+  linkedRestrictedDatabases?: IssuePrivacyLinkedRestrictedDatabase[];
 }
-export type IssueAccessGrantSubjectType = "user" | "agent";
-export type IssueAccessGrantSource = "explicit" | "assignment" | "project" | "owner";
+export const ISSUE_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type IssueAccessGrantSubjectType = (typeof ISSUE_ACCESS_SUBJECT_TYPES)[number];
+export const ISSUE_ACCESS_GRANT_SOURCES = ["explicit", "assignment", "project", "owner", "team"] as const;
+export type IssueAccessGrantSource = (typeof ISSUE_ACCESS_GRANT_SOURCES)[number];
 export type IssueAccessGrantAgentVisibility = "discoverable" | "private";
 
 export interface IssueAccessGrant {
@@ -125,6 +166,8 @@ export interface IssueLabel {
   id: string;
   companyId: string;
   name: string;
+  labelKey?: string | null;
+  labelValue?: string | null;
   color: string;
   createdAt: Date;
   updatedAt: Date;
@@ -142,8 +185,25 @@ export interface IssueCreationSource {
     title: string;
     status: string;
   };
-  run: { id: string; agentId: string };
+  /** The run that created the task, when one did and the viewer may see it. */
+  run: { id: string; agentId: string } | null;
   agent: { id: string; name: string } | null;
+}
+
+/**
+ * Why a create or move did not use the requested parent. `max_agent_depth`:
+ * agents may only build parent → child trees, so the task was placed as a
+ * sibling of the requested parent. `has_children`: an agent tried to move a task
+ * that has its own children under a parent; the move was skipped.
+ */
+export type IssueParentAdjustmentReason = "max_agent_depth" | "has_children";
+
+export interface IssueParentAdjustment {
+  reason: IssueParentAdjustmentReason;
+  /** Whether the parent change was applied, with `effectiveParent` in place of the request. */
+  applied: boolean;
+  requestedParent: { id: string; identifier: string | null } | null;
+  effectiveParent: { id: string; identifier: string | null } | null;
 }
 
 export interface IssueAssigneeAdapterOverrides {
@@ -178,6 +238,12 @@ export interface IssueDocument extends IssueDocumentSummary {
   body: string;
 }
 
+/** Unreadable or nonexistent tasks are omitted. A readable task without the key has document: null. */
+export interface IssueDocumentBatch {
+  key: string;
+  items: Array<{ issueId: string; document: IssueDocument | IssueDocumentSummary | null }>;
+}
+
 export interface DocumentRevision {
   id: string;
   companyId: string;
@@ -194,6 +260,12 @@ export interface DocumentRevision {
   /** Writer provenance; reading a revision does not grant access to the run. */
   createdByRunId?: string | null;
   createdAt: Date;
+}
+
+export interface ExactDocumentRevision extends DocumentRevision {
+  latestRevisionId: string | null;
+  latestRevisionNumber: number;
+  isLatest: boolean;
 }
 
 export interface LegacyPlanDocument {
@@ -270,6 +342,7 @@ export interface AcceptedPlanDecompositionSummary extends AcceptedPlanDecomposit
 }
 
 export interface IssueRelationIssueSummary {
+  displayStatus?: IssueDisplayStatus;
   id: string;
   identifier: string | null;
   title: string;
@@ -299,7 +372,13 @@ export interface IssueBlockerDiagnosticIssueSummary {
 
 export interface IssueBlockerDiagnosticNode extends IssueBlockerDiagnosticIssueSummary {
   isUnresolved: boolean;
+  /**
+   * The blocker no longer holds the dependent: `done` (finalized) or
+   * `cancelled`. A cancelled blocker is closed but its work was not completed;
+   * see `isCancelled` and the `cancelled_blocker_in_set` flag.
+   */
   isDependencyReady: boolean;
+  isCancelled: boolean;
   isPendingFinalize: boolean;
   flags: IssueBlockerDiagnosticFlag[];
 }
@@ -309,6 +388,8 @@ export interface IssueBlockerDiagnosticsReadiness {
   isDependencyReady: boolean;
   unresolvedBlockerCount: number;
   pendingFinalizeBlockerCount: number;
+  /** Closed-by-cancellation blockers: not holding the dependent, work not completed. */
+  cancelledBlockerCount: number;
 }
 
 export interface IssueBlockerDiagnosticsResponse {
@@ -457,6 +538,7 @@ export type IssueBlockerAttentionReason =
   | "active_child"
   | "active_dependency"
   | "stalled_review"
+  | "explicit_wait"
   | "attention_required"
   | null;
 
@@ -472,6 +554,8 @@ export interface IssueBlockerAttention {
   unresolvedBlockerCount: number;
   coveredBlockerCount: number;
   stalledBlockerCount: number;
+  /** Blockers waiting on a person, interaction, approval or open recovery, with no live run. */
+  waitingBlockerCount?: number;
   attentionBlockerCount: number;
   pendingFinalizeBlockerIssueIds?: string[];
   sampleBlockerIdentifier: string | null;
@@ -596,6 +680,23 @@ export type IssueUnblockOwner = { agentId: string } | { userId: string } | "boar
 export interface IssueUnblockDescriptor {
   owner: IssueUnblockOwner;
   action: string;
+}
+
+/** Wake context of `issue_blocker_stalled`: the stalled issue and the recovery action it waits on. */
+export interface IssueBlockerStalledWakeContext {
+  stalledIssueId: string;
+  stalledIssueIdentifier: string | null;
+  stalledIssueTitle: string;
+  stalledIssueStatus: string;
+  relation: IssueBlockerStallRelation;
+  recoveryAction: {
+    id: string;
+    kind: string;
+    cause: string;
+    status: string;
+    ownerType: string;
+    nextAction: string;
+  };
 }
 
 export interface IssueRecoveryAction {
@@ -784,6 +885,8 @@ export interface IssueReviewRequest {
 export interface IssueExecutionState {
   status: IssueExecutionStateStatus;
   currentStageId: string | null;
+  /** Unique token minted each time a stage enters pending (or changes active participant). */
+  currentStageAttemptId?: string | null;
   currentStageIndex: number | null;
   currentStageType: IssueExecutionStageType | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
@@ -850,12 +953,29 @@ export type IssueChanges = Record<string, IssueChangeReceiptEntry>;
 
 export type IssueSummary = Pick<
   Issue,
-  "id" | "companyId" | "title" | "identifier" | "status" | "updatedAt"
+  "id" | "companyId" | "title" | "identifier" | "status" | "displayStatus" | "updatedAt"
 > & {
   externalConversationState: "active" | "waiting" | null;
+  /** Present for blocked tasks so summary views resolve the same status glyph as detail views. */
+  blockerAttention?: IssueBlockerAttention;
+  /** Navigation-only projection. Counts include only readable direct children. */
+  parentId?: string | null;
+  /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
+  isParticipantForMe?: boolean;
+  /**
+   * Viewer participates, opened the task, or started the manual routine run
+   * that created it. Gates Recents without adding the task to Mine. Navigation only.
+   */
+  isRecentEligibleForMe?: boolean;
+  isArchivedForMe?: boolean;
+  isUnreadForMe?: boolean;
+  subtaskCount?: number;
+  unreadSubtaskCount?: number;
 };
 
 export interface Issue {
+  /** Read-only status for task presentation; never use it for execution admission. */
+  displayStatus?: IssueDisplayStatus;
   /** Collection projections omit task bodies and cannot seed the detail cache. */
   listProjection?: "index" | "rows";
   statusVersion?: number;
@@ -883,6 +1003,9 @@ export interface Issue {
   id: string;
   companyId: string;
   projectId: string | null;
+  channelId?: string | null;
+  /** Resolved from channels when channelId is present and accessible to the caller. */
+  channelPath?: string | null;
   projectWorkspaceId: string | null;
   goalId: string | null;
   parentId: string | null;
@@ -894,10 +1017,13 @@ export interface Issue {
   ancestors?: IssueAncestor[];
   /** Detail responses only: access-checked creation provenance, or null. */
   createdFrom?: IssueCreationSource | null;
+  /** Create/update responses only: present when the requested parent was not used as-is. */
+  parentAdjusted?: IssueParentAdjustment | null;
   title: string;
   description: string | null;
   descriptionTruncated?: boolean;
   status: IssueStatus;
+  scope?: IssueScope;
   workMode: IssueWorkMode;
   priority: IssuePriority;
   reviewPolicy: IssueReviewPolicy | null;
@@ -909,12 +1035,25 @@ export interface Issue {
   executionLockedAt: Date | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  createdByProfile?: string | null;
   responsibleUserId: string | null;
+  kvLabels?: Record<string, string>;
+  schemaBlocks?: SchemaBlock[];
+  resultSchemaRef?: string | null;
+  claimEpoch?: number;
+  claimHolderAgentId?: string | null;
+  claimHolderUserId?: string | null;
+  claimHolderProfile?: string | null;
+  claimLeasedAt?: Date | string | null;
+  claimLeaseExpiresAt?: Date | string | null;
+  claimAttemptCount?: number;
   issueNumber: number | null;
   identifier: string | null;
   originKind?: IssueOriginKind;
   originId?: string | null;
   originRunId?: string | null;
+  /** Audit-only: the task whose work created this one. Set by the server; not hierarchy. */
+  originIssueId?: string | null;
   originIdentityContextId?: string | null;
   continuationIdentityContextId?: string | null;
   originFingerprint?: string | null;
@@ -949,13 +1088,18 @@ export interface Issue {
   unblockDescriptor?: IssueUnblockDescriptor | null;
   blockedTransitionAt?: Date | null;
   blockedOwnerNotifiedAt?: Date | null;
+  stalledAt?: Date | null;
   activeRecoveryAction?: IssueRecoveryAction | null;
+  /** Children and blockers stalled on a recovery action that needs the board (issue detail only). */
+  stalledDependencies?: IssueBlockerStalledWakeContext[];
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   executionBlocker?: ExecutionBlocker | null;
   interruption?: TaskInterruptionPresentation | null;
   watchdog?: IssueWatchdogSummary | null;
   scheduledRetry?: IssueScheduledRetry | null;
   liveDescendantCount?: number;
+  /** Descendants whose run started; excludes runs still waiting for an agent slot. */
+  runningDescendantCount?: number;
   relatedWork?: IssueRelatedWorkSummary;
   referencedIssueIdentifiers?: string[];
   planDocument?: IssueDocument | null;
@@ -972,6 +1116,8 @@ export interface Issue {
   lastExternalCommentAt?: Date | null;
   lastActivityAt?: Date | null;
   isUnreadForMe?: boolean;
+  unreadMessageCount?: number;
+  isArchivedForMe?: boolean;
   archivedAt?: Date | null;
   archivedByActorType?: "user" | "agent" | null;
   archivedByAgentId?: string | null;
@@ -979,6 +1125,8 @@ export interface Issue {
   createdAt: Date;
   updatedAt: Date;
 }
+
+export type IssueInboxArchiveFilter = "include" | "archived";
 
 export type CompactIssue = Pick<
   Issue,
@@ -994,7 +1142,9 @@ export type CompactIssue = Pick<
   | "privacyRootIssueId"
   | "title"
   | "description"
+  | "displayStatus"
   | "status"
+  | "scope"
   | "workMode"
   | "priority"
   | "reviewPolicy"
@@ -1029,10 +1179,13 @@ export type CompactIssue = Pick<
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
   scheduledRetry?: IssueScheduledRetry | null;
   liveDescendantCount?: number;
+  /** Descendants whose run started; excludes runs still waiting for an agent slot. */
+  runningDescendantCount?: number;
   myLastTouchAt?: Date | null;
   lastExternalCommentAt?: Date | null;
   lastActivityAt?: Date | null;
   isUnreadForMe?: boolean;
+  isArchivedForMe?: boolean;
   archivedAt?: Date | null;
   archivedByActorType?: "user" | "agent" | null;
   archivedByAgentId?: string | null;
@@ -1067,6 +1220,8 @@ export interface IssueComment {
   /** Server-generated receipt provenance; not writable by comment callers. */
   origin?: "comment" | "fast_response";
   fastResponseRequestId?: string | null;
+  /** Server-derived source comment that triggered this fast-response receipt, if any. */
+  fastResponseSourceCommentId?: string | null;
   authorAgentId: string | null;
   authorUserId: string | null;
   /** Responsible user attribution. Legacy and plugin-provided comment values may omit it. */
@@ -1083,8 +1238,19 @@ export interface IssueComment {
   deletedByAgentId?: string | null;
   deletedByUserId?: string | null;
   deletedByRunId?: string | null;
+  undoneAt?: Date | null;
+  undoneRunId?: string | null;
+  actorProfile?: string | null;
+  kvLabels?: Record<string, string>;
+  schemaBlocks?: SchemaBlock[];
   sourceTrust?: SourceTrustMetadata | null;
   followUpRequested?: boolean;
+  /**
+   * Server-derived and read-only: the user's message asked the assignee's
+   * native command (Google Antigravity's `/swarm`), as recorded by the server
+   * when it accepted the request. Never taken from comment text or metadata.
+   */
+  nativeCommand?: "swarm";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1103,6 +1269,8 @@ export interface IssueQueuedCommentEntry {
     interactionId: string;
     interactionKind: string;
     requiresFreshSession?: boolean;
+    /** Readable one-line status, such as "Declined: Slack connection". */
+    summary?: string;
   };
   comment: IssueComment;
   position: number;
@@ -1128,6 +1296,13 @@ export interface IssueQueuedCommentQueue {
   entries: IssueQueuedCommentEntry[];
   /** Current admission condition for a saved user continuation. */
   executionWait?: { reason: string; message: string } | null;
+  /**
+   * Messages the target run's first provider turn takes: ones it already
+   * sealed into that turn, and ones it will take while it is still starting
+   * (for example while its sandbox boots). They are sent, not waiting for
+   * Steer or Interrupt. Omitted when there are none.
+   */
+  firstTurnCommentIds?: string[];
 }
 
 interface IssueCommentMetadataRowBase {
@@ -1185,10 +1360,36 @@ export interface IssueCommentMetadataSection {
   rows: IssueCommentMetadataRow[];
 }
 
+export interface MinichatContextParam {
+  label: string;
+  value: string;
+  mono?: boolean;
+}
+
+export interface MinichatPageContextPayload {
+  kind: MinichatContextKind;
+  kindLabel: string;
+  entityTitle: string;
+  entityId?: string;
+  pageUrl: string;
+  params: MinichatContextParam[];
+}
+
 export interface IssueCommentMetadata {
   version: 1;
+  onboardingWelcomeAgentId?: string;
+  /** Informational UI navigation context attached from Minichat; untrusted, never grants authority. */
+  pageContext?: MinichatPageContextPayload;
+  chatMessage?: {
+    sourceTaskId: string;
+    sourceTaskIdentifier: string;
+    sourceRunId: string;
+    contentHash: string;
+  };
   /** Producer-classified diagnostics; task interruption UI owns system repair. */
   recoveryResponsibility?: "system" | "user";
+  /** Generated file-preparation receipt; presentation only, never authorization. */
+  attachmentPreparation?: { attachmentId: string };
   /** Inbound channel attribution; never an authorization input. */
   sourceChannel?: ChatProvider;
   sourceRunId?: string | null;
@@ -1278,6 +1479,9 @@ export interface ConversationTaskHandoff {
   sourceRunId: string | null;
   /** When present, the accepted suggestion already renders this task card. */
   suggestionInteractionId: string | null;
+  /** The conversation reply that reported this task's latest completion, once the server
+   * settled that completion delivery; null while it is still owed. */
+  completionReportCommentId?: string | null;
 }
 
 export interface ConversationTaskHandoffPage {
@@ -1334,7 +1538,7 @@ export interface PaperclipQuestionSetQuestion {
   initialText?: string;
   options?: PaperclipQuestionSetOption[];
   customAnswer?: {
-    enabled: true;
+    enabled: boolean;
     label?: string;
     placeholder?: string;
   };
@@ -1375,6 +1579,8 @@ export interface AskUserQuestionsAnswer {
 }
 
 export interface AskUserQuestionsResult {
+  /** Public search evidence for the owner of an onboarding chat. */
+  workLookup?: { sources: string | null; name: string; domain: string };
   version: 1;
   outcome?: "skipped" | "withdrawn" | "issue_closed" | "addressee_deleted";
   reason?: string | null;
@@ -1445,7 +1651,8 @@ export interface RequestConfirmationToolActionPayload {
   previewMarkdown: string;
   argumentsSummaryJson: string;
   argumentsHash: string;
-  expiresAt: string;
+  /** Null for ordinary human reviews; explicit action deadlines still apply. */
+  expiresAt: string | null;
 }
 
 export interface RequestConfirmationSecretProposalPayload {
@@ -1507,6 +1714,12 @@ export type ConnectionIntentPhase = "requested" | "authorizing" | "needs_retry";
  * authorization URLs are returned solely from addressed board endpoints.
  */
 export interface ConnectionIntentPayload {
+  /** Controller-created repair for a queued turn awaiting agent verification. */
+  agentSetup?: true;
+  /** Server-owned lifecycle operation whose selected account this card repairs. */
+  agentSetupOperationId?: string;
+  /** Human-selected audience for this OAuth draft; applied only at completion. */
+  setupAccess?: { connectionId: string; access: "all_agents" | { agentIds: string[] } };
   /** Existing chat setup; the server derives the destination from these IDs. */
   savedSetup?: { endpointId: string; connectionId: string; action?: "enter_credentials" | "rotate_credentials" | "confirm_identity"; credentialRotation?: { previousId: string | null }; credentialEntry?: { previousGenerations: Record<string, string | null>; requireAll: boolean } };
   version: 1;
@@ -1544,6 +1757,7 @@ export interface ConnectionIntentResult {
 }
 
 export interface RequestConfirmationPayload {
+  projectGitAuthorization?: { version: 1; projectId: string };
   qualityReview?: QualityReviewBinding;
   version: 1;
   prompt: string;
@@ -1611,6 +1825,20 @@ export interface RequestItemVerdictsPayload {
   target?: RequestConfirmationTarget | null;
 }
 
+export interface RequestDecisionViewPayload {
+  version: 1;
+  prompt: string;
+  html: string;
+  data?: Record<string, unknown> | null;
+  media?: Record<string, string> | null;
+  submitLabel?: string | null;
+  cancelLabel?: string | null;
+  requireDraft?: boolean;
+  defaultHeight?: number | null;
+  supersedeOnUserComment?: boolean;
+  target?: RequestConfirmationTarget | null;
+}
+
 export interface RequestConfirmationResult {
   version: 1;
   outcome:
@@ -1622,7 +1850,9 @@ export interface RequestConfirmationResult {
     | "skipped"
     | "withdrawn"
     | "issue_closed"
-    | "addressee_deleted";
+    | "addressee_deleted"
+    // AGE-8349: a shared human request reached its deadline; never a yes.
+    | "deadline_expired";
   reason?: string | null;
   commentId?: string | null;
   supersededByInteractionId?: string | null;
@@ -1663,6 +1893,26 @@ export interface RequestItemVerdictsResult {
   complete: boolean;
   items: RequestItemVerdictsResultItem[];
   commentId?: string | null;
+  staleTarget?: RequestConfirmationTarget | null;
+}
+
+export interface RequestDecisionViewResult {
+  version: 1;
+  outcome:
+    | "submitted"
+    | "cancelled"
+    | "superseded_by_comment"
+    | "superseded_by_newer_request"
+    | "stale_target"
+    | "skipped"
+    | "withdrawn"
+    | "issue_closed"
+    | "addressee_deleted";
+  value?: unknown;
+  summary?: string | null;
+  reason?: string | null;
+  commentId?: string | null;
+  supersededByInteractionId?: string | null;
   staleTarget?: RequestConfirmationTarget | null;
 }
 
@@ -1732,10 +1982,51 @@ export interface RequestItemVerdictsInteraction extends IssueThreadInteractionBa
   result?: RequestItemVerdictsResult | null;
 }
 
+export interface RequestDecisionViewInteraction extends IssueThreadInteractionBase {
+  kind: "request_decision_view";
+  payload: RequestDecisionViewPayload;
+  result?: RequestDecisionViewResult | null;
+}
+
 export interface ConnectionIntentInteraction extends IssueThreadInteractionBase {
   kind: "connection_intent";
   payload: ConnectionIntentPayload;
   result?: ConnectionIntentResult | null;
+}
+
+/** Offer to repeat a finished task as a routine; see `routine-suggestions.ts`. */
+export interface SuggestRoutineInteraction extends IssueThreadInteractionBase {
+  kind: "suggest_routine";
+  payload: SuggestRoutinePayload;
+  result?: SuggestRoutineResult | null;
+}
+
+/** Offer recommending a ready-made routine template from the catalog; see `types/routine-templates.ts`. */
+export interface RecommendRoutineTemplateInteraction extends IssueThreadInteractionBase {
+  kind: "recommend_routine_template";
+  payload: RecommendRoutineTemplatePayload;
+  result?: RecommendRoutineTemplateResult | null;
+}
+
+/** A bar an agent proposes in a responsibility's bar conversation; see `responsibility-bars.ts`. */
+export interface ProposeResponsibilityBarInteraction extends IssueThreadInteractionBase {
+  kind: "propose_responsibility_bar";
+  payload: ProposeResponsibilityBarPayload;
+  result?: ProposeResponsibilityBarResult | null;
+}
+
+/** An automation an agent proposes in a task's automation conversation; see `responsibility-automation.ts`. */
+export interface ProposeAutomationInteraction extends IssueThreadInteractionBase {
+  kind: "propose_automation";
+  payload: ProposeAutomationPayload;
+  result?: ProposeAutomationResult | null;
+}
+
+/** Changes an agent proposes to a person's Dashboard in their dashboard conversation; see `responsibility-dashboard.ts`. */
+export interface ProposeDashboardChangesInteraction extends IssueThreadInteractionBase {
+  kind: "propose_dashboard_changes";
+  payload: ProposeDashboardChangesPayload;
+  result?: ProposeDashboardChangesResult | null;
 }
 
 export type IssueThreadInteraction =
@@ -1744,7 +2035,13 @@ export type IssueThreadInteraction =
   | RequestConfirmationInteraction
   | RequestCheckboxConfirmationInteraction
   | RequestItemVerdictsInteraction
-  | ConnectionIntentInteraction;
+  | RequestDecisionViewInteraction
+  | ConnectionIntentInteraction
+  | SuggestRoutineInteraction
+  | RecommendRoutineTemplateInteraction
+  | ProposeResponsibilityBarInteraction
+  | ProposeAutomationInteraction
+  | ProposeDashboardChangesInteraction;
 
 export type IssueThreadInteractionPayload =
   | SuggestTasksPayload
@@ -1752,7 +2049,13 @@ export type IssueThreadInteractionPayload =
   | RequestConfirmationPayload
   | RequestCheckboxConfirmationPayload
   | RequestItemVerdictsPayload
-  | ConnectionIntentPayload;
+  | RequestDecisionViewPayload
+  | ConnectionIntentPayload
+  | SuggestRoutinePayload
+  | RecommendRoutineTemplatePayload
+  | ProposeResponsibilityBarPayload
+  | ProposeAutomationPayload
+  | ProposeDashboardChangesPayload;
 
 export type IssueThreadInteractionResult =
   | SuggestTasksResult
@@ -1760,7 +2063,13 @@ export type IssueThreadInteractionResult =
   | RequestConfirmationResult
   | RequestCheckboxConfirmationResult
   | RequestItemVerdictsResult
-  | ConnectionIntentResult;
+  | RequestDecisionViewResult
+  | ConnectionIntentResult
+  | SuggestRoutineResult
+  | RecommendRoutineTemplateResult
+  | ProposeResponsibilityBarResult
+  | ProposeAutomationResult
+  | ProposeDashboardChangesResult;
 
 export interface IssueAttachment {
   id: string;
@@ -1785,9 +2094,46 @@ export interface IssueAttachment {
   downloadPath?: string;
 }
 
+export interface UndoIssueMessageResult {
+  commentId: string;
+  undoneAt: Date;
+  body: string | null;
+  attachments: IssueAttachment[];
+  nativeCommand?: "swarm";
+  undoneReplyIds: string[];
+}
+
 /** Bounded cold-open window; the complete chronological feed stays paginated. */
 export interface IssueRecentComments {
   latestCommentId: string | null;
+  oldestCommentId?: string | null;
   comments: IssueComment[];
   hasMore: boolean;
+}
+
+/**
+ * Everything the compact task chat reads before its first frame, for one task,
+ * in the same shapes as the individual endpoints:
+ * `GET /issues/:id?view=core`, `/recent-comments`, `/activity?view=recent`,
+ * `/activity?view=comment-inputs` (for the recent comments), `/runs?view=recent`,
+ * `/interactions`, `/attachments`, `/live-runs` and `/active-run`.
+ * Run payloads are typed by their consumers.
+ */
+export interface IssueChatBootstrapItem<TRun = unknown, TLiveRun = unknown, TActiveRun = unknown> {
+  /** The reference the caller asked for, normalized (UUID lowercase, identifier uppercase). */
+  ref: string;
+  issue: Issue;
+  recentComments: IssueRecentComments;
+  commentInputFacts: ActivityEvent[];
+  recentActivity: ActivityEvent[];
+  recentRuns: TRun[];
+  interactions: IssueThreadInteraction[];
+  attachments: IssueAttachment[];
+  liveRuns: TLiveRun[];
+  activeRun: TActiveRun | null;
+}
+
+/** `GET /companies/:companyId/issues/chat-bootstrap?ids=`; unreadable or missing tasks are omitted. */
+export interface IssueChatBootstrap<TRun = unknown, TLiveRun = unknown, TActiveRun = unknown> {
+  items: IssueChatBootstrapItem<TRun, TLiveRun, TActiveRun>[];
 }
