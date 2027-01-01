@@ -10,6 +10,11 @@ const IDENTITY_KEYS = ["PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "
 // Paperclip's gh and git launchers in the shell fetch the run's GitHub credential with this capability.
 const GITHUB_LAUNCHER_KEYS = ["PAPERCLIP_GITHUB_BROKER_TOKEN", "PAPERCLIP_GITHUB_BRIDGE_TOKEN"];
 const SANDBOX_BYPASS_PROXY_KEYS = new Set(["ALL_PROXY", "all_proxy"]);
+// The network-allowlist sandbox injects these after this list is built (the
+// values are the sandbox's loopback proxy, never credentials). Without them the
+// Codex shell has no route out of its private network namespace: curl/urllib
+// try direct DNS and fail, so the run cannot reach the Paperclip API (AGE-14431).
+const SANDBOX_PROXY_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"];
 
 /** Only resolved adapter configuration can opt a service secret into shell access.
  * The launch environment here is Paperclip-built, never ambient process.env.
@@ -19,7 +24,7 @@ export function codexShellEnvironmentKeys(
   environment: Record<string, string>,
   configuredEnvironment: Record<string, unknown>,
   hasAgentIdentity: boolean,
-  sandboxProxy = false,
+  options: { sandboxNetworkProxy?: boolean } = {},
 ): string[] {
   const configuredSecrets = new Set(Object.entries(configuredEnvironment)
     .filter(([key, value]) => ENVIRONMENT_NAME.test(key) && typeof value === "string" && typeof environment[key] === "string"
@@ -32,10 +37,10 @@ export function codexShellEnvironmentKeys(
     // does not carry them yet: sandboxes inject the values at execution time.
     "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "DENO_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     ...Object.keys(environment).filter(key => ENVIRONMENT_NAME.test(key) && !PROVIDER_ONLY_KEYS.has(key.toUpperCase())
-      && (!sandboxProxy || !SANDBOX_BYPASS_PROXY_KEYS.has(key))
+      && (!options.sandboxNetworkProxy || !SANDBOX_BYPASS_PROXY_KEYS.has(key))
       && (key === "PAPERCLIP_API_KEY" || configuredSecrets.has(key) || !SECRET_NAME.test(key))),
     ...GITHUB_LAUNCHER_KEYS.filter(key => environment[key]),
     ...(hasAgentIdentity ? IDENTITY_KEYS : []),
-    ...(sandboxProxy ? ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] : []),
+    ...(options.sandboxNetworkProxy ? SANDBOX_PROXY_KEYS : []),
   ])].sort();
 }
