@@ -42,3 +42,12 @@ it("passes the run's GitHub broker capability so the gh and git launchers can fe
   expect(names).not.toContain("PAPERCLIP_GITHUB_BRIDGE_TOKEN");
   expect(JSON.stringify(names)).not.toContain("capability");
 });
+
+it("admits only the sandbox proxy variables when the local allowlist is active", () => {
+  const environment = { HTTPS_PROXY: "https://untrusted-host-proxy", ALL_PROXY: "socks5://host-proxy" };
+  const normal = codexShellEnvironmentKeys(environment, {}, false);
+  const sandboxed = codexShellEnvironmentKeys(environment, {}, false, true);
+  expect(sandboxed).toEqual(expect.arrayContaining(["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]));
+  expect(normal).not.toContain("HTTP_PROXY");
+  expect(sandboxed).not.toContain("ALL_PROXY");
+});

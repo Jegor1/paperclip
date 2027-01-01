@@ -18,6 +18,7 @@ export function codexShellEnvironmentKeys(
   environment: Record<string, string>,
   configuredEnvironment: Record<string, unknown>,
   hasAgentIdentity: boolean,
+  sandboxProxy = false,
 ): string[] {
   const configuredSecrets = new Set(Object.entries(configuredEnvironment)
     .filter(([key, value]) => ENVIRONMENT_NAME.test(key) && typeof value === "string" && typeof environment[key] === "string"
@@ -30,5 +31,6 @@ export function codexShellEnvironmentKeys(
       && (key === "PAPERCLIP_API_KEY" || configuredSecrets.has(key) || !SECRET_NAME.test(key))),
     ...GITHUB_LAUNCHER_KEYS.filter(key => environment[key]),
     ...(hasAgentIdentity ? IDENTITY_KEYS : []),
+    ...(sandboxProxy ? ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] : []),
   ])].sort();
 }

@@ -450,4 +450,49 @@ function request(url) {
       }
     },
   );
+
+  it.runIf(Boolean(process.env.PAPERCLIP_TEST_BWRAP) && process.platform === "linux")(
+    "routes SSH through CONNECT and rejects a different hostname",
+    async () => {
+      const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-proxy-"));
+      cleanup.push(workspace);
+      let connections = 0;
+      const server = net.createServer((socket) => {
+        connections += 1;
+        socket.write("SSH-2.0-fixture\r\n");
+        socket.on("data", () => socket.end());
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Expected TCP test server address.");
+      const runSsh = (hostname: string) => runChildProcess(
+        `ssh-proxy-${hostname}`, "/bin/sh",
+        ["-c", `ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -p ${address.port} ${hostname} true`],
+        {
+          cwd: workspace,
+          env: {},
+          timeoutSec: 8,
+          graceSec: 1,
+          onLog: async () => {},
+          localProcessSandbox: {
+            workspaceDir: workspace,
+            filesystemScope: "workspace",
+            networkScope: "allowlist",
+            networkAllowlist: [`127.0.0.1:${address.port}`],
+            command: process.env.PAPERCLIP_TEST_BWRAP,
+          },
+        },
+      );
+      try {
+        const allowed = await runSsh("127.0.0.1");
+        expect(allowed.stderr).toContain("Connection closed");
+        expect(connections).toBe(1);
+        const denied = await runSsh("localhost");
+        expect(denied.stderr).toContain("SSH target denied");
+        expect(connections).toBe(1);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
 });
