@@ -86,6 +86,8 @@ test("active reused binding selects its verified origin, never the current prima
     executionWorkspace: { ...bound, repoUrl: "https://github.com/Example/paperclip" } }));
   assert.throws(() => selectConfiguredRunSource({ ...reused,
     executionWorkspace: { ...bound, originIssueVerified: false } }, manifest, "QA Fixture"));
+  assert.throws(() => selectConfiguredRunSource({ ...reused,
+    executionWorkspace: { ...bound, projectWorkspaceId: null } }, manifest, "QA Fixture"));
 });
 
 test("one repository selects the exact app, installation and permissions", () => {
