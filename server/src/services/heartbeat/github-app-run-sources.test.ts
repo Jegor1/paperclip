@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
-  companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   executionWorkspaceRepositories, executionWorkspaces, issueComments, issues, projects, projectWorkspaces,
+  heartbeatRuns,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { assertRunSourcesUnchanged, resolveRunSources } from "./github-app-run-sources.js";
 import { prepareProjectRepositoryWorkspaces } from "./workspaces.js";
+import { createGitHubAppRunAttestor } from "../github-app-run-attestation.js";
 
 const manifest = { version: 1, repositories: {
   "Example/notetaker": { apps: { "agenzia-qa": {
@@ -54,6 +56,12 @@ const support = await getEmbeddedPostgresTestSupport();
     const selected = await resolveRunSources(db, input);
     expect(selected.workspaceId).toBe(oldId);
     expect(selected.executionWorkspaceId).toBe(boundId);
+    const agentId = randomUUID(), runId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "QA Fixture", role: "engineer", adapterType: "process" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId,
+      status: "running", runtimeMode: "legacy" });
+    const attest = createGitHubAppRunAttestor(db, { companyId, agentId, runId, issueId, selected });
+    await expect(attest()).resolves.toBe(selected.route);
     await db.update(issues).set({ projectWorkspaceId: currentId }).where(eq(issues.id, originId));
     await expect(resolveRunSources(db, input)).rejects.toThrow("binding is missing or changed");
     await db.update(issues).set({ projectWorkspaceId: oldId }).where(eq(issues.id, originId));
@@ -86,6 +94,9 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.delete(executionWorkspaceRepositories).where(eq(executionWorkspaceRepositories.executionWorkspaceId, boundId));
     await db.update(issues).set({ workspaceBindingRevision: 2 }).where(eq(issues.id, issueId));
     await expect(assertRunSourcesUnchanged(db, { companyId, issueId, selected })).rejects.toThrow("changed");
+    await expect(attest()).rejects.toThrow("changed");
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    await expect(attest()).rejects.toThrow("active run");
   });
 
   it("selects a new workspace from the task source and rejects an unmapped source", async () => {
