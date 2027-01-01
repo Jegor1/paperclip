@@ -69,6 +69,7 @@ async function readRunSourceSnapshot(
       remoteWorkspaceRef: projectWorkspaces.remoteWorkspaceRef,
       setupCommand: projectWorkspaces.setupCommand,
       cleanupCommand: projectWorkspaces.cleanupCommand,
+      metadata: projectWorkspaces.metadata,
     }).from(projectWorkspaces).where(and(
       eq(projectWorkspaces.companyId, input.companyId),
       eq(projectWorkspaces.projectId, issue.projectId),

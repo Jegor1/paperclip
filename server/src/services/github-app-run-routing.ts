@@ -72,15 +72,27 @@ export type GitHubAppWorkspaceSource = {
   remoteWorkspaceRef: string | null;
   setupCommand: string | null;
   cleanupCommand: string | null;
+  metadata: Record<string, unknown> | null;
 };
 
 const repoOnlyCwdSentinel = "/__paperclip_repo_only__";
+function metadataRepositoryUrl(row: GitHubAppWorkspaceSource): unknown {
+  return row.metadata?.githubRepositoryUrl;
+}
 function isConfiguredWorkspaceSource(row: GitHubAppWorkspaceSource): boolean {
   return row.sourceType !== "local_path" ||
     Boolean(row.repoUrl || row.cwd || row.remoteProvider || row.remoteWorkspaceRef ||
-      row.setupCommand || row.cleanupCommand);
+      row.setupCommand || row.cleanupCommand || metadataRepositoryUrl(row));
 }
 function isSupportedAppSource(row: GitHubAppWorkspaceSource): boolean {
+  const metadataUrl = metadataRepositoryUrl(row);
+  if (metadataUrl !== undefined && metadataUrl !== null && metadataUrl !== "") {
+    if (typeof metadataUrl !== "string") return false;
+    try {
+      if (repositoryForGitHubAppRun({ paperclipWorkspace: { repoUrl: metadataUrl } }) !==
+          repositoryForGitHubAppRun({ paperclipWorkspace: { repoUrl: row.repoUrl } })) return false;
+    } catch { return false; }
+  }
   return row.sourceType === "git_repo" &&
     (!row.cwd || row.cwd === repoOnlyCwdSentinel) &&
     !row.remoteProvider && !row.remoteWorkspaceRef &&

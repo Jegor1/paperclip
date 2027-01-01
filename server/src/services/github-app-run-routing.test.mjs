@@ -30,7 +30,7 @@ const issue = { projectId: "project-fixture", projectWorkspaceId: "workspace-fix
   executionWorkspaceId: null, workspaceBindingRevision: 1, workspaceSelection: null };
 const source = { id: "workspace-fixture", projectId: "project-fixture",
   sourceType: "git_repo", cwd: null, remoteProvider: null, remoteWorkspaceRef: null,
-  setupCommand: null, cleanupCommand: null,
+  setupCommand: null, cleanupCommand: null, metadata: null,
   repoUrl: "https://github.com/Example/notetaker.git", repoRef: null };
 const snapshot = (overrides = {}) => ({ issue, workspaces: [source], inventory: [], ...overrides });
 
@@ -162,9 +162,14 @@ test("local, remote and command sources fail before Git acquisition", () => {
   for (const changed of [
     { sourceType: "local_path" }, { cwd: "/workspace/host-checkout" },
     { remoteProvider: "fixture" }, { setupCommand: "fixture-command" },
+    { metadata: { githubRepositoryUrl: "https://github.com/Example/other" } },
   ]) assert.throws(() => selectConfiguredRunSource(snapshot({ workspaces: [{ ...source, ...changed }] }),
     manifest, qaPrincipal), /source is missing or changed/);
   const second = { ...source, id: "second", repoUrl: null, sourceType: "local_path", cwd: "/another" };
   assert.throws(() => selectConfiguredRunSource(snapshot({ workspaces: [source, second] }),
+    manifest, qaPrincipal), /exactly one repository/);
+  const catalogReference = { ...source, id: "catalog-reference", repoUrl: null,
+    sourceType: "local_path", metadata: { githubRepositoryUrl: "https://github.com/Example/other" } };
+  assert.throws(() => selectConfiguredRunSource(snapshot({ workspaces: [source, catalogReference] }),
     manifest, qaPrincipal), /exactly one repository/);
 });

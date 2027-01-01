@@ -56,6 +56,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const selected = await resolveRunSources(db, input);
     expect(selected.workspaceId).toBe(oldId);
     expect(selected.executionWorkspaceId).toBe(boundId);
+    await expect(resolveRunSources(db, { ...input, agentId: randomUUID() }))
+      .rejects.toThrow("unique route");
     await db.update(executionWorkspaces).set({ sourceIssueId: issueId }).where(eq(executionWorkspaces.id, boundId));
     expect((await resolveRunSources(db, input)).workspaceId).toBe(oldId);
     await expect(assertRunSourcesUnchanged(db, { companyId, issueId, selected })).rejects.toThrow("changed");
@@ -92,6 +94,10 @@ const support = await getEmbeddedPostgresTestSupport();
       .where(eq(projectWorkspaces.id, currentId));
     await expect(resolveRunSources(db, input)).rejects.toThrow("exactly one repository");
     await db.update(projectWorkspaces).set({ cwd: null }).where(eq(projectWorkspaces.id, currentId));
+    await db.update(projectWorkspaces).set({ metadata: { githubRepositoryUrl: "https://github.com/Example/paperclip" } })
+      .where(eq(projectWorkspaces.id, currentId));
+    await expect(resolveRunSources(db, input)).rejects.toThrow("exactly one repository");
+    await db.update(projectWorkspaces).set({ metadata: null }).where(eq(projectWorkspaces.id, currentId));
     await db.update(projectWorkspaces).set({ cwd: "/fixture/writable-checkout" })
       .where(eq(projectWorkspaces.id, oldId));
     await expect(resolveRunSources(db, input)).rejects.toThrow("source is missing or changed");
