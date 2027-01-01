@@ -121,6 +121,15 @@ class LauncherFixture(unittest.TestCase):
                 str(qa_workspace / 'role'), str(dev_workspace / 'role')],
                 capture_output=True, text=True, check=True)
             self.assertEqual(probe.stdout.strip(), 'fixture-qa|fixture-dev|qa|dev')
+            broker_path = qa_config / 'broker.sock'
+            broker_path.unlink()
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(broker_path))
+                listener.listen(1)
+                probe = subprocess.run(['/usr/bin/python3', '-c',
+                    'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); print("connected")',
+                    str(broker_path)], capture_output=True, text=True, check=True)
+                self.assertEqual(probe.stdout.strip(), 'connected')
 
     def test_two_concurrent_cli_runs_isolate_config_and_workspace(self):
         original_gh = os.environ.get("GH_CONFIG_DIR")

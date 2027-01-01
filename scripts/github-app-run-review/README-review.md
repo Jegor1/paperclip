@@ -32,11 +32,11 @@ its own mounted socket and gets only its own fake token.
 Command run on agenzia-build:
 
 ```sh
-cd /home/agenzia/polmone/AGE-14788-sandbox
+cd /home/agenzia/polmone/AGE-14788-review-v4
 python3 -m unittest -q test_launcher.py test_sandbox.py test_broker.py
 ```
 
-Result after stable-ID attestation, fake-token revocation and negative host-access checks: 10/10 tests passed in 0.961 seconds on the agenzia-build host. One passing test proves the current host-path isolation gap by showing that an unconfined same-UID process can read both runs' fake files. Nested Bubblewrap cannot create user namespaces inside `su-build`; that container run failed 3 sandbox tests for this environmental reason. `id -u` reported 1001;
+Result after stable-ID attestation, fake-token revocation and negative host-access checks: 10/10 tests passed in 1.953 seconds on the agenzia-build host. One passing test proves the current host boundary gap by showing that an unconfined same-UID process can read both runs' fake files and connect to a host-path broker socket. Nested Bubblewrap cannot create user namespaces inside `su-build`; that container run failed 3 sandbox tests for this environmental reason. `id -u` reported 1001;
 `/proc/sys/kernel/unprivileged_userns_clone` reported 1.
 
 ## Boundary used in the fixture
