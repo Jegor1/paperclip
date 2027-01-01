@@ -14,6 +14,7 @@ import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
+import { selectGitHubAppRunRoute } from "./github-app-run-routing.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
 import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
@@ -31,6 +32,7 @@ import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
 import { selectHeartbeatEnvironment } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace } from "./heartbeat/workspace-preparation.js";
+import { resolveRunSources, type GitHubAppRunSource } from "./heartbeat/github-app-run-sources.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
@@ -2290,6 +2292,28 @@ export function heartbeatService(
       const externalProvider = heartbeatExternalProvider({ run, agent });
       const [taskWorkspaceIntentRow] = issueId && !externalProvider ? await db.select({ intent: issues.workspaceSelection }).from(issues)
         .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))) : [];
+      let githubAppRunSource: GitHubAppRunSource | null = null;
+      const earlyAppManifestPath = process.env.PAPERCLIP_GITHUB_APP_ROUTING_MANIFEST;
+      if (earlyAppManifestPath !== undefined) {
+        try {
+          if (!earlyAppManifestPath.trim() || isMultiProjectWorkspaceSyncEnabled()) {
+            throw new Error("GitHub App source cannot be selected for this run");
+          }
+          const manifest: unknown = JSON.parse(await fs.readFile(earlyAppManifestPath, "utf8"));
+          githubAppRunSource = await resolveRunSources(db, {
+            companyId: agent.companyId, issueId, agentName: agent.name, manifest,
+          });
+        } catch {
+          throw new ConfigurationIncompleteFailure("GitHub App run has no unique pre-clone repository and route", {
+            configurationIncomplete: { reason: "github_app_route_unavailable", issueId },
+          });
+        }
+        // The current runtime has no same-UID filesystem boundary or App broker.
+        // Stop here, before configuration secrets, Git authentication or clone.
+        throw new ConfigurationIncompleteFailure("GitHub App route selected, but isolated App credentials are not yet available", {
+          configurationIncomplete: { reason: "github_app_isolation_unavailable", issueId },
+        });
+      }
       const freshWorkspace = await readFreshWorkspaceReadiness(db, run);
       const contextProjectId = readNonEmptyString(context.projectId);
       const boundSourceWorkspace = !externalProvider && issueContext?.executionWorkspaceId
@@ -2751,6 +2775,7 @@ export function heartbeatService(
         workspaceRestoreSource,
       } = await timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans,
+        githubAppRunSource,
         task: {
           issueRef,
           issueId,
@@ -2968,6 +2993,28 @@ export function heartbeatService(
       }
       if (issueId && (!executionTarget || executionTarget.kind === "local")) {
         await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
+      }
+      // This review-only integration preflights the selected run's repository
+      // before the host Git probe or managed credential launcher is prepared.
+      // Until an App-backed broker and filesystem isolation are available, do
+      // not continue with a host or standing managed identity.
+      const appManifestPath = process.env.PAPERCLIP_GITHUB_APP_ROUTING_MANIFEST;
+      if (appManifestPath !== undefined) {
+        try {
+          if (!appManifestPath.trim()) throw new Error("GitHub App manifest path is empty");
+          const manifest: unknown = JSON.parse(await fs.readFile(appManifestPath, "utf8"));
+          selectGitHubAppRunRoute(manifest, {
+            paperclipWorkspace: { repoUrl: executionWorkspace.repoUrl },
+            paperclipWorkspaces: buildRunWorkspaceHints(resolvedWorkspace),
+          }, agent.name);
+        } catch {
+          throw new ConfigurationIncompleteFailure("GitHub App run has no unique repository and route", {
+            configurationIncomplete: { reason: "github_app_route_unavailable", issueId },
+          });
+        }
+        throw new ConfigurationIncompleteFailure("GitHub App route selected, but isolated App credentials are not yet available", {
+          configurationIncomplete: { reason: "github_app_isolation_unavailable", issueId },
+        });
       }
       const gitExecutionEnv = await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
         target: executionTarget,

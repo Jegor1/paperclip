@@ -68,6 +68,8 @@ import type {
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import type { NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/index.js";
+import type { GitHubAppRunSource } from "./github-app-run-sources.js";
+import { assertRunSourcesUnchanged } from "./github-app-run-sources.js";
 import type { NativeChatWorkspaceScope } from "../native-runtime/native-chat-workspace.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import type { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
@@ -90,6 +92,7 @@ type WorkspaceMetadataInput = Parameters<typeof buildEffectiveRunWorkspaceConfig
 
 /** Prepares the workspace and environment; dispatch and terminal lease release stay with the caller. */
 export interface HeartbeatWorkspacePreparationInput {
+  githubAppRunSource?: GitHubAppRunSource | null;
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
   task: {
@@ -168,6 +171,13 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
 
 async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspacePreparationInput) {
   const { run, agent, controllerLease, nativeRunnerPreparationSpans } = input;
+  const assertAppSource = async () => {
+    if (input.githubAppRunSource) await assertRunSourcesUnchanged(db, {
+      companyId: agent.companyId, issueId: input.task.issueId,
+      selected: input.githubAppRunSource,
+    });
+  };
+  await assertAppSource();
   const fresh = input.task.freshWorkspace?.mode === "fresh_isolated_workspace";
   const timeWorkspace = createHeartbeatPreparationTiming(run.id);
   const {
@@ -310,6 +320,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           });
         }
         return resolveWorkspaceForRun(agent, context, previousSessionParams, {
+          expectedGitHubAppSource: input.githubAppRunSource,
           executionEnvironmentDriver: selectedEnvironmentForConfig?.driver ?? null,
           anchorWorkspace: {
             cwd,
@@ -349,6 +360,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         context,
         previousSessionParams,
         {
+          expectedGitHubAppSource: input.githubAppRunSource,
           useProjectWorkspace:
             requestedExecutionWorkspaceMode !== "agent_default",
           configuredCwd: readNonEmptyString(mergedConfig.cwd),
@@ -356,6 +368,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           anchorWorkspace: !pluginTaskWorkspace && requestedShouldReuseExisting && reusableExistingExecutionWorkspace?.strategyType === "git_worktree"
             ? await resolveReusedGitWorkspaceAnchor({
                 agent,
+                expectedGitHubAppSource: input.githubAppRunSource,
                 workspace: reusableExistingExecutionWorkspace,
                 responsibleUserId,
                 immutableNativeBinding: Boolean(nativeRecoveryExecutionWorkspaceId),
@@ -416,6 +429,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           previousWorkspaceId: previousProviderWorkspaceId });
     }
   }
+  await assertAppSource();
   const pluginPrepared = isDotRun ? null : await preparePluginWorkspace(db, input.services.workspaceWorkers, {
     companyId: agent.companyId, projectId: resolvedWorkspace.projectId, projectWorkspaceId: resolvedWorkspace.workspaceId,
     issueId, runId: run.id, agentId: agent.id, responsibleUserId,
@@ -588,16 +602,12 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   });
   // The run-scoped provider resolves the active identity at each Git operation,
   // including base-ref refreshes, workspace realization, and restore.
-  const workspaceGitAuthProvider = createGitRemoteAuthProvider(
-    db,
-    agent.companyId,
-    {
-      issueId,
-      heartbeatRunId: run.id,
-      responsibleUserId: run.responsibleUserId,
-      agentId: agent.id,
-    },
-  );
+  const workspaceGitAuthProvider = input.githubAppRunSource
+    ? async () => { throw new Error("GitHub App run broker credential is unavailable"); }
+    : createGitRemoteAuthProvider(db, agent.companyId, {
+        issueId, heartbeatRunId: run.id,
+        responsibleUserId: run.responsibleUserId, agentId: agent.id,
+      });
   if (freshNeedsSeed && issueId && !pluginPrepared && !pluginTaskWorkspace) {
     await controllerLease.assertOwned();
     const verifySourceAccess = async () => {
@@ -699,8 +709,9 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
               resolveGitAuth: workspaceGitAuthProvider,
             })
         : null,
-      realizeWorkspace: () =>
-        realizeExecutionWorkspace({
+      realizeWorkspace: async () => {
+        await assertAppSource();
+        return realizeExecutionWorkspace({
           skipHostProvision,
           db,
           base: executionWorkspaceBase,
@@ -730,7 +741,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
               .enableWorkspaceDirtyQuarantineRepair,
           recorder: workspaceOperationRecorder,
           resolveGitAuth: workspaceGitAuthProvider,
-        }),
+        });
+      },
     },
   ));
   if (input.task.freshWorkspace?.mode === "fresh_isolated_workspace" && issueId) {
@@ -1048,15 +1060,18 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
   const projectRepositoryPaths: string[] = [];
   if (!pluginPrepared && !pluginTaskWorkspace && !isDotRun && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+    await assertAppSource();
     const taskRepositories = await timeWorkspace("workspace_repository_admission", () =>
       executionWorkspacesSvc.prepareTaskRepositoriesForAdmission({ companyId: agent.companyId,
         issueId, workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd,
-        agentId: agent.id, runId: run.id, responsibleUserId }));
+        agentId: agent.id, runId: run.id, responsibleUserId,
+        githubAppSingleSource: Boolean(input.githubAppRunSource) }));
     projectRepositoryPaths.push(...taskRepositories.map(repository => repository.relativePath));
   }
   if (!pluginPrepared && !pluginTaskWorkspace && executionWorkspace.projectId
     && (resolvedWorkspace.source === "project_primary" || Boolean(reusableExistingExecutionWorkspace?.projectWorkspaceId))
     && !resolvedWorkspace.baseCwdFallback && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+    await assertAppSource();
     const repositoryRows = await db.select().from(projectWorkspaces).where(and(
       eq(projectWorkspaces.companyId, agent.companyId),
       eq(projectWorkspaces.projectId, executionWorkspace.projectId),
@@ -1065,6 +1080,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       cwd: executionWorkspace.cwd,
       anchorRepoUrl: executionWorkspace.repoUrl,
       workspaces: repositoryRows,
+      expectedGitHubAppSource: input.githubAppRunSource,
       restoredContents: persistedExecutionWorkspace ? readGitCacheRestoration(persistedExecutionWorkspace)?.contents : undefined,
       sharedBase: { companyId: agent.companyId, projectId: executionWorkspace.projectId! },
       resolveGitAuth: workspaceGitAuthProvider,

@@ -318,9 +318,12 @@ export function executionWorkspaceRepositoryService(db: Db) {
     if (pin && pin !== candidatePin) throw conflict("Shared repository publication receipts disagree; repair is required before reuse");
     return candidatePin;
   }
-  async function prepareForAdmission(input: { companyId: string; issueId: string; workspaceId: string; cwd: string; agentId: string; runId: string; responsibleUserId: string | null }) {
+  async function prepareForAdmission(input: { companyId: string; issueId: string; workspaceId: string; cwd: string; agentId: string; runId: string; responsibleUserId: string | null; githubAppSingleSource?: boolean }) {
     const { acquisitionRestricted, workspace } = await publicationBinding(db, input, false);
     const rows = await list(input.companyId, input.workspaceId);
+    // The App route is frozen for one source. A concurrent repository request
+    // must not enter this acquisition path even when it arrived after preflight.
+    if (input.githubAppSingleSource && rows.length) throw forbidden("GitHub App run repository inventory changed before admission");
     if (!rows.length) return [];
     await publicationBinding(db, input);
     if (acquisitionRestricted && rows.some(row => row.state !== "ready" || !row.pinnedCommit || !/^[a-f0-9]{40,64}$/.test(row.pinnedCommit))) {

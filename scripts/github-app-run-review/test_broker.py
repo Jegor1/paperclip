@@ -1,0 +1,119 @@
+"""Offline route and socket boundary proof. Run only on agenzia-build."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+
+import broker_fixture as broker
+import launch_sandbox as launcher
+from test_launcher import fixture
+
+
+ROOT = Path(__file__).parent
+PROBE = r"""
+import json, os, socket
+from pathlib import Path
+role = Path('/workspace/role').read_text()
+own = {'qa': ('Example/notetaker', 'agenzia-qa', 101, 201, {'actions':'read','checks':'read'}),
+       'dev': ('Example/paperclip', 'agenzia-dev', 102, 202, {'contents':'write'})}[role]
+other = {'qa': ('Example/paperclip', 'agenzia-dev', 102, 202, {'contents':'write'}),
+         'dev': ('Example/notetaker', 'agenzia-qa', 101, 201, {'actions':'read','checks':'read'})}[role]
+def request(route, extra=None):
+    keys = ('repository', 'app', 'appId', 'installationId', 'permissions')
+    payload = dict(zip(keys, route))
+    if extra: payload.update(extra)
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(os.environ['PAPERCLIP_APP_BROKER_SOCKET'])
+        client.sendall(json.dumps(payload).encode())
+        return json.loads(client.recv(4096))
+def can_connect(path):
+    try:
+        with socket.socket(socket.AF_UNIX) as client: client.connect(path)
+        return True
+    except OSError: return False
+result = {'own': request(own), 'other': request(other),
+          'forged': request(other, {'runId': 'other', 'digest': 'invented'}),
+          'other_absolute': can_connect(Path('/workspace/other_abs').read_text()),
+          'other_virtual': can_connect('/run/gh/' + ('dev' if role == 'qa' else 'qa') + '/broker.sock')}
+print(json.dumps(result), flush=True)
+"""
+
+
+class BrokerFixture(unittest.TestCase):
+    def test_attestation_precedes_issuance_and_ignores_agent_run_ids(self):
+        attested = broker.AttestedRun('qa', 'Example/notetaker', 'agenzia-qa',
+                                      101, 201, {'actions': 'read', 'checks': 'read'})
+        calls = []
+        def server(channel):
+            calls.append(channel)
+            return attested if channel == 'qa' else None
+        def issue(_):
+            calls.append('issued')
+            return 'fixture-qa'
+        correct = {'repository': 'Example/notetaker', 'app': 'agenzia-qa',
+                   'appId': 101, 'installationId': 201,
+                   'permissions': {'actions': 'read', 'checks': 'read'}}
+        for channel, request in [('dev', correct), ('qa', {**correct, 'digest': 'invented'}),
+                                 ('qa', {**correct, 'installationId': 202})]:
+            self.assertFalse(json.loads(broker.answer(channel, json.dumps(request).encode(), server, issue))['ok'])
+        self.assertEqual(calls, ['dev', 'qa', 'qa'])
+        self.assertEqual(json.loads(broker.answer('qa', json.dumps(correct).encode(), server, issue))['token'], 'fixture-qa')
+        self.assertEqual(calls[-2:], ['qa', 'issued'])
+
+    def test_two_same_uid_runs_use_only_their_distinct_uid_broker_socket(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            routes = {
+                'qa': broker.AttestedRun('qa', 'Example/notetaker', 'agenzia-qa',
+                                         101, 201, {'actions':'read','checks':'read'}),
+                'dev': broker.AttestedRun('dev', 'Example/paperclip', 'agenzia-dev',
+                                          102, 202, {'contents':'write'}),
+            }
+            brokers, agents, listeners = {}, {}, {}
+            try:
+                for role, other in [('qa', 'dev'), ('dev', 'qa')]:
+                    config, workspace = fixture(root, role, other)
+                    (config / 'broker.sock').unlink()
+                    listener = socket.socket(socket.AF_UNIX)
+                    listener.bind(str(config / 'broker.sock'))
+                    listener.listen(4)
+                    listeners[role] = listener
+                    (workspace / 'probe.py').write_text(PROBE)
+                    (workspace / 'other_abs').write_text(str(root / ('config-' + other) / 'broker.sock'))
+                    source = (ROOT / 'broker_fixture.py').read_text()
+                    brokers[role] = subprocess.Popen([
+                        'sudo', '-n', '-u', 'nobody', sys.executable, '-c', source,
+                        role, json.dumps(asdict(routes[role])),
+                    ], stdin=listener, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    agents[role] = launcher.launch(launcher.RunRoute(role, routes[role].repository, routes[role].app),
+                                                  workspace, config, ['/usr/bin/python3', '/workspace/probe.py'],
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for role in routes:
+                    stdout, stderr = agents[role].communicate(timeout=12)
+                    self.assertEqual(agents[role].returncode, 0, f'{role}: {stderr}')
+                    result = json.loads(stdout)
+                    self.assertEqual(result['own']['token'], 'fixture-token-' + role)
+                    self.assertEqual(result['own']['brokerUid'], 65534)
+                    self.assertFalse(result['other']['ok'])
+                    self.assertFalse(result['forged']['ok'])
+                    self.assertFalse(result['other_absolute'])
+                    self.assertFalse(result['other_virtual'])
+                for role in routes:
+                    _, stderr = brokers[role].communicate(timeout=12)
+                    self.assertEqual(brokers[role].returncode, 0, f'{role} broker: {stderr}')
+            finally:
+                for process in [*agents.values(), *brokers.values()]:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+                for listener in listeners.values(): listener.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

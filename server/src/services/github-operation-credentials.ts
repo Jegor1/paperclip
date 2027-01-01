@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { readFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import {
@@ -18,6 +19,7 @@ import {
 import { secretService } from "./secrets.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isLowTrustQuarantined } from "./source-trust.js";
+import { selectGitHubAppRunRoute } from "./github-app-run-routing.js";
 
 export type GitHubCredentialSummary = {
   status: "available" | "absent" | "unavailable";
@@ -146,6 +148,25 @@ export async function resolveGitHubOperationCredentials(
       ...summary,
       env,
     };
+  }
+  // Review-only opt-in gate. A selected run route cannot fall through to a
+  // standing personal or host token while the App-backed broker is unfinished.
+  // The manifest contains route metadata only; no key or token is opened here.
+  const appManifestPath = process.env.PAPERCLIP_GITHUB_APP_ROUTING_MANIFEST;
+  if (appManifestPath !== undefined) {
+    try {
+      if (!appManifestPath.trim()) throw new Error("GitHub App manifest path is empty");
+      const [agent] = await db.select({ name: agents.name }).from(agents)
+        .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
+      if (!agent) throw new Error("GitHub App run agent is missing");
+      const manifest: unknown = JSON.parse(await readFile(appManifestPath, "utf8"));
+      const route = selectGitHubAppRunRoute(manifest, run.contextSnapshot, agent.name);
+      summary = { status: "unavailable", reason: `GitHub App route ${route.app} for ${route.repository} selected; scoped credential broker is not enabled` };
+    } catch {
+      summary = { status: "unavailable", reason: "GitHub App run repository or route is unavailable" };
+    }
+    await saveGitHubSummary(db, context, summary);
+    return { identityContextId: context.id, revision: context.revision, ...summary, env };
   }
   try {
     const resolved = await resolveManagedGitHubCredential(

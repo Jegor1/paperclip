@@ -132,6 +132,14 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   }
 
+  it("rejects a late repository row for a frozen single-source App run before catalog or Git", async () => {
+    await addReadyWorkspaceHistoryRepository(db, fixture);
+    await expect(executionWorkspaceRepositoryService(db).prepareForAdmission({
+      ...fixture.input, githubAppSingleSource: true,
+    })).rejects.toThrow("inventory changed");
+    expect(catalog.list).not.toHaveBeenCalled();
+  });
+
   it("exports repeated current checks and separates real lock contention from ready-checkout work", async () => {
     const repository = await addReadyWorkspaceHistoryRepository(db, fixture);
     const dirtyFile = path.join(repository.checkout, "result.txt");

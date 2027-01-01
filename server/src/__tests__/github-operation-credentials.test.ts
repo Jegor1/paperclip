@@ -163,6 +163,25 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         .where(eq(runIdentityContexts.runId, input.runId));
       expect(JSON.stringify(history)).not.toContain("test-token-");
     });
+    it("does not fall back to personal credentials when App routing is selected but unavailable", async () => {
+      const input = await seed();
+      await grant(input, "A");
+      const prior = process.env.PAPERCLIP_GITHUB_APP_ROUTING_MANIFEST;
+      process.env.PAPERCLIP_GITHUB_APP_ROUTING_MANIFEST = "/missing-fixture-app-routing.json";
+      vault.resolveUserSecretValue.mockClear();
+      vault.resolveSecretValue.mockClear();
+      try {
+        const result = await resolveGitHubOperationCredentials(db, input);
+        expect(result.status).toBe("unavailable");
+        expect(result.env.GH_TOKEN).toBeUndefined();
+        expect(result.env.GITHUB_TOKEN).toBeUndefined();
+        expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+        expect(vault.resolveSecretValue).not.toHaveBeenCalled();
+      } finally {
+        if (prior === undefined) delete process.env.PAPERCLIP_GITHUB_APP_ROUTING_MANIFEST;
+        else process.env.PAPERCLIP_GITHUB_APP_ROUTING_MANIFEST = prior;
+      }
+    });
     it("writes the GitHub summary only when it changes", async () => {
       const input = await seed();
       const selected = await grant(input, "A");
