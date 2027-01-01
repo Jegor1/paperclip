@@ -105,7 +105,8 @@ class BrokerFixture(unittest.TestCase):
                     brokers[role] = subprocess.Popen([
                         'sudo', '-n', '-u', 'nobody', sys.executable, '-c', source,
                         role,
-                    ], stdin=listener, stdout=broker_channel, stderr=subprocess.PIPE, text=True)
+                    ], stdin=listener, stdout=broker_channel, stderr=subprocess.PIPE,
+                        env={'PATH': '/usr/bin:/bin', 'PYTHONUNBUFFERED': '1'}, text=True)
                     broker_channel.close()
                     agents[role] = launcher.launch(launcher.RunRoute(role, routes[role].repository, routes[role].app),
                                                   workspace, config, ['/usr/bin/python3', '/workspace/probe.py'],
