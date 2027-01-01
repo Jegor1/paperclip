@@ -6,7 +6,7 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { logger } from "../../middleware/logger.js";
 import { runsWithoutProgress } from "../agent-issue-progress.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
-import { logActivity } from "../activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { countTransitiveDependents, escalatedPriorityForImpact, type BlockEdge } from "./stalled-blocker-impact.js";
 
 /**
@@ -26,6 +26,47 @@ const TERMINAL_BLOCKER_WAKE_ACTOR_ID = "issue_terminal_blocker_wake";
 const TERMINAL_BLOCKER_WAKE_CANDIDATE_LIMIT = 1000;
 const TERMINAL_BLOCKER_WAKE_PASS_LIMIT = 200;
 const INVOKABLE_AGENT_STATUSES = ["idle", "active", "running", "error"];
+
+type ImpactCandidate = Pick<typeof issues.$inferSelect, "companyId" | "status" | "priority"> & {
+  issueId: string;
+  agentId: string;
+};
+
+/** Promote only the priority observed by this sweep; an operator may have changed it since. */
+export async function promoteTerminalBlockerPriority(
+  db: Db,
+  candidate: ImpactCandidate,
+  dependents: number,
+  now: Date,
+) {
+  const raised = escalatedPriorityForImpact(candidate.priority, dependents);
+  if (!raised) return false;
+  const publications: ActivityPublication[] = [];
+  const changed = await db.transaction(async (tx) => {
+    const [updated] = await tx.update(issues).set({ priority: raised, updatedAt: now }).where(and(
+      eq(issues.id, candidate.issueId),
+      eq(issues.companyId, candidate.companyId),
+      eq(issues.status, candidate.status),
+      eq(issues.priority, candidate.priority),
+      eq(issues.assigneeAgentId, candidate.agentId),
+      isNull(issues.executionRunId),
+    )).returning({ id: issues.id });
+    if (!updated) return false;
+    await logActivity(tx, {
+      companyId: candidate.companyId,
+      actorType: "system",
+      actorId: TERMINAL_BLOCKER_WAKE_ACTOR_ID,
+      agentId: candidate.agentId,
+      action: "issue.priority_raised_by_chain_impact",
+      entityType: "issue",
+      entityId: candidate.issueId,
+      details: { from: candidate.priority, to: raised, dependents },
+    }, publications);
+    return true;
+  });
+  for (const publication of publications) publishActivity(publication);
+  return changed;
+}
 
 type TerminalBlockerWakeup = (
   agentId: string,
@@ -101,12 +142,14 @@ export async function reconcileTerminalBlockerWakes(
   }
 
   for (const candidate of candidates) {
-    if (result.woken >= TERMINAL_BLOCKER_WAKE_PASS_LIMIT) break;
     try {
       if (await isAutomaticRecoverySuppressedByPauseHold(db, candidate.companyId, candidate.issueId)) {
         result.pauseHoldSkipped += 1;
         continue;
       }
+      const dependents = countTransitiveDependents(edgesByCompany.get(candidate.companyId) ?? [], candidate.issueId);
+      await promoteTerminalBlockerPriority(db, candidate, dependents, now);
+      if (result.woken >= TERMINAL_BLOCKER_WAKE_PASS_LIMIT) continue;
       // The queue does not dedupe on idempotencyKey: without this check the
       // sweep re-wakes the assignee on every pass while the issue sits between
       // runs (execution_run_id null). One queued wake per issue per bucket.
@@ -129,21 +172,6 @@ export async function reconcileTerminalBlockerWakes(
       if ((await runsWithoutProgress(db, candidate, new Date(now.getTime() - TERMINAL_BLOCKER_WAKE_BUCKET_MS), () => 1)).reached) {
         result.noProgressSkipped += 1;
         continue;
-      }
-      const dependents = countTransitiveDependents(edgesByCompany.get(candidate.companyId) ?? [], candidate.issueId);
-      const raised = escalatedPriorityForImpact(candidate.priority, dependents);
-      if (raised) {
-        await db.update(issues).set({ priority: raised, updatedAt: now }).where(eq(issues.id, candidate.issueId));
-        await logActivity(db, {
-          companyId: candidate.companyId,
-          actorType: "system",
-          actorId: TERMINAL_BLOCKER_WAKE_ACTOR_ID,
-          agentId: candidate.agentId,
-          action: "issue.priority_raised_by_chain_impact",
-          entityType: "issue",
-          entityId: candidate.issueId,
-          details: { from: candidate.priority, to: raised, dependents },
-        });
       }
       const wake = await deps.enqueueWakeup(candidate.agentId, {
         source: "automation",

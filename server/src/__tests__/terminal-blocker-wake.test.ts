@@ -5,6 +5,7 @@ import { activityLog, agentWakeupRequests, agents, companies, createDb, issueRel
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
   buildTerminalBlockerWakeKey,
+  promoteTerminalBlockerPriority,
   reconcileTerminalBlockerWakes,
   TERMINAL_BLOCKER_WAKE_REASON,
 } from "../services/recovery/terminal-blocker-wake.js";
@@ -104,6 +105,48 @@ describeEmbeddedPostgres("terminal blocker wake (AGE-11246)", () => {
     const { calls, result } = await run(s.companyId);
     expect(calls).toEqual([]);
     expect(result.alreadyWoken).toBe(1);
+  });
+
+  it("promotes a growing chain even when its wake is already queued (AGE-8473)", async () => {
+    const s = await seed("todo");
+    await db.insert(agentWakeupRequests).values({
+      companyId: s.companyId, agentId: s.agentId, source: "automation", triggerDetail: "system",
+      reason: TERMINAL_BLOCKER_WAKE_REASON, status: "completed", payload: { issueId: s.terminalId },
+      idempotencyKey: buildTerminalBlockerWakeKey(s.terminalId, NOW),
+    });
+    for (let i = 0; i < 4; i += 1) {
+      const id = randomUUID();
+      counter += 1;
+      await db.insert(issues).values({
+        id, companyId: s.companyId, title: `D${counter}`, status: "blocked", priority: "medium",
+        issueNumber: counter, identifier: `W-${counter}-${randomUUID().slice(0, 4)}`,
+      });
+      await db.insert(issueRelations).values({ companyId: s.companyId, issueId: s.terminalId, relatedIssueId: id, type: "blocks" });
+    }
+    const { calls, result } = await run(s.companyId);
+    expect(calls).toEqual([]);
+    expect(result.alreadyWoken).toBe(1);
+    const [row] = await db.select({ priority: issues.priority }).from(issues).where(eq(issues.id, s.terminalId));
+    expect(row?.priority).toBe("high");
+    await run(s.companyId);
+    const audits = await db.select({ id: activityLog.id }).from(activityLog)
+      .where(eq(activityLog.action, "issue.priority_raised_by_chain_impact"));
+    expect(audits).toHaveLength(1);
+  });
+
+  it("does not overwrite a newer operator priority or record a stale audit (AGE-8473)", async () => {
+    const s = await seed("todo");
+    await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, s.terminalId));
+    const promoted = await promoteTerminalBlockerPriority(db, {
+      companyId: s.companyId, issueId: s.terminalId, agentId: s.agentId,
+      status: "todo", priority: "medium",
+    }, 5, NOW);
+    expect(promoted).toBe(false);
+    const [row] = await db.select({ priority: issues.priority }).from(issues).where(eq(issues.id, s.terminalId));
+    expect(row?.priority).toBe("critical");
+    const audits = await db.select({ id: activityLog.id }).from(activityLog)
+      .where(eq(activityLog.action, "issue.priority_raised_by_chain_impact"));
+    expect(audits).toHaveLength(0);
   });
 
   it("raises priority and reports dependents for a leaf blocking 5+ tasks (AGE-8473)", async () => {
