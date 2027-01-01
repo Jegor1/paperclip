@@ -56,3 +56,12 @@ it("keeps the allowlist sandbox proxy in the Codex shell so API calls leave the 
   for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"]) expect(names).toContain(key);
   expect(codexShellEnvironmentKeys({}, {}, false)).not.toContain("HTTP_PROXY");
 });
+
+it("excludes inherited all-proxy names in the local network sandbox", () => {
+  const environment = { HTTPS_PROXY: "https://untrusted-host-proxy", ALL_PROXY: "socks5://host-proxy", all_proxy: "socks5://host-proxy" };
+  const normal = codexShellEnvironmentKeys(environment, {}, false);
+  const sandboxed = codexShellEnvironmentKeys(environment, {}, false, { sandboxNetworkProxy: true });
+  expect(normal).toContain("ALL_PROXY");
+  expect(sandboxed).not.toContain("ALL_PROXY");
+  expect(sandboxed).not.toContain("all_proxy");
+});

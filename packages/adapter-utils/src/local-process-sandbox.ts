@@ -340,10 +340,63 @@ server.listen(${SANDBOX_PROXY_PORT}, "127.0.0.1", () => {
   return source.trimStart();
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+async function createSshProxyWrapper(tempDir: string): Promise<string | null> {
+  const ssh = (await Promise.all(["/usr/bin/ssh", "/bin/ssh"].map(async (candidate) =>
+    (await pathExists(candidate)) ? candidate : null))).find(Boolean);
+  if (!ssh) return null;
+
+  const binDir = path.join(tempDir, "bin");
+  const proxyCommandPath = path.join(tempDir, "ssh-proxy.cjs");
+  await fs.mkdir(binDir);
+  await fs.writeFile(proxyCommandPath, `
+const net = require("node:net");
+const [host, port] = process.argv.slice(2);
+if (!host || /[\\s\\r\\n]/.test(host) || !/^\\d+$/.test(port || "")) process.exit(2);
+const authority = host.includes(":") ? "[" + host + "]:" + port : host + ":" + port;
+const socket = net.connect(${SANDBOX_PROXY_PORT}, "127.0.0.1", () => {
+  socket.write("CONNECT " + authority + " HTTP/1.1\\r\\nHost: " + authority + "\\r\\n\\r\\n");
+});
+let header = Buffer.alloc(0);
+socket.setTimeout(15000, () => socket.destroy(new Error("SSH proxy connection timed out")));
+socket.on("data", function onHeader(chunk) {
+  header = Buffer.concat([header, chunk]);
+  const end = header.indexOf("\\r\\n\\r\\n");
+  if (end < 0) {
+    if (header.length > 8192) socket.destroy(new Error("SSH proxy response too large"));
+    return;
+  }
+  const status = header.subarray(0, end).toString("ascii").split("\\r\\n", 1)[0];
+  if (!/^HTTP\\/1\\.[01] 200(?: |$)/.test(status)) {
+    process.stderr.write("SSH target denied or unavailable through Paperclip proxy\\n");
+    process.exitCode = 1;
+    socket.destroy();
+    return;
+  }
+  socket.setTimeout(0);
+  socket.off("data", onHeader);
+  const remaining = header.subarray(end + 4);
+  if (remaining.length) process.stdout.write(remaining);
+  process.stdin.pipe(socket);
+  socket.pipe(process.stdout);
+});
+socket.on("error", (error) => { process.stderr.write("SSH proxy: " + error.message + "\\n"); process.exitCode = 1; });
+`, { mode: 0o500 });
+  const proxyCommand = `${shellQuote(process.execPath)} ${shellQuote(proxyCommandPath)} %h %p`;
+  await fs.writeFile(path.join(binDir, "ssh"),
+    `#!/bin/sh\nexec ${shellQuote(ssh)} -o ${shellQuote(`ProxyCommand=${proxyCommand}`)} "$@"\n`,
+    { mode: 0o500 });
+  return binDir;
+}
+
 export async function buildLocalProcessSandboxSpawnTarget(input: {
   executable: string;
   args: string[];
   cwd: string;
+  env?: Record<string, string | undefined>;
   options: LocalProcessSandboxOptions;
 }): Promise<LocalProcessSandboxSpawnTarget> {
   if (process.platform !== "linux") {
@@ -383,6 +436,7 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
   const args = ["--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts"];
   const env: Record<string, string | undefined> = {};
   let cleanup: (() => Promise<void>) | undefined;
+  let sshWrapperDir: string | null = null;
   let executable = input.executable;
   let executableArgs = input.args;
 
@@ -434,6 +488,7 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
       const socketPath = path.join(tempDir, "proxy.sock");
       const bridgePath = path.join(tempDir, "bridge.cjs");
       await fs.writeFile(bridgePath, await createNetworkProxyBridge(), { mode: 0o500 });
+      sshWrapperDir = await createSshProxyWrapper(tempDir);
       const proxy = await startNetworkAllowlistProxy(
         input.options.networkAllowlist ?? [],
         input.options.networkTrustedUrls ?? [],
@@ -451,12 +506,14 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
       };
     }
   } else {
-    args.push("--bind", "/", "/");
+    // OpenSSH needs usable device nodes, including /dev/null, in the network-only namespace.
+    args.push("--bind", "/", "/", "--dev-bind", "/dev", "/dev");
     if (networkScope === "allowlist") {
       const tempDir = await createNetworkProxyTempDir();
       const socketPath = path.join(tempDir, "proxy.sock");
       const bridgePath = path.join(tempDir, "bridge.cjs");
       await fs.writeFile(bridgePath, await createNetworkProxyBridge(), { mode: 0o500 });
+      sshWrapperDir = await createSshProxyWrapper(tempDir);
       const proxy = await startNetworkAllowlistProxy(
         input.options.networkAllowlist ?? [],
         input.options.networkTrustedUrls ?? [],
@@ -486,6 +543,7 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
     env.HTTPS_PROXY = proxyUrl;
     env.http_proxy = proxyUrl;
     env.https_proxy = proxyUrl;
+    if (sshWrapperDir) env.PATH = `${sshWrapperDir}:${input.env?.PATH || process.env.PATH || "/usr/bin:/bin"}`;
   }
 
   args.push("--chdir", cwd, "--", executable, ...executableArgs);
