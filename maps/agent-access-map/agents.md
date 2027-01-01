@@ -469,7 +469,7 @@ API: `present` — `POST /api/agent-proxy-approvals`, `GET /api/agent-proxy-appr
 
 Agent access: `partial` — an assigned, run-bound agent can create and inspect its own request and revoke it through REST/native API. An agent key cannot approve or read target environment values.
 
-Policy: creation checks current task checkout/execution run and company; approval requires the addressed active Board member's browser session. Target company, name, adapter type, action version and configuration revision are rechecked transactionally. Only the four fixed proxy keys can change; responses contain no configuration values.
+Policy: creation checks current task checkout/execution run, company, target name Archivio 3, and an active writable approver; approval requires the addressed member's browser session. Target company, name, adapter type, action version and configuration revision are rechecked transactionally. Only the four fixed proxy keys can change; responses contain no configuration values.
 
 Evidence: `source-only` — [routes](../../server/src/routes/agent-proxy-approvals.ts), [service](../../server/src/services/agent-proxy-approvals.ts), [schema](../../packages/db/src/schema/agent_proxy_approvals.ts).
 

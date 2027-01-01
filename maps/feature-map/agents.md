@@ -148,7 +148,7 @@ adoption can require an explicit reset of existing sessions.
 
 ### `agent-proxy-approval`
 
-Open the personal `/agent-proxy-approvals/:id` link from the task. After signing in as the addressed Board member, inspect the agent name and approve once. Reopen the link to see the resolved state. If the agent configuration changed, the page withholds Approve; the creator must issue a new request. No CLI challenge or Board token is involved.
+Open the personal `/agent-proxy-approvals/:id` link from the task. After signing in as the addressed Board member, inspect the agent name, company ID, task ID and agent ID, then approve once. Reopen the link to see the resolved state. If the agent configuration changed, the page withholds Approve; the creator must issue a new request. No CLI challenge or Board token is involved.
 
 ### `organization`
 
