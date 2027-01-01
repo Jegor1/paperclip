@@ -96,7 +96,7 @@ GRANT SELECT, INSERT, UPDATE ON verifica.issue_verifiche TO paperclip_crea_task;
 GRANT SELECT ON verifica.revisioni, verifica.da_ricontrollare TO paperclip_crea_task;
 GRANT EXECUTE ON FUNCTION verifica.estrai_sezione(text) TO paperclip_crea_task;
 GRANT USAGE ON SCHEMA public TO paperclip_crea_task;
-GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_approvals TO paperclip_crea_task;
+GRANT SELECT ON public.issues, public.agents, public.approvals, public.issue_approvals, public.companies TO paperclip_crea_task;
 
 -- Il ruolo dell'app non deve poter scavalcare permessi e trigger. Da superuser lo fa tutto: si declassa
 -- solo con -v declassa_app=1 e solo se resta un altro superuser con login.

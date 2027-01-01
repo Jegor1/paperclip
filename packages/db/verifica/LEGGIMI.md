@@ -95,23 +95,22 @@ nella cronologia della shell e con `log_statement` nei log.
 ## API e UI (AGE-5951)
 
 Il server legge la Verifica da `verifica.issue_verifiche` con la connessione ordinaria e invia le scritture
-al demone locale tramite il socket Unix `PAPERCLIP_CREA_TASK_SOCKET` (`server/src/services/verifica-store.ts`).
+al demone locale tramite il socket Unix `PAPERCLIP_CREA_TASK_SOCKET` oppure, per AGE-12202, tramite
+`PAPERCLIP_CREA_TASK_SERVICE_URL` su 127.0.0.1 (`server/src/services/verifica-store.ts`).
 Il server non legge il file URL né apre la connessione `paperclip_crea_task`; il demone gira come utente dedicato,
 legge il file `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` e usa la connessione esclusiva.
 Nessuna rotta accetta un URL, un ruolo o un attore dal corpo: l'attore è sempre quello autenticato (`req.actor`).
-Senza il socket il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la tabella, se
-c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il server senza il socket non parte.
+Senza uno dei due servizi il server resta sulla regola di AGE-5163 (sezione nella descrizione, immutabile) e la
+tabella, se c'è, è in sola lettura. Con `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria` il server senza servizio non parte.
 
-Con il socket (o con `obbligatoria`) ogni prima scrittura è obbligatoria: la riga si scrive con la connessione
-esclusiva prima del commit del task, e se la connessione manca o fallisce (password scaduta, rete) la richiesta
-riceve **503** (`verifica_scrittura_fallita`, `verifica_scrittura_non_configurata`) e il task non nasce né cambia.
-Non c'è mai un 201/200 senza la riga autorevole. Le due connessioni però non condividono il commit: se dopo la
-scrittura il task non arriva al commit (anche nella transazione di chi chiama `create`), la riga resta, e il DB non
-la lascia cancellare. Non può diventare la Verifica di un altro testo:
+Con la scrittura esclusiva obbligatoria, il task viene confermato prima della chiamata a crea-task. Il servizio
+può quindi confrontare la prima Verifica con la descrizione del task già visibile. Un ID inesistente è rifiutato
+anche se l'azienda esiste. Se la connessione manca o fallisce, l'API risponde **503**
+(`verifica_scrittura_fallita`, `verifica_scrittura_non_configurata`); il task già confermato resta con la sezione
+`## Verifica` nella descrizione, da recuperare. Non c'è mai un 201 senza la riga autorevole.
 
-- alla creazione, un nuovo tentativo con lo stesso `issue_id` e lo stesso testo la riusa; con un testo (o
-  un'azienda) diverso riceve **409** `verifica_presente_diversa` e la riga resta com'era. Con gli id generati dal
-  server la riga resta solo come storico, senza nessun task che la legga;
+- alla creazione, un nuovo tentativo con lo stesso `issue_id` e lo stesso testo riusa la riga; con un testo (o
+  un'azienda) diverso riceve **409** `verifica_presente_diversa` e la riga resta com'era;
 - su un task che esiste già (prima PATCH, `POST /verifica`) la riga è la sua Verifica autorevole e ogni lettura la
   mostra: lo stesso testo completa la copia nella descrizione, un testo diverso è una modifica (403 o 409).
 
@@ -120,7 +119,7 @@ Le righe senza task si contano con
 
 | percorso | cosa succede |
 |---|---|
-| `POST /api/companies/:id/issues` (CLI `paperclipai issue create`, `pc.crea_task`) | la sezione `## Verifica` della descrizione diventa la riga in tabella, `origine = 'crea-task'`, nella stessa transazione del task; 503 e nessun task se la scrittura non riesce |
+| `POST /api/companies/:id/issues` (CLI `paperclipai issue create`, `pc.crea_task`) | la sezione `## Verifica` della descrizione diventa la riga in tabella, `origine = 'crea-task'`, dopo il commit del task; 503 e task da recuperare se la scrittura non riesce |
 | `POST /api/issues/:id/verifica` `{testo}` | solo prima scrittura, su un task che non ne ha; 409 se c'è già; 503 e niente cambia se la scrittura non riesce |
 | `GET /api/issues/:id` e `GET /api/issues/:id/verifica` | campo `verifica` `{testo, fonte, versione, origine, scrittaIl, aggiornataIl}`; la sezione della descrizione è sempre quella della tabella |
 | `PATCH /api/issues/:id` senza la sezione | la descrizione ordinaria si salva, il server rimette in fondo la Verifica uguale |
@@ -171,3 +170,35 @@ scrive il KO nel formato `DEMERITO AGE-n «<agente>» gravità 2: KO Verifica mo
 di sistema (`author_agent_id` nullo). `impiegato.py` lo legge come demerito del board e lo dà all'agente nominato.
 Lo conta una volta sola per commento (`commento_id`), e il server scrive un commento per ogni tentativo respinto.
 Il commento non contiene una riga `VALUTAZIONE`, così il KO non finisce anche su chi ha chiuso il task.
+
+### Servizio crea-task separato (AGE-12202, opzione 2)
+
+Server e agenti girano come lo stesso utente, quindi la credenziale non può stare nel server. Sta in un piccolo
+servizio sulla stessa macchina (`server/src/services/crea-task-service.ts`, avvio `server/dist/crea-task-main.js`)
+con un utente di sistema suo. Il server lo chiama via HTTP su 127.0.0.1 (`PAPERCLIP_CREA_TASK_SERVICE_URL`): cambia
+solo `configureVerificaWriterFromEnv`. Con l'URL il server non apre più nessuna connessione `paperclip_crea_task`
+e il controllo `assertCredentialIsolated` non serve (nessun file di credenziale lato server); la scrittura è
+sempre obbligatoria (nessun task con Verifica nasce se il servizio non risponde: 503).
+
+Il servizio non si fida del chiamante, perché gli agenti arrivano a 127.0.0.1 come il server. Ogni scrittura è
+ricontrollata nel DB, con la sua connessione:
+
+- `POST /verifica/update-approved`: serve una richiesta `verification_change` approvata, collegata a quel task e a
+  quell'azienda, con quel testo come proposta, che parte dalla Verifica attuale (una richiesta già applicata non
+  si ripete), decisa dalla board o da un agente di vendor diverso dal richiedente (non il richiedente stesso);
+- `POST /verifica/insert`: la riga non deve esserci già e il task deve esistere. Se è nato da meno di 5 minuti,
+  la Verifica deve coincidere con la sua descrizione nel DB; altrimenti serve `approvalId` di una richiesta
+  approvata valida. Un task inesistente riceve 403 senza creare righe. `POST /verifica` su un task vecchio senza
+  riga richiede la richiesta approvata.
+
+Per Sicurezza e IT:
+
+| cosa | valore |
+|---|---|
+| utente di sistema | `paperclip-crea-task` (`useradd --system --no-create-home --shell /usr/sbin/nologin`), né `agenzia` né l'utente del server |
+| credenziale | `/etc/paperclip/crea-task-db-url`, root:root `0600`, contiene l'URL `postgres://paperclip_crea_task:<password>@<host>:<porta>/<db>`; entra nel servizio con `LoadCredential=crea-task-db-url:` (`$CREDENTIALS_DIRECTORY/crea-task-db-url`, solo di quell'utente) |
+| unit systemd | `packages/db/verifica/crea-task.service.example` |
+| variabili del servizio | `PAPERCLIP_CREA_TASK_PORT` (default 3199); in alternativa alla credenziale systemd `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` |
+| variabili del server | `PAPERCLIP_CREA_TASK_SERVICE_URL=http://127.0.0.1:3199` e `PAPERCLIP_VERIFICA_SEPARATA=obbligatoria`; il server non deve avere `PAPERCLIP_CREA_TASK_DATABASE_URL_FILE` |
+| ascolto | solo 127.0.0.1 (il codice rifiuta altri indirizzi) |
+| password del ruolo | `password-crea-task.sh` da root, come prima; poi `controlla-confine.sh` |

@@ -14,6 +14,7 @@ import type { Db } from "@paperclipai/db";
 import { conflict, HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeVerificaText, parseVerifica, replaceVerificaSection } from "./issue-verification.js";
+import { createHttpVerificaWriter } from "./crea-task-service.js";
 import { createSocketVerificaWriter } from "./verifica-socket.js";
 
 export type StoredVerifica = {
@@ -86,10 +87,10 @@ export async function readStoricoVerifica(db: Db, issueId: string): Promise<Arra
 
 /**
  * Con la scrittura esclusiva accesa il server non parte se il confine nel DB è aperto o non installato
- * (verifica.stato_confine, messa da irrigidisci.sql) (AGE-6934). Senza socket non controlla niente.
+ * (verifica.stato_confine, messa da irrigidisci.sql) (AGE-6934). Senza demone non controlla niente.
  */
 export async function assertVerificaBoundary(db: Db, env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  if (!env.PAPERCLIP_CREA_TASK_SOCKET?.trim()) return;
+  if (!env.PAPERCLIP_CREA_TASK_SOCKET?.trim() && !env.PAPERCLIP_CREA_TASK_SERVICE_URL?.trim()) return;
   let rows: Array<Record<string, unknown>>;
   try {
     rows = rowsOf(await db.execute(sql`select controllo, ok, dettaglio from verifica.stato_confine(session_user)`));
@@ -136,7 +137,7 @@ export type VerificaWriter = {
    * Prima scrittura (alla creazione, o su un task che non ce l'ha). Se la riga c'è già (task che ha la sua Verifica,
    * o riga rimasta da un tentativo il cui commit non è riuscito) non la tocca e dice se il testo è lo stesso.
    */
-  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
+  insert(input: { issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null; approvalId?: string | null }): Promise<"scritta" | "uguale" | "diversa">;
   /** Modifica approvata da un vendor diverso (o da Jegor). */
   updateApproved(input: { issueId: string; testo: string; approvalId: string }): Promise<void>;
 };
@@ -157,17 +158,15 @@ export function setVerificaWriter(next: VerificaWriter | null, options: { requir
 
 /**
  * Prima scrittura della Verifica (creazione del task, o prima Verifica di un task che non l'aveva). Si chiama per
- * ultima prima del commit del task: se la scrittura esclusiva non riesce l'errore risale e il task non nasce (né
- * cambia), così nessuna risposta 201/200 arriva senza la riga autorevole. Senza connessione esclusiva, e se non è
- * richiesta, il server resta esplicitamente sulla regola della descrizione (AGE-5163).
+ * dopo il commit del task: il servizio privilegiato deve poter leggere il task nel DB prima di autorizzarla.
+ * Se la scrittura non riesce l'API risponde 503, ma il task già confermato conserva la sezione nella descrizione.
+ * Senza connessione esclusiva, e se non è richiesta, resta la regola della descrizione (AGE-5163).
  *
- * Le due connessioni non condividono il commit: se il task non arriva al commit dopo la scrittura, la riga resta.
- * Non la si può cancellare (il DB lo vieta), quindi non deve poter diventare la Verifica di un altro testo: un nuovo
- * tentativo sullo stesso task con lo stesso testo la riusa ("gia-presente"), con un testo diverso riceve 409 e la
- * riga resta com'era.
+ * Le due connessioni non condividono il commit; la riga autorevole viene scritta solo per un task già visibile.
+ * Un nuovo tentativo con lo stesso testo riusa la riga ("gia-presente"); con un testo diverso riceve 409.
  */
 export async function writeFirstVerifica(input: {
-  issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null;
+  issueId: string; companyId: string; testo: string; agentId?: string | null; userId?: string | null; approvalId?: string | null;
 }): Promise<"scritta" | "gia-presente" | "non-configurata"> {
   if (!writer) {
     if (!required) return "non-configurata";
@@ -193,14 +192,21 @@ export async function writeFirstVerifica(input: {
  * All'avvio: configura il client del demone. Il server non apre una connessione crea-task e non legge il suo URL.
  */
 export function configureVerificaWriterFromEnv(env: NodeJS.ProcessEnv = process.env) {
+  const serviceUrl = env.PAPERCLIP_CREA_TASK_SERVICE_URL?.trim();
   const socket = env.PAPERCLIP_CREA_TASK_SOCKET?.trim();
-  required = Boolean(socket) || env.PAPERCLIP_VERIFICA_SEPARATA?.trim() === "obbligatoria";
+  required = Boolean(serviceUrl || socket) || env.PAPERCLIP_VERIFICA_SEPARATA?.trim() === "obbligatoria";
   writer = null;
   if (env.PAPERCLIP_CREA_TASK_DATABASE_URL_FILE?.trim()) {
     throw new Error("PAPERCLIP_CREA_TASK_DATABASE_URL_FILE è riservato al demone: rimuoverlo dall'ambiente del server");
   }
+  if (serviceUrl && socket) throw new Error("Configura solo uno fra PAPERCLIP_CREA_TASK_SERVICE_URL e PAPERCLIP_CREA_TASK_SOCKET");
+  if (serviceUrl) {
+    writer = createHttpVerificaWriter(serviceUrl);
+    logger.info("Verifica separata: scrittura esclusiva delegata al servizio crea-task HTTP");
+    return writer;
+  }
   if (!socket && required) {
-    throw new Error("PAPERCLIP_VERIFICA_SEPARATA=obbligatoria senza PAPERCLIP_CREA_TASK_SOCKET: il server non parte");
+    throw new Error("PAPERCLIP_VERIFICA_SEPARATA=obbligatoria senza PAPERCLIP_CREA_TASK_SERVICE_URL o PAPERCLIP_CREA_TASK_SOCKET: il server non parte");
   }
   if (!socket) {
     logger.info("Verifica separata: scrittura esclusiva non configurata, resta la regola sulla descrizione (AGE-5163)");

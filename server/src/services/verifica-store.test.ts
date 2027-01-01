@@ -49,8 +49,18 @@ describe("configurazione del server", () => {
       .toThrow(/riservato al demone/);
   });
 
-  it("fallisce esplicitamente senza socket quando la Verifica separata è obbligatoria", () => {
+  it("usa il servizio HTTP locale senza aprire il file URL di crea-task", () => {
+    expect(configureVerificaWriterFromEnv({ PAPERCLIP_CREA_TASK_SERVICE_URL: "http://127.0.0.1:3199" }))
+      .toBe(getVerificaWriter());
+    expect(getVerificaWriter()).not.toBeNull();
+    expect(() => configureVerificaWriterFromEnv({
+      PAPERCLIP_CREA_TASK_SERVICE_URL: "http://127.0.0.1:3199",
+      PAPERCLIP_CREA_TASK_SOCKET: "/run/paperclip-crea-task/socket",
+    })).toThrow(/solo uno/);
+  });
+
+  it("fallisce esplicitamente senza servizio quando la Verifica separata è obbligatoria", () => {
     expect(() => configureVerificaWriterFromEnv({ PAPERCLIP_VERIFICA_SEPARATA: "obbligatoria" }))
-      .toThrow(/senza PAPERCLIP_CREA_TASK_SOCKET/);
+      .toThrow(/senza PAPERCLIP_CREA_TASK_SERVICE_URL o PAPERCLIP_CREA_TASK_SOCKET/);
   });
 });

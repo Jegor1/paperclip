@@ -1,0 +1,26 @@
+# /etc/systemd/system/paperclip-crea-task.service  (esempio, AGE-12202)
+# Utente di sistema SUO: non è `agenzia` e non è l'utente del server Paperclip.
+#   useradd --system --no-create-home --shell /usr/sbin/nologin paperclip-crea-task
+# Credenziale: file di root 0600, letto da systemd e passato al servizio in una cartella privata.
+#   install -m 0600 -o root -g root /dev/null /etc/paperclip/crea-task-db-url
+#   (dentro: postgres://paperclip_crea_task:<password>@<host>:<porta>/<db>; password messa da password-crea-task.sh)
+[Unit]
+Description=Paperclip crea-task (scrittura esclusiva della Verifica)
+After=network-online.target postgresql.service
+
+[Service]
+User=paperclip-crea-task
+Group=paperclip-crea-task
+LoadCredential=crea-task-db-url:/etc/paperclip/crea-task-db-url
+Environment=PAPERCLIP_CREA_TASK_PORT=3199
+ExecStart=/usr/bin/node /opt/paperclip/server/dist/crea-task-main.js
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

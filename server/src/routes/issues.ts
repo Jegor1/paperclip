@@ -41,7 +41,7 @@ import { parseObject } from "../adapters/utils.js";
 import { registerIssueVerificationRoutes, rejectVerificaTamper } from "./issue-verification.js";
 import { agentBlockersGuardError, agentHumanAssignmentError } from "../services/issue-agent-guards.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
-import { assertCancelReason, assertClosingProofs, companyRequiresIssueVerification, evaluateVerificaPatch } from "../services/issue-verification.js";
+import { assertCancelReason, assertClosingProofs, companyRequiresIssueVerification, evaluateVerificaPatch, parseVerifica } from "../services/issue-verification.js";
 import { extractCancellationReason } from "../services/issue-blocker-outcome.js";
 import { verificaView, withAuthoritativeVerifica, writeFirstVerifica } from "../services/verifica-store.js";
 import { agentStatuses, listChainTargets, resumeChain } from "../services/issue-catena.js";
@@ -15050,16 +15050,20 @@ export function issueRoutes(
           deduplicationReason = reason;
         },
       };
+      let verificationAfterCommit = false;
       const createAcceptedIssue = (data: typeof createInput) => {
         if (isDirectMcpAgent(req)) {
+          verificationAfterCommit = true;
           return db.transaction(async tx => {
             await lockAgentMcpMutation(tx, companyId, req.actor, "create_task");
             return svc.create(companyId, data, tx);
           });
         }
         if (!subscription && (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? ""))) {
+          verificationAfterCommit = false;
           return svc.create(companyId, data);
         }
+        verificationAfterCommit = true;
         return db.transaction(async tx => {
           // Wait for any in-flight delivery before taking the company issue counter lock.
           const group = subscription
@@ -15090,6 +15094,13 @@ export function issueRoutes(
         const { originKind: _onboardingOriginKind, ...ordinaryCreateInput } =
           createInput;
         issue = await createAcceptedIssue(ordinaryCreateInput);
+      }
+      if (verificationAfterCommit && !deduplicationReason) {
+        const verifica = parseVerifica(issue.description);
+        if (verifica.count === 1 && verifica.text) {
+          await writeFirstVerifica({ issueId: issue.id, companyId, testo: verifica.text,
+            agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null });
+        }
       }
       for (const pub of createChannelPublications) {
         publishActivity(pub);
