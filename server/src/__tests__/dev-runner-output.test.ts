@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createCapturedOutputBuffer, parseJsonResponseWithLimit } from "../../../scripts/dev-runner-output.mjs";
+import { createCapturedOutputBuffer, parseJsonResponseWithLimit } from "../../../scripts/dev-runner-output.ts";
 
 describe("createCapturedOutputBuffer", () => {
   it("keeps small output unchanged", () => {
@@ -32,7 +32,7 @@ describe("createCapturedOutputBuffer", () => {
       headers: { "content-type": "application/json" },
     });
 
-    await expect(parseJsonResponseWithLimit<{ ok: boolean }>(response, 64)).resolves.toEqual({ ok: true });
+    await expect(parseJsonResponseWithLimit(response, 64)).resolves.toEqual({ ok: true });
   });
 
   it("rejects oversized JSON responses before parsing them", async () => {

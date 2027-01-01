@@ -71,6 +71,9 @@ const external = resolveExternalTestDatabaseUrl("PAPERCLIP_BACKLOG_BLOCKER_MIGRA
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
+// Su agenzia un task nuovo senza «## Verifica» non passa a «in lavorazione» (AGE-5163): i task di prova la hanno.
+const VERIFICA = "Task di prova.\n\n## Verifica\n- la migrazione lascia il task coerente";
+
 describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -116,16 +119,16 @@ describeEmbeddedPostgres("backlogBlockerMigrationService", () => {
       blockedByGeneric: randomUUID(),
     };
     await db.insert(issues).values([
-      { id: ids.reminder, companyId, identifier: `${prefix}-1`, issueNumber: 1, title: "Promemoria 2026-12-05 · avviare build QA alle 12:45", status: "backlog", priority: "medium" },
-      { id: ids.jegor, companyId, identifier: `${prefix}-2`, issueNumber: 2, title: "Per Jegor · collegare GA4", status: "backlog", priority: "medium" },
-      { id: ids.realWork, companyId, identifier: `${prefix}-3`, issueNumber: 3, title: "Prerequisito vero", status: "todo", priority: "medium", assigneeAgentId: agentId },
-      { id: ids.blockedByReminder, companyId, identifier: `${prefix}-4`, issueNumber: 4, title: "Build QA", status: "blocked", priority: "medium", assigneeAgentId: agentId },
-      { id: ids.blockedByJegor, companyId, identifier: `${prefix}-5`, issueNumber: 5, title: "Dashboard", status: "blocked", priority: "medium", assigneeAgentId: agentId },
-      { id: ids.blockedByBoth, companyId, identifier: `${prefix}-6`, issueNumber: 6, title: "Doppio blocco", status: "blocked", priority: "medium", assigneeAgentId: agentId },
-      { id: ids.untouched, companyId, identifier: `${prefix}-7`, issueNumber: 7, title: "Bloccato da lavoro vero", status: "blocked", priority: "medium", assigneeAgentId: agentId },
-      { id: ids.unowned, companyId, identifier: `${prefix}-8`, issueNumber: 8, title: "Senza agente", status: "blocked", priority: "medium" },
-      { id: ids.generic, companyId, identifier: `${prefix}-9`, issueNumber: 9, title: "Implementare promemoria automatici per email", status: "backlog", priority: "medium" },
-      { id: ids.blockedByGeneric, companyId, identifier: `${prefix}-10`, issueNumber: 10, title: "Dipende da prerequisito", status: "blocked", priority: "medium", assigneeAgentId: agentId },
+      { id: ids.reminder, companyId, identifier: `${prefix}-1`, issueNumber: 1, title: "Promemoria 2026-12-05 · avviare build QA alle 12:45", status: "backlog", priority: "medium", description: VERIFICA },
+      { id: ids.jegor, companyId, identifier: `${prefix}-2`, issueNumber: 2, title: "Per Jegor · collegare GA4", status: "backlog", priority: "medium", description: VERIFICA },
+      { id: ids.realWork, companyId, identifier: `${prefix}-3`, issueNumber: 3, title: "Prerequisito vero", status: "todo", priority: "medium", description: VERIFICA, assigneeAgentId: agentId },
+      { id: ids.blockedByReminder, companyId, identifier: `${prefix}-4`, issueNumber: 4, title: "Build QA", status: "blocked", priority: "medium", description: VERIFICA, assigneeAgentId: agentId },
+      { id: ids.blockedByJegor, companyId, identifier: `${prefix}-5`, issueNumber: 5, title: "Dashboard", status: "blocked", priority: "medium", description: VERIFICA, assigneeAgentId: agentId },
+      { id: ids.blockedByBoth, companyId, identifier: `${prefix}-6`, issueNumber: 6, title: "Doppio blocco", status: "blocked", priority: "medium", description: VERIFICA, assigneeAgentId: agentId },
+      { id: ids.untouched, companyId, identifier: `${prefix}-7`, issueNumber: 7, title: "Bloccato da lavoro vero", status: "blocked", priority: "medium", description: VERIFICA, assigneeAgentId: agentId },
+      { id: ids.unowned, companyId, identifier: `${prefix}-8`, issueNumber: 8, title: "Senza agente", status: "blocked", priority: "medium", description: VERIFICA },
+      { id: ids.generic, companyId, identifier: `${prefix}-9`, issueNumber: 9, title: "Implementare promemoria automatici per email", status: "backlog", priority: "medium", description: VERIFICA },
+      { id: ids.blockedByGeneric, companyId, identifier: `${prefix}-10`, issueNumber: 10, title: "Dipende da prerequisito", status: "blocked", priority: "medium", description: VERIFICA, assigneeAgentId: agentId },
     ]);
     await db.insert(issueRelations).values([
       { companyId, issueId: ids.reminder, relatedIssueId: ids.blockedByReminder, type: "blocks" },

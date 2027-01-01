@@ -1,3 +1,4 @@
+import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { agents, projects, type Db } from "@paperclipai/db";
 import { trustAuthorizationPolicySchema, type AgentProjectAccess } from "@paperclipai/shared";
@@ -23,7 +24,7 @@ export async function readAgentProjectAccess(db: Db, actor: AuthorizationActor, 
 
 /** An additive operation under the agent row lock, never a stale policy replacement. */
 export async function addAgentProjectAccess(db: Db, actor: AuthorizationActor, companyId: string, agentId: string, projectIds: string[]) {
-  if (actor.type !== "board") throw forbidden("Board access required");
+  if (actor.type !== "board") throw forbidden("User access required");
   const publications: ActivityPublication[] = [];
   const result = await db.transaction(async tx => {
     const [agent] = await tx.select().from(agents)
@@ -33,7 +34,7 @@ export async function addAgentProjectAccess(db: Db, actor: AuthorizationActor, c
     const access = accessService(transactionDb);
     const decision = await access.decide({ actor, action: "agents:create", resource: { type: "company", companyId } });
     if (!decision.allowed) throw forbidden(decision.explanation);
-    if (agent.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before board approval");
+    if (agent.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
     const permissions = normalizeAgentPermissions(agent.permissions);
     const parsedPolicy = trustAuthorizationPolicySchema.safeParse(permissions.authorizationPolicy ?? {});
     if (!parsedPolicy.success) throw conflict("The agent’s trust settings need review before adding project access.");
@@ -55,6 +56,7 @@ export async function addAgentProjectAccess(db: Db, actor: AuthorizationActor, c
     const added = requested.filter(id => !previous.includes(id));
     const next = [...previous, ...added];
     if (added.length) {
+      await notifyAttentionRetentionWork(tx, { companyId, sourceKind: "agent_error_alert" });
       await tx.update(agents).set({ permissions: { ...agent.permissions, authorizationPolicy: {
         ...policy, trustBoundary: { ...boundary, mode: "low_trust_review", companyId, projectIds: next },
       } }, updatedAt: new Date() }).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));

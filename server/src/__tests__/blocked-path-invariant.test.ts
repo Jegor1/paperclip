@@ -18,6 +18,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { seedDepartmentOwner } from "./helpers/department-owner.js";
 import { isStructuredUnblockDescriptor } from "../services/blocked-path.ts";
 import {
   BLOCKED_ORPHAN_REPAIR_ACTION,
@@ -97,7 +98,10 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
       id: agentId, companyId, name: "Dev", role: "engineer", status: "active",
       adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
     });
-    return { companyId, agentId, prefix };
+    // Open work always needs an active owner (AGE-8474): an unassigned orphan
+    // moved back to todo is routed to this department owner.
+    const departmentOwnerId = await seedDepartmentOwner(db, companyId);
+    return { companyId, agentId, prefix, departmentOwnerId };
   }
 
   describe("create", () => {
@@ -264,7 +268,7 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
 
   describe("orphan repair", () => {
     async function seedOrphans() {
-      const { companyId, agentId, prefix } = await seedCompany();
+      const { companyId, agentId, prefix, departmentOwnerId } = await seedCompany();
       const otherAgentId = randomUUID();
       await db.insert(agents).values({
         id: otherAgentId, companyId, name: "Dev2", role: "engineer", status: "active",
@@ -304,7 +308,7 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
         companyId, sourceIssueId: ids.withRecovery, kind: "active_run_watchdog", status: "escalated",
         ownerType: "board", cause: "test", fingerprint: randomUUID(), nextAction: "Decidere se riprendere",
       });
-      return { companyId, agentId, otherAgentId, ids };
+      return { companyId, agentId, otherAgentId, departmentOwnerId, ids };
     }
 
     function fakeHeartbeat() {
@@ -369,20 +373,20 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
 
     it("does not wake twice after an interruption between the queued wake and its marker", async () => {
       const { companyId, ids } = await seedOrphans();
-      const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanVague, ids.orphanClosedBlocker];
+      const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanUnassigned, ids.orphanVague, ids.orphanClosedBlocker];
       const heartbeat = queueHeartbeat(companyId, { crashAfterQueue: true });
       const repair = blockedOrphanRepairService(db, { heartbeat });
 
       const first = await repair.apply({ companyId });
       expect(first.orphans).toHaveLength(6);
-      expect(first.pendingWakes).toBe(5);
+      expect(first.pendingWakes).toBe(6);
       // The runs of those wakes finish before anyone retries.
       await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.companyId, companyId));
 
       heartbeat.state.crashAfterQueue = false;
       const second = await repair.apply({ companyId });
       expect(second.pendingWakes).toBe(0);
-      expect(second.wakesQueued).toBe(5);
+      expect(second.wakesQueued).toBe(6);
       const third = await repair.apply({ companyId });
       expect(third.wakesQueued).toBe(0);
 
@@ -392,18 +396,18 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
       const markers = await db.select().from(activityLog).where(and(
         eq(activityLog.companyId, companyId), eq(activityLog.action, BLOCKED_ORPHAN_WAKE_QUEUED_ACTION),
       ));
-      expect(markers).toHaveLength(5);
+      expect(markers).toHaveLength(6);
     });
 
     it("queues one wake per task when two --apply run concurrently", async () => {
       const { companyId, ids } = await seedOrphans();
-      const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanVague, ids.orphanClosedBlocker];
+      const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanUnassigned, ids.orphanVague, ids.orphanClosedBlocker];
       const repairA = blockedOrphanRepairService(db, { heartbeat: queueHeartbeat(companyId, { delayMs: 30 }) });
       const repairB = blockedOrphanRepairService(db, { heartbeat: queueHeartbeat(companyId, { delayMs: 30 }) });
 
       const [a, b] = await Promise.all([repairA.apply({ companyId }), repairB.apply({ companyId })]);
       expect(a.orphans.length + b.orphans.length).toBe(6);
-      expect(a.wakesQueued + b.wakesQueued).toBe(5);
+      expect(a.wakesQueued + b.wakesQueued).toBe(6);
       expect(a.pendingWakes + b.pendingWakes).toBe(0);
 
       const counts = await wakeRowsByIssue(companyId);
@@ -412,7 +416,7 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
       const markers = await db.select().from(activityLog).where(and(
         eq(activityLog.companyId, companyId), eq(activityLog.action, BLOCKED_ORPHAN_WAKE_QUEUED_ACTION),
       ));
-      expect(markers).toHaveLength(5);
+      expect(markers).toHaveLength(6);
     });
 
     it("previews orphans without writing", async () => {
@@ -432,13 +436,13 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
     });
 
     it("moves orphans to todo with audit and one wake per task to the assignee; idempotent", async () => {
-      const { companyId, agentId, otherAgentId, ids } = await seedOrphans();
+      const { companyId, agentId, otherAgentId, departmentOwnerId, ids } = await seedOrphans();
       const heartbeat = fakeHeartbeat();
       const repair = blockedOrphanRepairService(db, { heartbeat });
       const first = await repair.apply({ companyId });
       expect(first.applied).toBe(true);
       expect(first.orphans).toHaveLength(6);
-      expect(first.wakesQueued).toBe(5);
+      expect(first.wakesQueued).toBe(6);
       expect(first.pendingWakes).toBe(0);
 
       const statusOf = async (id: string) =>
@@ -449,15 +453,20 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
       for (const id of [ids.withOpenBlocker, ids.withDescriptor, ids.withRecovery]) {
         expect(await statusOf(id)).toBe("blocked");
       }
+      // The unassigned orphan does not become ownerless open work (AGE-8474).
+      const unassignedOwner = (await db.select({ a: issues.assigneeAgentId }).from(issues)
+        .where(eq(issues.id, ids.orphanUnassigned)))[0]?.a;
+      expect(unassignedOwner).toBe(departmentOwnerId);
       const descriptor = (await db.select({ d: issues.unblockDescriptor }).from(issues).where(eq(issues.id, ids.withDescriptor)))[0]?.d;
       expect(descriptor).toEqual({ owner: "board", action: CONCRETE_ACTION });
 
-      // One wake per repaired agent-assigned task, none for the unassigned one.
-      expect(heartbeat.calls).toHaveLength(5);
+      // One wake per repaired task; the unassigned one goes to the department owner (AGE-8474).
+      expect(heartbeat.calls).toHaveLength(6);
       const wakeIssueIds = heartbeat.calls.map((c) => c.opts.payload.issueId);
-      expect(new Set(wakeIssueIds).size).toBe(5);
+      expect(new Set(wakeIssueIds).size).toBe(6);
       expect(heartbeat.calls.filter((c) => c.agentId === otherAgentId)).toHaveLength(1);
       expect(heartbeat.calls.filter((c) => c.agentId === agentId)).toHaveLength(4);
+      expect(heartbeat.calls.filter((c) => c.agentId === departmentOwnerId)).toHaveLength(1);
       expect(heartbeat.calls.every((c) => typeof c.opts.idempotencyKey === "string")).toBe(true);
 
       const audit = await db.select().from(activityLog).where(eq(activityLog.action, BLOCKED_ORPHAN_REPAIR_ACTION));
@@ -467,7 +476,7 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
 
       const second = await repair.apply({ companyId });
       expect(second.orphans).toHaveLength(0);
-      expect(heartbeat.calls).toHaveLength(5);
+      expect(heartbeat.calls).toHaveLength(6);
       expect(await db.select().from(activityLog).where(eq(activityLog.action, BLOCKED_ORPHAN_REPAIR_ACTION))).toHaveLength(6);
     });
 
@@ -476,25 +485,25 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
         const { companyId, ids } = await seedOrphans();
         const heartbeat = flakyHeartbeat(mode);
         const repair = blockedOrphanRepairService(db, { heartbeat });
-        const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanVague, ids.orphanClosedBlocker];
+        const agentOrphans = [ids.orphanA, ids.orphanB, ids.orphanOther, ids.orphanUnassigned, ids.orphanVague, ids.orphanClosedBlocker];
 
         const first = await repair.apply({ companyId });
         expect(first.orphans).toHaveLength(6);
         expect(first.wakesQueued).toBe(0);
-        expect(first.wakesFailed).toBe(5);
-        expect(first.pendingWakes).toBe(5);
+        expect(first.wakesFailed).toBe(6);
+        expect(first.pendingWakes).toBe(6);
         const statusOf = async (id: string) =>
           (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, id)))[0]?.status;
         for (const id of agentOrphans) expect(await statusOf(id)).toBe("todo");
 
         const preview = await repair.preview({ companyId });
         expect(preview.orphans).toHaveLength(0);
-        expect(preview.pendingWakes).toBe(5);
+        expect(preview.pendingWakes).toBe(6);
 
         heartbeat.heal();
         const second = await repair.apply({ companyId });
         expect(second.orphans).toHaveLength(0);
-        expect(second.wakesQueued).toBe(5);
+        expect(second.wakesQueued).toBe(6);
         expect(second.pendingWakes).toBe(0);
 
         const third = await repair.apply({ companyId });
@@ -502,9 +511,9 @@ describeEmbeddedPostgres("blocked path invariant and orphan repair", () => {
         expect(third.pendingWakes).toBe(0);
 
         const queued = heartbeat.calls.filter((c) => c.queued);
-        expect(queued).toHaveLength(5);
+        expect(queued).toHaveLength(6);
         expect(queued.map((c) => c.opts.payload.issueId).sort()).toEqual([...agentOrphans].sort());
-        expect(heartbeat.calls).toHaveLength(10);
+        expect(heartbeat.calls).toHaveLength(12);
       });
     }
   });

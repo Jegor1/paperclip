@@ -6,14 +6,27 @@ import {
   approvals,
   heartbeatRuns,
   issueApprovals,
+  issueRelations,
   issueThreadInteractions,
   issueWorkProducts,
   issues,
 } from "@paperclipai/db";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { listIssueDependencyReadinessMap } from "../issues.js";
+import { visibleIssueCondition } from "../issue-visibility.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
+const ACTIVE_WAKEUP_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
+
+function sqlStringLiterals(values: readonly string[]) {
+  return sql.join(
+    values.map((value) => sql.raw(`'${value.replaceAll("'", "''")}'`)),
+    sql`, `,
+  );
+}
+
+const ACTIVE_RUN_STATUSES_SQL = sqlStringLiterals(ACTIVE_RUN_STATUSES);
+const ACTIVE_WAKEUP_STATUSES_SQL = sqlStringLiterals(ACTIVE_WAKEUP_STATUSES);
 
 export const DISPOSITION_REPAIR_MAX_ATTEMPTS = 5;
 export const DISPOSITION_REPAIR_BASE_DELAYS_MS = [0, 60_000, 120_000, 240_000, 480_000] as const;
@@ -86,6 +99,159 @@ export function dispositionRepairDelayMs(attempt: number, fingerprint: string) {
   );
 }
 
+export type DurableWaitingFacts = {
+  hasBlocker: boolean;
+  hasPendingInteraction: boolean;
+  hasPendingApproval: boolean;
+};
+
+export type ActiveRecoveryReadinessTarget = {
+  actionId: string;
+  companyId: string;
+  issueId: string;
+};
+
+export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
+  actionId: string;
+  hasOpenChild: boolean;
+  hasNewSourcePath: boolean;
+};
+
+function dispositionRepairDurablePathReason(issue: DispositionRepairIssue, facts: DurableWaitingFacts) {
+  return issue.assigneeUserId
+    ? "user_owner"
+    : facts.hasBlocker
+      ? "blocker"
+      : issue.monitorNextCheckAt && issue.monitorNextCheckAt.getTime() > Date.now()
+        ? "monitor"
+        : parseIssueExecutionState(issue.executionState)?.status === "pending"
+          ? "execution_stage"
+          : facts.hasPendingInteraction
+            ? "interaction"
+            : facts.hasPendingApproval
+              ? "approval"
+              : null;
+}
+
+export function resolveDispositionRepairDurableWaitingState(
+  issue: DispositionRepairIssue,
+  facts: DurableWaitingFacts,
+): Pick<DispositionRepairSourceState, "hasDurableWaitingPath" | "durablePathReason"> {
+  const durablePathReason = dispositionRepairDurablePathReason(issue, facts);
+  return { hasDurableWaitingPath: durablePathReason !== null, durablePathReason };
+}
+
+export async function readActiveRecoveryReadinessBatch(
+  db: Db,
+  targets: readonly ActiveRecoveryReadinessTarget[],
+): Promise<Map<string, ActiveRecoveryReadinessFacts>> {
+  const byActionId = new Map<string, ActiveRecoveryReadinessFacts>();
+  if (targets.length === 0) return byActionId;
+
+  const actionIds = targets.map((target) => target.actionId);
+  const companyIds = targets.map((target) => target.companyId);
+  const issueIds = targets.map((target) => target.issueId);
+
+  const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`with targets as (
+    select *
+    from unnest(
+      ${sql.param(actionIds)}::uuid[],
+      ${sql.param(companyIds)}::uuid[],
+      ${sql.param(issueIds)}::uuid[]
+    ) as t(action_id, company_id, issue_id)
+  ),
+  null_issue_active_wakes as materialized (
+    select
+      ${agentWakeupRequests.companyId} as company_id,
+      ${agentWakeupRequests.payload} ->> 'taskId' as task_id,
+      coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') as recovery_action_id
+    from ${agentWakeupRequests}
+    where ${agentWakeupRequests.companyId} in (select distinct company_id from targets)
+      and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
+      and (${agentWakeupRequests.payload} ->> 'issueId') is null
+      and (${agentWakeupRequests.payload} ->> 'taskId') is not null
+  )
+  select
+    target.action_id as "actionId",
+    exists (
+      select 1 from ${issueRelations}
+      inner join ${issues} on ${issues.companyId} = ${issueRelations.companyId}
+        and ${issues.id} = ${issueRelations.issueId}
+      where ${issueRelations.companyId} = target.company_id
+        and ${issueRelations.relatedIssueId} = target.issue_id
+        and ${issueRelations.type} = 'blocks'
+        and ${issues.status} not in ('done', 'cancelled')
+        and ${issues.hiddenAt} is null
+    ) as "hasBlocker",
+    exists (
+      select 1 from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = target.company_id
+        and ${issueThreadInteractions.issueId} = target.issue_id
+        and ${issueThreadInteractions.status} = 'pending'
+    ) as "hasPendingInteraction",
+    exists (
+      select 1 from ${issueApprovals}
+      inner join ${approvals} on ${issueApprovals.approvalId} = ${approvals.id}
+        and ${issueApprovals.companyId} = ${approvals.companyId}
+      where ${issueApprovals.companyId} = target.company_id
+        and ${approvals.companyId} = target.company_id
+        and ${issueApprovals.issueId} = target.issue_id
+        and ${approvals.status} in ('pending', 'revision_requested')
+    ) as "hasPendingApproval",
+    exists (
+      select 1 from ${issues}
+      where ${issues.companyId} = target.company_id
+        and ${issues.parentId} = target.issue_id
+        and ${visibleIssueCondition()}
+        and ${issues.status} not in ('done', 'cancelled')
+    ) as "hasOpenChild",
+    (
+      exists (
+        select 1 from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = target.company_id
+          and ${heartbeatRuns.status} in (${ACTIVE_RUN_STATUSES_SQL})
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = target.issue_id::text
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId', '') <> target.action_id::text
+      )
+      or exists (
+        select 1 from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = target.company_id
+          and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
+          and (${agentWakeupRequests.payload} ->> 'issueId') = target.issue_id::text
+          and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
+      )
+      or exists (
+        select 1 from null_issue_active_wakes wake
+        where wake.company_id = target.company_id
+          and wake.task_id = target.issue_id::text
+          and wake.recovery_action_id <> target.action_id::text
+      )
+    ) as "hasNewSourcePath"
+  from targets as target`);
+
+  for (const row of rows) {
+    byActionId.set(row.actionId, row);
+  }
+
+  // Same readiness rule as wake admission: a done blocker awaiting workspace
+  // finalization is still a durable wait (the query above only sees open ones).
+  const unblockedByCompany = new Map<string, ActiveRecoveryReadinessTarget[]>();
+  for (const target of targets) {
+    if (byActionId.get(target.actionId)?.hasBlocker !== false) continue;
+    const list = unblockedByCompany.get(target.companyId);
+    if (list) list.push(target);
+    else unblockedByCompany.set(target.companyId, [target]);
+  }
+  for (const [companyId, companyTargets] of unblockedByCompany) {
+    const readiness = await listIssueDependencyReadinessMap(db, companyId, companyTargets.map((target) => target.issueId));
+    for (const target of companyTargets) {
+      if ((readiness.get(target.issueId)?.unresolvedBlockerIssueIds.length ?? 0) === 0) continue;
+      byActionId.set(target.actionId, { ...byActionId.get(target.actionId)!, hasBlocker: true });
+    }
+  }
+  return byActionId;
+}
+
 export async function collectDispositionRepairSourceState(
   db: Db,
   input: {
@@ -98,8 +264,8 @@ export async function collectDispositionRepairSourceState(
   const [blockers, children, interactions, linkedApprovals, workProducts, activeRuns, queuedWakes] =
     await Promise.all([
       // Use the same readiness rule as wake admission: open blockers and done
-      // blockers awaiting workspace finalization remain durable waits.
-      // Cancelled blockers are terminal and do not hold the dependency open.
+      // blockers awaiting workspace finalization remain durable waits. Only a
+      // done (and finalized) or cancelled (AGE-10241) blocker releases the dependent.
       listIssueDependencyReadinessMap(db, issue.companyId, [issue.id]).then(async (readiness) => {
         const unresolved = readiness.get(issue.id)?.unresolvedBlockerIssueIds ?? [];
         if (unresolved.length === 0) return [];
@@ -194,24 +360,11 @@ export async function collectDispositionRepairSourceState(
         ),
     ]);
 
-  const pendingExecutionState = parseIssueExecutionState(issue.executionState);
-  const pendingInteraction = interactions.some((row) => row.status === "pending");
-  const pendingApproval = linkedApprovals.some((row) =>
-    row.status === "pending" || row.status === "revision_requested",
-  );
-  const durablePathReason = issue.assigneeUserId
-    ? "user_owner"
-    : blockers.length > 0
-      ? "blocker"
-      : issue.monitorNextCheckAt && issue.monitorNextCheckAt.getTime() > Date.now()
-        ? "monitor"
-        : pendingExecutionState?.status === "pending"
-          ? "execution_stage"
-          : pendingInteraction
-            ? "interaction"
-            : pendingApproval
-              ? "approval"
-              : null;
+  const durablePathReason = dispositionRepairDurablePathReason(issue, {
+    hasBlocker: blockers.length > 0,
+    hasPendingInteraction: interactions.some((row) => row.status === "pending"),
+    hasPendingApproval: linkedApprovals.some((row) => row.status === "pending" || row.status === "revision_requested"),
+  });
 
   const durableState = {
     source: {

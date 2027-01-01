@@ -1,5 +1,6 @@
 import express from "express";
 import request from "supertest";
+import { getTableName } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const AGENT_ACTOR_ID = "11111111-1111-4111-8111-111111111111";
@@ -18,12 +19,14 @@ const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
   findOpenAncestorCreatedByAgent: vi.fn(),
   update: vi.fn(),
+  assertCheckoutOwner: vi.fn(async () => ({ adoptedFromRunId: null })),
   create: vi.fn(),
   createChild: vi.fn(),
   addComment: vi.fn(),
   findMentionedAgents: vi.fn(async () => []),
   getRelationSummaries: vi.fn(async () => ({ blockedBy: [], blocks: [] })),
   listWakeableBlockedDependents: vi.fn(async () => []),
+  resumeReadyBlockedDependent: vi.fn(async () => true),
   getWakeableParentAfterChildCompletion: vi.fn(async () => null),
   getCurrentScheduledRetry: vi.fn(async () => null),
   getDependencyReadiness: vi.fn(async () => ({
@@ -39,6 +42,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async () => null),
   getActiveRunForAgent: vi.fn(async () => null),
+  getQueuedAssignmentRunForIssue: vi.fn(async () => null),
   cancelRun: vi.fn(async () => null),
 }));
 
@@ -99,7 +103,7 @@ vi.mock("../services/index.js", () => ({
     })),
     listCompanyIds: vi.fn(async () => ["company-1"]),
   }),
-  issueApprovalService: () => ({}),
+  issueApprovalService: () => ({ listApprovalsForIssue: vi.fn(async () => []) }),
   issueReferenceService: () => ({
     deleteDocumentSource: async () => undefined,
     diffIssueReferenceSummary: () => ({
@@ -119,6 +123,7 @@ vi.mock("../services/index.js", () => ({
   }),
   issueService: () => mockIssueService,
   issueThreadInteractionService: () => ({
+    listForIssue: vi.fn(async () => []),
     expireRequestConfirmationsSupersededByComment: vi.fn(async () => []),
     expireStaleRequestConfirmationsForIssueDocument: vi.fn(async () => []),
     expireRequestConfirmationsSupersededByHistoricalComments: vi.fn(async () => []),
@@ -156,15 +161,28 @@ function agentActor(agentId = AGENT_ACTOR_ID): Actor {
   };
 }
 
-// Minimal chainable/thenable db stub: any query resolves to an empty row set.
-// Run containment is mocked because this suite targets assignee invokability.
 function stubDb(): any {
   const query: any = {};
   for (const method of ["select", "from", "where", "innerJoin", "leftJoin", "orderBy", "limit", "groupBy", "for"]) {
     query[method] = () => query;
   }
   query.then = (resolve: (rows: unknown[]) => unknown) => Promise.resolve(resolve([]));
-  return { select: () => query };
+  return { select: () => ({ from: (table: Parameters<typeof getTableName>[0]) => {
+    const name = getTableName(table);
+    if (name !== "issues" && name !== "agents") return query;
+    const rows = async () => name === "issues"
+      ? [await mockIssueService.getById()].filter(Boolean)
+      : Object.entries(agentStatusById).map(([id, status]) => ({ id, status, companyId: "company-1", permissions: null }));
+    const result = {
+      where: () => result,
+      orderBy: () => result,
+      limit: () => result,
+      for: () => result,
+      then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+        rows().then(resolve, reject),
+    };
+    return result;
+  } }) };
 }
 
 function createApp(actor: Actor) {
@@ -175,6 +193,7 @@ function createApp(actor: Actor) {
     next();
   });
   app.use("/api", issueRoutes(stubDb() as any, {} as any));
+  app.use((err: any, _req: any, _res: any, next: any) => { if (process.env.DBG_ERR) console.error('DBGERR', err?.stack ?? err); next(err); });
   app.use(errorHandler);
   return app;
 }
@@ -256,7 +275,7 @@ describe("issue assignee invokability guard", () => {
       .patch(`/api/issues/${existing.id}`)
       .send({ assigneeAgentId: IDLE_AGENT_ID });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalled();
   });
 
@@ -270,8 +289,56 @@ describe("issue assignee invokability guard", () => {
       .patch(`/api/issues/${existing.id}`)
       .send({ assigneeAgentId: PAUSED_AGENT_ID });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalled();
+  });
+});
+
+describe("agent hand-off never depends on stopping its own run (AGE-11875 H1)", () => {
+  const issueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const runningRun = {
+    id: AGENT_RUN_ID, agentId: AGENT_ACTOR_ID, companyId: "company-1", status: "running",
+    contextSnapshot: { issueId },
+  };
+
+  beforeEach(() => {
+    mockIssueService.getById.mockReset();
+    mockIssueService.update.mockReset();
+    mockHeartbeatService.wakeup.mockClear();
+    mockHeartbeatService.cancelRun.mockReset();
+    mockHeartbeatService.getRun.mockReset();
+    mockHeartbeatService.getRun.mockResolvedValue(runningRun as any);
+    mockHeartbeatService.getActiveRunForAgent.mockReset();
+    mockHeartbeatService.getActiveRunForAgent.mockResolvedValue(runningRun as any);
+  });
+
+  it.each([
+    ["rejects", () => Promise.reject(new Error("adapter stop timed out"))],
+    ["hangs", () => new Promise(() => undefined)],
+  ])("saves the hand-off to the reviewer and wakes it when cancelRun %s", async (_name, impl) => {
+    const existing = makeIssue({ status: "in_progress", executionRunId: AGENT_RUN_ID, checkoutRunId: AGENT_RUN_ID });
+    const updated = makeIssue({ status: "todo", assigneeAgentId: IDLE_AGENT_ID, executionRunId: null });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockResolvedValue(updated);
+    mockHeartbeatService.cancelRun.mockImplementation(impl as any);
+
+    const res = await request(createApp(agentActor()))
+      .patch(`/api/issues/${existing.id}`)
+      .send({ status: "todo", assigneeAgentId: IDLE_AGENT_ID })
+      .timeout(5000);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      existing.id,
+      expect.objectContaining({ status: "todo", assigneeAgentId: IDLE_AGENT_ID }),
+    );
+    await vi.waitFor(() => {
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(IDLE_AGENT_ID, expect.anything());
+    });
+    // the old run is stopped only after the save, never awaited
+    await vi.waitFor(() => expect(mockHeartbeatService.cancelRun).toHaveBeenCalled());
+    expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0])
+      .toBeGreaterThan(mockIssueService.update.mock.invocationCallOrder[0]!);
   });
 });
 

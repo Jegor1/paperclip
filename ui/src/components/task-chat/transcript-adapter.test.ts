@@ -20,8 +20,10 @@ import {
   paperclipRunnerHistoryItems,
   paperclipRunnerTimelineItems,
   prependIssueBrief,
+  settledCompactionMarkers,
   settledRunChildren,
   splitTranscriptAtAnchors,
+  steeredTimelineMs,
   toolDisplayName,
   transcriptToTaskChatItems,
   runtimeRequestSegmentContext,
@@ -274,6 +276,51 @@ describe("omitProgressRepeatedByResponseAcrossSegments", () => {
     ).toEqual([[first], []]);
   });
 
+  it("lets the response own the progress messages it was saved from", () => {
+    const work = progress("work", "Checking your inbox.");
+    const answer = progress("answer", "Two items need you: COM-2 and COM-1.");
+    const coda = progress("coda", "Answered above.");
+    const segments = [[work, answer], [coda]];
+    expect(
+      omitProgressRepeatedByResponseAcrossSegments(segments, "Two items need you: COM-2 and COM-1.\n\nAnswered above."),
+    ).toEqual([[work], []]);
+    // The closing line's own progress is gone once its completion exists; the earlier answer still composes the response.
+    expect(
+      omitProgressRepeatedByResponseAcrossSegments([[work, answer]], "Two items need you: COM-2 and COM-1.\n\nAnswered above."),
+    ).toEqual([[work]]);
+    expect(
+      omitProgressRepeatedByResponseAcrossSegments(
+        [[progress("start", "Bravo begins")], [progress("one", "Bravo step 1\n\n5 × 9 = 45."), progress("two", "Bravo step 2")]],
+        "Bravo begins\n\nBravo step 1\n5 × 9 = 45.\nBravo step 2\n\nBoth commands finished.",
+      ),
+    ).toEqual([[], []]);
+    expect(omitProgressRepeatedByResponseAcrossSegments([[progress("one", "First line\n\nSecond line")]], "First line\nSecond line")).toEqual([[]]);
+    const code = [[progress("code", "if ready:\n    start()\nstop()")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(code, "if ready:\n    start()\n    stop()\n\nI fixed the nesting.")).toBe(code);
+    const start = [[progress("start", "Bravo")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(start, "Bravo begins\nBravo ends")).toBe(start);
+    // A long unrelated history is not hidden.
+    const history = [Array.from({ length: 500 }, (_, index) => progress(`p${index}`, `Step ${index} of a long run.`))];
+    expect(omitProgressRepeatedByResponseAcrossSegments(history, "Short reply.")).toBe(history);
+    // A response that only shares a progress message's text does not hide it.
+    expect(
+      omitProgressRepeatedByResponseAcrossSegments(segments, "Something else.\n\nTwo items need you: COM-2 and COM-1."),
+    ).toBe(segments);
+  });
+
+  it("lets the response own its progress messages when another message came between them", () => {
+    const answer = progress("a", "The build passed.");
+    const aside = progress("b", "Filing the report.");
+    const coda = progress("c", "Nothing else is open.");
+    const reply = "The build passed.\n\nNothing else is open.";
+    expect(omitProgressRepeatedByResponseAcrossSegments([[answer, aside, coda]], reply)).toEqual([[aside]]);
+    expect(omitProgressRepeatedByResponseAcrossSegments([[answer, aside]], reply)).toEqual([[aside]]);
+    const partial = [[progress("x", "Something else."), aside, coda]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(partial, reply)).toBe(partial);
+    const steered = [[answer], [aside, progress("d", "Still working.")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(steered, reply)).toBe(steered);
+  });
+
   it("preserves segment identity when there is no durable-response match", () => {
     const segments = [[progress("first", "Progress only")]];
     expect(
@@ -323,6 +370,40 @@ describe("splitTranscriptAtAnchors", () => {
         ),
       ),
     ).toEqual([["before"], ["first boundary", "between"], ["second boundary"]]);
+  });
+});
+
+describe("steeredTimelineMs", () => {
+  const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+  const split = (entries: TranscriptEntry[], running: boolean) => splitTranscriptAtAnchors(entries, Date.parse(at(0)),
+    [Date.parse(at(4))], steeredTimelineMs(entries, running)).map(segment => segment.entries.map(entry => entry.kind));
+  const call = { kind: "tool_call", ts: at(2), name: "Bash", input: { command: "sleep 25" }, toolUseId: "tool-1" } as TranscriptEntry;
+  const result = (second: number) => ({ kind: "tool_result", ts: at(second), toolUseId: "tool-1", content: "done", isError: false }) as TranscriptEntry;
+  const partial = { ...result(3), delta: true } as TranscriptEntry;
+
+  it("keeps a running tool in the live work after a steered message", () => {
+    expect(split([call, partial], true)).toEqual([[], ["tool_call", "tool_result"]]);
+    expect(split([call, partial, result(6)], true)).toEqual([[], ["tool_call", "tool_result", "tool_result"]]);
+    expect(split([call, result(6)], false)).toEqual([[], ["tool_call", "tool_result"]]);
+  });
+
+  it("moves an edit's patch with its tool", () => {
+    const patch = { kind: "diff", ts: at(2), changeType: "add", text: "+line", toolUseId: "tool-1" } as TranscriptEntry;
+    expect(split([call, patch], true)).toEqual([[], ["tool_call", "diff"]]);
+    expect(split([call, patch, result(6)], false)).toEqual([[], ["tool_call", "diff", "tool_result"]]);
+    expect(split([call, patch, result(3)], true)).toEqual([["tool_call", "diff", "tool_result"], []]);
+  });
+
+  it("keeps a message whole where the agent began to write it", () => {
+    const text = (second: number, itemId: string) => ({ kind: "assistant", ts: at(second), text: `${itemId}${second}`, delta: true, channel: "unknown", itemId }) as TranscriptEntry;
+    expect(split([text(2, "story"), text(6, "story"), text(7, "reply")], true)).toEqual([["assistant", "assistant"], ["assistant"]]);
+    const saved = { kind: "assistant", ts: at(6), startedTs: at(2), text: "story", channel: "progress", itemId: "story" } as TranscriptEntry;
+    expect(split([saved, text(7, "reply")], false)).toEqual([["assistant"], ["assistant"]]);
+  });
+
+  it("leaves a finished or cut off tool where it ran", () => {
+    expect(split([call, result(3)], true)).toEqual([["tool_call", "tool_result"], []]);
+    expect(split([call], false)).toEqual([["tool_call"], []]);
   });
 });
 
@@ -629,7 +710,8 @@ describe("transcriptToTaskChatItems protocol surfaces", () => {
     expect(providerActivityPresentation(item)).toMatchObject({
       runningLabel: "Searching tasks",
       completedLabel: "Searched tasks",
-      detail: "Searching the task index · Paperclip · search_tasks",
+      // Paperclip's own tools need no source, and raw tool names are never shown.
+      detail: "Searching the task index",
     });
   });
 
@@ -720,13 +802,14 @@ describe("transcriptToTaskChatItems protocol surfaces", () => {
       opts,
     );
     expect(items).toHaveLength(2);
-    expect(items[0]).toMatchObject({
+    // The turn's changed files close the turn, after its other activity.
+    expect(items[1]).toMatchObject({
       kind: "protocol",
       surface: "workspace_change",
       revision: 2,
       complete: true,
     });
-    expect(items[1]).toMatchObject({
+    expect(items[0]).toMatchObject({
       kind: "protocol",
       surface: "runtime_request",
       runId: "run-protocol",
@@ -1210,6 +1293,51 @@ describe("buildTurnTimelineRows (DOT-217)", () => {
           artifacts: [],
         },
       ]),
+    ).toBeUndefined();
+  });
+
+  it("keeps authored prose from a yielded turn but not its wait stub", () => {
+    const result = {
+      id: "result",
+      kind: "protocol",
+      surface: "run_result",
+      disposition: "yielded",
+      summary: "Waiting for user answers on the interview card.",
+      objectiveSatisfied: false,
+      verification: [],
+      remainingWork: [],
+      blocker: null,
+      artifacts: [],
+    } satisfies TaskChatItem;
+    const reply = {
+      id: "reply",
+      kind: "message",
+      author: "agent",
+      text: "I've posted a question card that asks four things.\n- what you do\n- what done looks like",
+      channel: "final",
+      streaming: false,
+    } satisfies TaskChatItem;
+    expect(paperclipRunnerFinalResponse([reply, result])).toBe(reply);
+    expect(paperclipRunnerFinalResponse([reply], { yielded: true })).toBe(reply);
+    // A provider may echo the wait stub after its authored reply.
+    expect(
+      paperclipRunnerFinalResponse([
+        reply,
+        { ...reply, id: "stub", text: result.summary },
+        result,
+      ]),
+    ).toBe(reply);
+    expect(
+      paperclipRunnerFinalResponse(
+        [{ ...reply, text: "Waiting for Which tools should the storefront use?." }],
+        { yielded: true },
+      ),
+    ).toBeUndefined();
+    expect(
+      paperclipRunnerFinalResponse([{ ...reply, text: result.summary }], {
+        yielded: true,
+        waitSummary: result.summary,
+      }),
     ).toBeUndefined();
   });
 
@@ -2490,6 +2618,7 @@ describe("coalesceSettledTurns (PAP-362)", () => {
       {
         agentKey: "agent-1",
         agentName: "CEO",
+        anchorCommentId: null,
         parts: [{ entries: runA, durationMs: 30_000 }],
       },
     ],
@@ -2498,6 +2627,7 @@ describe("coalesceSettledTurns (PAP-362)", () => {
       {
         agentKey: "agent-1",
         agentName: "CEO",
+        anchorCommentId: null,
         parts: [{ entries: runB, durationMs: 15_000 }],
       },
     ],
@@ -2560,6 +2690,7 @@ describe("coalesceSettledTurns (PAP-362)", () => {
     otherAgent.set("run-b:turn", {
       agentKey: "agent-2",
       agentName: "QA",
+      anchorCommentId: null,
       parts: [{ entries: runB }],
     });
     const sameShape: TaskChatItem[] = [
@@ -2571,6 +2702,31 @@ describe("coalesceSettledTurns (PAP-362)", () => {
         (i) => i.kind === "turn",
       ),
     ).toHaveLength(2);
+  });
+
+  it("lets another agent's chat message end the merge when runs carry no display name", () => {
+    const unnamed = new Map<string, SettledTurnMergeMeta>([
+      ["run-a:turn", { agentKey: "agent-1", anchorCommentId: null, parts: [{ entries: runA, durationMs: 30_000 }] }],
+      ["run-b:turn", { agentKey: "agent-1", anchorCommentId: null, parts: [{ entries: runB, durationMs: 15_000 }] }],
+    ]);
+    const fromAgent = (id: string, agentId: string, authorName: string): TaskChatItem => ({
+      id, kind: "message", author: "agent", authorName, agent: { id: agentId }, text: "Note.",
+    });
+    const items: TaskChatItem[] = [
+      turn("run-a:turn", runA, 30_000),
+      fromAgent("msg-cos", "agent-2", "Chief of Staff"),
+      turn("run-b:turn", runB, 15_000),
+    ];
+    expect(coalesceSettledTurns(items, unnamed).map((i) => i.id)).toEqual([
+      "run-a:turn",
+      "msg-cos",
+      "run-b:turn",
+    ]);
+    const ownReply = [items[0]!, fromAgent("msg-a", "agent-1", "CEO"), items[2]!];
+    expect(coalesceSettledTurns(ownReply, unnamed).map((i) => i.id)).toEqual([
+      "msg-a",
+      "run-a:turn",
+    ]);
   });
 
   it("never merges the live (unsettled) turn and preserves animateFold", () => {
@@ -2599,6 +2755,89 @@ describe("coalesceSettledTurns (PAP-362)", () => {
     expect(
       (merged[0] as Extract<TaskChatItem, { kind: "turn" }>).animateFold,
     ).toBe(true);
+  });
+
+  it("never coalesces standaloneHeader (native runner) turns across consecutive replies", () => {
+    const nativeTurn = (id: string, commentary: string): TaskChatItem => ({
+      id,
+      kind: "turn",
+      settled: true,
+      historical: true,
+      standaloneHeader: true,
+      items: [
+        {
+          id: `${id}:phase:0`,
+          kind: "activity_phase",
+          active: false,
+          summary: "",
+          interstitial: {
+            id: `${id}:interstitial:0`,
+            kind: "message",
+            author: "agent",
+            channel: "progress",
+            interstitial: true,
+            text: commentary,
+          },
+          items: [],
+        },
+      ],
+      summary: buildTurnSummary([], { durationMs: 10_000 }),
+    });
+    const nativeMeta = new Map<string, SettledTurnMergeMeta>([
+      ["run-1:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: "msg-1", parts: [{ entries: [], durationMs: 10_000 }] }],
+      ["run-2:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: "msg-2", parts: [{ entries: [], durationMs: 12_000 }] }],
+    ]);
+    const items: TaskChatItem[] = [
+      { id: "msg-1", kind: "message", author: "agent", authorName: "Codie", agent: { id: "codie" }, text: "First update.", sourceRunId: "run-1" },
+      nativeTurn("run-1:turn", "I'll check the setup task's final notes."),
+      { id: "msg-2", kind: "message", author: "agent", authorName: "Codie", agent: { id: "codie" }, text: "Second update.", sourceRunId: "run-2" },
+      nativeTurn("run-2:turn", "I'll check the latest saved result for PAP-7268."),
+    ];
+    const out = coalesceSettledTurns(items, nativeMeta);
+    expect(out.map((i) => i.id)).toEqual(["msg-1", "run-1:turn", "msg-2", "run-2:turn"]);
+    const firstTurn = out[1] as Extract<TaskChatItem, { kind: "turn" }>;
+    const secondTurn = out[3] as Extract<TaskChatItem, { kind: "turn" }>;
+    expect(firstTurn.items).toHaveLength(1);
+    expect(secondTurn.items).toHaveLength(1);
+  });
+
+  it("does not coalesce legacy turns across fast_response or cross-task chatMessage bubbles", () => {
+    const withFastResponse: TaskChatItem[] = [
+      agentBubble("msg-a"),
+      turn("run-a:turn", runA, 30_000),
+      { id: "msg-fr", kind: "message", author: "agent", authorName: "CEO", origin: "fast_response", text: "On it." },
+      agentBubble("msg-b"),
+      turn("run-b:turn", runB, 15_000),
+    ];
+    expect(coalesceSettledTurns(withFastResponse, metaById).map((i) => i.id)).toEqual([
+      "msg-a",
+      "run-a:turn",
+      "msg-fr",
+      "msg-b",
+      "run-b:turn",
+    ]);
+
+    const withChatMessage: TaskChatItem[] = [
+      agentBubble("msg-a"),
+      turn("run-a:turn", runA, 30_000),
+      {
+        id: "msg-cross",
+        kind: "message",
+        author: "agent",
+        authorName: "CEO",
+        text: "Merged PR #123.",
+        chatMessage: { sourceTaskId: "task-1", sourceTaskIdentifier: "PAP-7354", sourceRunId: "other-run", contentHash: "abc" },
+      },
+      agentBubble("msg-b"),
+      turn("run-b:turn", runB, 15_000),
+    ];
+    expect(coalesceSettledTurns(withChatMessage, metaById).map((i) => i.id)).toEqual([
+      "msg-a",
+      "run-a:turn",
+      "msg-cross",
+      "msg-b",
+      "run-b:turn",
+    ]);
   });
 });
 
@@ -2632,6 +2871,7 @@ describe("attachSettledTurns (round 9)", () => {
       {
         agentKey: "agent-1",
         agentName: "CEO",
+        anchorCommentId: null,
         parts: [{ entries: runA, durationMs: 30_000 }],
       },
     ],
@@ -2676,6 +2916,19 @@ describe("attachSettledTurns (round 9)", () => {
     expect(first.map((i) => i.kind)).toEqual(["turn"]);
   });
 
+  it("matches the bubble's agent ID when the run carries no display name", () => {
+    const unnamed = new Map<string, SettledTurnMergeMeta>([
+      ["run-a:turn", { agentKey: "agent-1", anchorCommentId: null, parts: [{ entries: runA, durationMs: 30_000 }] }],
+    ]);
+    const fromAgent = (agentId: string, authorName: string): TaskChatItem => ({
+      id: `msg-${agentId}`, kind: "message", author: "agent", authorName, agent: { id: agentId }, text: "Done.",
+    });
+    const other = attachSettledTurns([fromAgent("agent-2", "Chief of Staff"), settledTurn("run-a:turn")], unnamed);
+    expect(other.map((i) => i.kind)).toEqual(["message", "turn"]);
+    const own = attachSettledTurns([fromAgent("agent-1", "CEO"), settledTurn("run-a:turn")], unnamed);
+    expect((own[0] as Extract<TaskChatItem, { kind: "message" }>).attachedTurn?.id).toBe("run-a:turn");
+  });
+
   it("never attaches the live (unsettled) turn and attaches at most one turn per bubble", () => {
     const live: TaskChatItem = {
       id: "run-live:turn",
@@ -2701,6 +2954,59 @@ describe("attachSettledTurns (round 9)", () => {
     expect(
       (twice[0] as Extract<TaskChatItem, { kind: "message" }>).attachedTurn?.id,
     ).toBe("run-a:turn");
+  });
+
+  it("never attaches an unanchored or mismatched standaloneHeader turn, finalResponse turn, or cross-task chatMessage bubble", () => {
+    const standaloneTurn = (id: string, extra?: Partial<TaskChatTurnItem>): TaskChatTurnItem => ({
+      id,
+      kind: "turn",
+      settled: true,
+      standaloneHeader: true,
+      items: [],
+      summary: buildTurnSummary([], { durationMs: 10_000 }),
+      ...extra,
+    });
+    const meta = new Map<string, SettledTurnMergeMeta>([
+      ["run-unanchored:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: null, parts: [] }],
+      ["run-anchored:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: "msg-1", parts: [] }],
+      ["run-other:turn", { agentKey: "codie", agentName: "Codie", anchorCommentId: "msg-2", parts: [] }],
+    ]);
+    const bubble1: TaskChatItem = {
+      id: "msg-1", kind: "message", author: "agent", authorName: "Codie", agent: { id: "codie" }, text: "First reply.", sourceRunId: "run-1",
+    };
+
+    // Unanchored native turn after an earlier reply stays standalone (must not invert above msg-1).
+    const unanchoredOut = attachSettledTurns([bubble1, standaloneTurn("run-unanchored:turn")], meta);
+    expect(unanchoredOut.map((i) => i.id)).toEqual(["msg-1", "run-unanchored:turn"]);
+
+    // Mismatched anchorCommentId native turn stays standalone.
+    const mismatchedOut = attachSettledTurns([bubble1, standaloneTurn("run-other:turn")], meta);
+    expect(mismatchedOut.map((i) => i.id)).toEqual(["msg-1", "run-other:turn"]);
+
+    // Turn carrying its own finalResponse never attaches to a preceding bubble.
+    const withFinal = standaloneTurn("run-anchored:turn", {
+      finalResponse: { id: "final-1", kind: "message", author: "agent", text: "Own final." },
+    });
+    const finalOut = attachSettledTurns([bubble1, withFinal], meta);
+    expect(finalOut.map((i) => i.id)).toEqual(["msg-1", "run-anchored:turn"]);
+
+    // Cross-task send_chat_message bubble never accepts an attached turn.
+    const crossTaskBubble: TaskChatItem = {
+      id: "msg-1",
+      kind: "message",
+      author: "agent",
+      authorName: "Codie",
+      agent: { id: "codie" },
+      text: "Merged PR #123.",
+      chatMessage: { sourceTaskId: "task-1", sourceTaskIdentifier: "PAP-7354", sourceRunId: "other-run", contentHash: "abc" },
+    };
+    const crossOut = attachSettledTurns([crossTaskBubble, standaloneTurn("run-anchored:turn")], meta);
+    expect(crossOut.map((i) => i.id)).toEqual(["msg-1", "run-anchored:turn"]);
+
+    // Matching anchored native turn attaches cleanly to its own reply bubble.
+    const matchedOut = attachSettledTurns([bubble1, standaloneTurn("run-anchored:turn")], meta);
+    expect(matchedOut).toHaveLength(1);
+    expect((matchedOut[0] as Extract<TaskChatItem, { kind: "message" }>).attachedTurn?.id).toBe("run-anchored:turn");
   });
 });
 
@@ -2793,6 +3099,7 @@ describe("assembleThreadItems (PAP-367)", () => {
         {
           agentKey: "agent-1",
           agentName: "CEO",
+          anchorCommentId: null,
           parts: [{ entries: [toolCall("Read")], durationMs: 34_000 }],
         },
       ],
@@ -2863,5 +3170,299 @@ describe("prependIssueBrief (PAP-375)", () => {
     expect(prependIssueBrief([], true).map((i) => i.kind)).toEqual(["brief"]);
     const items = [entry("u1", 1_000).item];
     expect(prependIssueBrief(items, false)).toBe(items);
+  });
+});
+
+describe("harness status notices", () => {
+  const notice = (noticeId: string, payload: Record<string, unknown>): TranscriptEntry => ({
+    kind: "provider_activity", ts: TS, family: "provider_notice", eventType: "provider.notice.recorded",
+    status: payload.severity === "error" ? "failed" : "informational", title: "Provider notice",
+    summary: String(payload.summary ?? ""),
+    payload: { schema: "paperclip.provider.notice.v1", noticeId, scope: "turn", userActionable: false, ...payload },
+  });
+  const read: TranscriptEntry = { kind: "tool_call", ts: TS, toolUseId: "read-1", name: "read_file", input: { path: "a.ts" } };
+  const retry = notice("error:retry:turn-1", {
+    severity: "warning", category: "provider_retry", recoverable: true, summary: "Reconnecting... 2/5",
+    details: [{ name: "Reason", value: "responseStreamDisconnected" }],
+  });
+
+  it("shows status notices as top-level timeline rows while generic warnings stay hidden", () => {
+    const parsed = transcriptToTaskChatItems([
+      read,
+      notice("compaction-1", { severity: "info", category: "context_compaction", recoverable: true, summary: "Compacting context", details: [{ name: "Phase", value: "running" }] }),
+      notice("warning-1", { severity: "warning", category: "warning", recoverable: true, summary: "noise" }),
+    ], { runId: "status", running: true });
+    const rows = buildTurnTimelineRows(paperclipRunnerTimelineItems(parsed), true);
+    expect(rows.map((row) => row.kind === "protocol" && row.surface === "provider_activity" ? row.id : row.kind)).toHaveLength(2);
+    const chip = rows[1];
+    expect(chip.kind === "protocol" && chip.surface === "provider_activity" && chip.details.find((d) => d.label === "Phase")?.value).toBe("running");
+    expect(JSON.stringify(rows)).not.toContain("noise");
+  });
+
+  it("marks a retry resolved once real work follows, and drops it behind a fatal error", () => {
+    const live = buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems([read, retry], { runId: "r", running: true })), true);
+    expect(live.at(-1)).toMatchObject({ kind: "protocol" });
+    expect(live.at(-1)).not.toHaveProperty("resolved");
+
+    const recovered = buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems([read, retry, { ...read, toolUseId: "read-2" }], { runId: "r", running: true })), true);
+    expect(recovered.find((row) => row.kind === "protocol")).toMatchObject({ resolved: true });
+
+    const failed = buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems([
+      read, retry,
+      notice("error:final:turn-1", { severity: "error", category: "error", recoverable: false, summary: "You've hit your usage limit." }),
+    ], { runId: "r", running: false })), false);
+    const protocols = failed.filter((row) => row.kind === "protocol");
+    expect(protocols).toHaveLength(1);
+    expect(protocols[0]).toMatchObject({ summary: "You've hit your usage limit." });
+  });
+
+  it("keeps a later retry active after work between retries, and collapses back-to-back retries", () => {
+    const retry2 = notice("error:retry:turn-1", {
+      severity: "warning", category: "provider_retry", recoverable: true, summary: "Reconnecting... 1/5",
+    });
+    const work: TranscriptEntry = { ...read, toolUseId: "read-2" };
+    const rows = buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems(
+      [read, retry, work, retry2], { runId: "r", running: true })), true)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ resolved: true });
+    expect(rows[1]).not.toHaveProperty("resolved");
+    const backToBack = buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems(
+      [read, retry, retry2], { runId: "r", running: true })), true)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
+    expect(backToBack).toHaveLength(1);
+    expect(backToBack[0]).toMatchObject({ summary: "Reconnecting... 1/5" });
+  });
+
+  it("marks a compaction that never completed as interrupted once the turn ends", () => {
+    const running = notice("compaction-1", { severity: "info", category: "context_compaction", recoverable: true, summary: "Compacting context", details: [{ name: "Phase", value: "running" }] });
+    const rows = (live: boolean) => buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems([read, running], { runId: "r", running: live })), live)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
+    expect(rows(true)[0]).toMatchObject({ status: "informational" });
+    expect(rows(false)[0]).toMatchObject({ status: "interrupted" });
+  });
+
+  it("marks a retry left unresolved by a stopped turn as interrupted", () => {
+    const rows = (live: boolean) => buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems([read, retry], { runId: "r", running: live })), live)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
+    expect(rows(true)[0]).toMatchObject({ status: "informational" });
+    expect(rows(false)[0]).toMatchObject({ status: "interrupted" });
+    expect(rows(false)[0]).not.toHaveProperty("resolved");
+  });
+
+  it("treats a retry followed only by the final answer as recovered", () => {
+    const answer: TranscriptEntry = { kind: "assistant", ts: TS, text: "Done: 8 lines.", channel: "final" } as TranscriptEntry;
+    const rows = buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems([read, retry, answer], { runId: "r", running: false })), false)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ resolved: true });
+    expect(rows[0]).not.toMatchObject({ status: "interrupted" });
+  });
+
+  it("keeps a retry stopped when only run-end records follow it", () => {
+    const parsed = [
+      ...transcriptToTaskChatItems([read, retry], { runId: "r", running: false }),
+      { id: "terminal", kind: "protocol", surface: "run_terminal", turnState: "cancelled", runState: "cancelled", disposition: "blocked" } as TaskChatItem,
+      { id: "stopped", kind: "marker", variant: "interrupted", label: "Run stopped" } as TaskChatItem,
+    ];
+    const rows = buildTurnTimelineRows(paperclipRunnerTimelineItems(parsed), false)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
+    expect(rows[0]).toMatchObject({ status: "interrupted" });
+    expect(rows[0]).not.toHaveProperty("resolved");
+  });
+
+  it("does not treat a turn-end changed-files card as recovery from a stopped retry", () => {
+    const parsed = [
+      ...transcriptToTaskChatItems([read, retry], { runId: "r", running: false }),
+      { id: "changes", kind: "protocol", surface: "workspace_change", changeSetId: "c", revision: 1, source: "runner_verified",
+        complete: true, files: [], totals: { files: 1, additions: 2, deletions: 0 }, patchArtifactRef: null } as TaskChatItem,
+    ];
+    const rows = buildTurnTimelineRows(paperclipRunnerTimelineItems(parsed), false)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
+    expect(rows[0]).toMatchObject({ status: "interrupted" });
+    expect(rows[0]).not.toHaveProperty("resolved");
+  });
+
+  it("lets a context.compacted divider replace the completed compaction chip", () => {
+    const compacted = notice("compaction-1", { severity: "info", category: "context_compaction", recoverable: true, summary: "Context compacted", details: [{ name: "Phase", value: "completed" }] });
+    const divider: TranscriptEntry = { kind: "provider_activity", ts: TS, family: "context", eventType: "context.compacted", status: "completed", title: "Context", summary: "", payload: { compactionId: "c1", reason: "provider" } };
+    const rows = (entries: TranscriptEntry[]) => buildTurnTimelineRows(paperclipRunnerTimelineItems(transcriptToTaskChatItems(entries, { runId: "r", running: true })), true)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity" && row.family === "provider_notice");
+    expect(rows([read, compacted])).toHaveLength(1);
+    expect(rows([read, compacted, divider])).toHaveLength(0);
+    const marker = { id: "m", kind: "marker", variant: "context_compacted", label: "Context compacted" } as unknown as TaskChatItem;
+    const parsed = paperclipRunnerTimelineItems(transcriptToTaskChatItems([read, compacted], { runId: "r", running: true }));
+    const withMarker = buildTurnTimelineRows([...parsed, marker], true)
+      .filter((row) => row.kind === "protocol" && row.surface === "provider_activity");
+    expect(withMarker).toHaveLength(0);
+  });
+});
+
+describe("turn changes assembled from edit rows", () => {
+  it("lists each edited file when the harness reports only per-edit patches", () => {
+    const items = transcriptToTaskChatItems(
+      [
+        { kind: "tool_call", ts: TS, name: "Write", toolUseId: "w1", input: { path: "price.js" } },
+        { kind: "diff", ts: TS, changeType: "file_header", text: "price.js", toolUseId: "w1" },
+        { kind: "diff", ts: TS, changeType: "hunk", text: "@@ -0,0 +1,2 @@", toolUseId: "w1" },
+        { kind: "diff", ts: TS, changeType: "add", text: "a", toolUseId: "w1" },
+        { kind: "diff", ts: TS, changeType: "add", text: "b", toolUseId: "w1" },
+        { kind: "tool_call", ts: TS, name: "Edit", toolUseId: "e1", input: { path: "price.js" } },
+        { kind: "tool_call", ts: TS, name: "Edit", toolUseId: "e2", input: { path: "other.js" } },
+        { kind: "diff", ts: TS, changeType: "file_header", text: "other.js", toolUseId: "e2" },
+        { kind: "diff", ts: TS, changeType: "hunk", text: "@@ -4,2 +4,2 @@", toolUseId: "e2" },
+        { kind: "diff", ts: TS, changeType: "context", text: "keep", toolUseId: "e2" },
+        { kind: "diff", ts: TS, changeType: "remove", text: "old", toolUseId: "e2" },
+        { kind: "diff", ts: TS, changeType: "add", text: "new", toolUseId: "e2" },
+        // An addressed line reaches its own row even after another call started.
+        { kind: "diff", ts: TS, changeType: "file_header", text: "price.js", toolUseId: "e1" },
+        { kind: "diff", ts: TS, changeType: "hunk", text: "@@ -1,2 +1,2 @@", toolUseId: "e1" },
+        { kind: "diff", ts: TS, changeType: "remove", text: "b", toolUseId: "e1" },
+        { kind: "diff", ts: TS, changeType: "add", text: "c", toolUseId: "e1" },
+        { kind: "diff", ts: TS, changeType: "truncation", text: "Diff shortened for display.", toolUseId: "e1" },
+        { kind: "tool_result", ts: TS, toolUseId: "w1", content: "", isError: false },
+        { kind: "tool_result", ts: TS, toolUseId: "e1", content: "", isError: false },
+        { kind: "tool_result", ts: TS, toolUseId: "e2", content: "", isError: false },
+      ],
+      { runId: "run-edits", running: false },
+    );
+    const edit = items.find((item) => item.kind === "tool" && item.id.endsWith("e1"));
+    expect(edit).toMatchObject({ diff: { path: "price.js", added: 1, removed: 1, truncated: true } });
+    const changes = items.at(-1);
+    expect(changes).toMatchObject({
+      kind: "protocol",
+      surface: "workspace_change",
+      complete: true,
+      totals: { files: 2, additions: 3, deletions: 1 },
+    });
+    if (changes?.kind !== "protocol" || changes.surface !== "workspace_change") throw new Error("expected changes");
+    // A file created this turn reports its net size.
+    expect(changes.files[0]).toMatchObject({ path: "price.js", operation: "create", additions: 2, deletions: 0 });
+    expect(changes.files[1]).toMatchObject({ path: "other.js", operation: "modify", additions: 1, deletions: 1 });
+    expect(changes.files[1].diff).toBe("@@ -4,2 +4,2 @@\n keep\n-old\n+new\n");
+  });
+});
+
+describe("edit diff review fixes", () => {
+  it("leaves failed edits out of the turn card and keeps producer counts for shortened patches", () => {
+    const items = transcriptToTaskChatItems(
+      [
+        { kind: "tool_call", ts: TS, name: "Edit", toolUseId: "ok", input: { path: "big.js" } },
+        { kind: "diff", ts: TS, changeType: "file_header", text: "big.js", toolUseId: "ok", additions: 900, deletions: 40 },
+        { kind: "diff", ts: TS, changeType: "hunk", text: "@@ -1,1 +1,1 @@", toolUseId: "ok" },
+        { kind: "diff", ts: TS, changeType: "remove", text: "a", toolUseId: "ok" },
+        { kind: "diff", ts: TS, changeType: "add", text: "b", toolUseId: "ok" },
+        { kind: "diff", ts: TS, changeType: "truncation", text: "Diff shortened for display.", toolUseId: "ok" },
+        { kind: "tool_result", ts: TS, toolUseId: "ok", content: "", isError: false },
+        { kind: "tool_call", ts: TS, name: "Edit", toolUseId: "bad", input: { path: "never.js" } },
+        { kind: "diff", ts: TS, changeType: "file_header", text: "never.js", toolUseId: "bad", additions: 3, deletions: 0 },
+        { kind: "diff", ts: TS, changeType: "add", text: "x", toolUseId: "bad" },
+        { kind: "tool_result", ts: TS, toolUseId: "bad", content: "rejected", isError: true },
+      ],
+      { runId: "run-review", running: false },
+    );
+    expect(items.find((item) => item.kind === "tool" && item.id.endsWith(":ok"))).toMatchObject({
+      diff: { added: 900, removed: 40, truncated: true },
+    });
+    const card = items.at(-1);
+    if (card?.kind !== "protocol" || card.surface !== "workspace_change") throw new Error("expected changes");
+    expect(card.files.map((file) => file.path)).toEqual(["big.js"]);
+    expect(card.files[0]).toMatchObject({ additions: 900, deletions: 40, diffTruncated: true });
+  });
+});
+
+describe("consecutive context compaction dividers", () => {
+  const compactionEntry = (
+    id: string,
+    ts: string,
+    tokens: { preTokens?: number | null; postTokens?: number | null } = {},
+  ): TranscriptEntry => ({
+    kind: "provider_activity",
+    ts,
+    family: "context",
+    eventType: "context.compacted",
+    status: "completed",
+    title: "Context compacted",
+    summary: "Context compacted",
+    payload: {
+      schema: "paperclip.context.compacted.v1",
+      compactionId: id,
+      reason: "provider",
+      preTokens: tokens.preTokens ?? null,
+      postTokens: tokens.postTokens ?? null,
+      sameSession: true,
+    },
+  });
+
+  it("collapses consecutive compaction dividers in a live turn into one counted divider", () => {
+    const parsed = transcriptToTaskChatItems(
+      [
+        compactionEntry("c1", "2026-04-12T14:28:00.000Z", { preTokens: 96_000, postTokens: 57_000 }),
+        compactionEntry("c2", "2026-04-12T14:30:00.000Z", { preTokens: 98_500, postTokens: 59_600 }),
+        compactionEntry("c3", "2026-04-12T14:33:00.000Z", { preTokens: 99_000, postTokens: 60_600 }),
+        { kind: "tool_call", ts: "2026-04-12T14:34:00.000Z", name: "Bash", toolUseId: "t1", input: { command: "ls" } },
+        { kind: "tool_result", ts: "2026-04-12T14:34:01.000Z", toolUseId: "t1", content: "ok", isError: false },
+        compactionEntry("c4", "2026-04-12T14:36:00.000Z", { preTokens: 100_000, postTokens: 61_000 }),
+      ],
+      { runId: "run-compact", running: true },
+    );
+    const rows = buildTurnTimelineRows(parsed, true);
+    const markers = rows.filter((row) => row.kind === "marker" && row.variant === "context_compacted");
+    expect(markers).toHaveLength(2);
+    expect(markers[0]).toMatchObject({
+      label: "Context compacted (3×)",
+      detail: "99k → 61k tokens",
+      createdAtIso: "2026-04-12T14:33:00.000Z",
+    });
+    expect(markers[1]).toMatchObject({
+      label: "Context compacted",
+      detail: "100k → 61k tokens",
+      createdAtIso: "2026-04-12T14:36:00.000Z",
+    });
+  });
+
+  it("collapses adjacent settled compaction dividers in assembleThreadItems while preserving boundaries across steering messages", () => {
+    const markers = settledCompactionMarkers(
+      [
+        compactionEntry("c1", "2026-04-12T14:28:00.000Z", { preTokens: 96_000, postTokens: 57_000 }),
+        compactionEntry("c2", "2026-04-12T14:30:00.000Z", { preTokens: 98_000, postTokens: 58_000 }),
+        compactionEntry("c3", "2026-04-12T14:35:00.000Z", { preTokens: 99_000, postTokens: 60_000 }),
+      ],
+      "run-settled",
+    );
+    expect(markers).toHaveLength(3);
+    const backbone: ThreadBackboneEntry[] = [
+      { id: markers[0]!.id, ms: Date.parse(markers[0]!.createdAtIso!), item: markers[0]! },
+      { id: markers[1]!.id, ms: Date.parse(markers[1]!.createdAtIso!), item: markers[1]! },
+      {
+        id: "steer-1",
+        ms: Date.parse("2026-04-12T14:32:00.000Z"),
+        item: {
+          id: "steer-1",
+          kind: "message",
+          author: "human",
+          text: "Try another angle",
+          createdAtIso: "2026-04-12T14:32:00.000Z",
+        },
+      },
+      { id: markers[2]!.id, ms: Date.parse(markers[2]!.createdAtIso!), item: markers[2]! },
+    ];
+    const assembled = assembleThreadItems(backbone, new Map(), []);
+    expect(assembled).toHaveLength(3);
+    expect(assembled[0]).toMatchObject({
+      kind: "marker",
+      variant: "context_compacted",
+      label: "Context compacted (2×)",
+      detail: "98k → 58k tokens",
+      createdAtIso: "2026-04-12T14:30:00.000Z",
+    });
+    expect(assembled[1]).toMatchObject({ kind: "message", id: "steer-1" });
+    expect(assembled[2]).toMatchObject({
+      kind: "marker",
+      variant: "context_compacted",
+      label: "Context compacted",
+      detail: "99k → 60k tokens",
+      createdAtIso: "2026-04-12T14:35:00.000Z",
+    });
   });
 });

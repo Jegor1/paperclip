@@ -7,4 +7,5 @@ export * from "./grid.js";
 export * from "./roads.js";
 export * from "./build-area.js";
 export * from "./validate.js";
+export * from "./move.js";
 export * from "./generate.js";

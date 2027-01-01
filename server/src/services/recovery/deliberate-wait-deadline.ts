@@ -9,7 +9,7 @@ import { activityLog, agents, heartbeatRuns, issueRecoveryActions, issues } from
 // It never mutates the source issue and never replays an uncertain outcome.
 
 export const DELIBERATE_WAIT_KIND = "deliberate_wait_without_target";
-export const DELIBERATE_WAIT_DEADLINE_MS = 2 * 60 * 60 * 1000;
+export const DELIBERATE_WAIT_DEADLINE_MS = 15 * 60 * 1000;
 export const DELIBERATE_WAIT_ESCALATION_POLICY = "deadline_escalation";
 const ACTIVE_STATUSES = ["active", "escalated"] as const;
 const MAX_CHAIN_DEPTH = 10;
@@ -23,7 +23,7 @@ export type DeliberateWaitDeadlineOptions = {
   deadlineMs?: number;
   fallbackAgentId?: string | null;
   isAgentInvokable: (agentId: string) => Promise<boolean>;
-  hasLiveTarget: (issue: IssueRow) => Promise<boolean>;
+  hasLiveTarget: (issue: IssueRow, action: ActionRow) => Promise<boolean>;
   wakeOwner?: (agentId: string, input: { issue: IssueRow; action: ActionRow; level: number }) => Promise<void>;
 };
 
@@ -41,7 +41,7 @@ const NEXT_ACTION_AGENT =
   "The previous owner let the internal deadline expire without a valid target; do not replay an external effect whose outcome is uncertain.";
 const NEXT_ACTION_BOARD =
   "No invokable agent could take this action (no reportsTo and no configured fallback agent). " +
-  "Choose and record an explicit disposition for the source issue or reassign it.";
+  "Inspect the evidence, then choose and record an explicit disposition for the source issue: repair, retry the original owner, reassign it, or resolve it.";
 
 function readDate(value: unknown): Date | null {
   if (typeof value !== "string" && !(value instanceof Date)) return null;
@@ -240,14 +240,25 @@ export async function sweepDeliberateWaitDeadlines(
       if (await close(action, "source_terminal")) { result.resolved += 1; result.issueIds.push(issue.id); }
       continue;
     }
-    if (await options.hasLiveTarget(issue)) {
+    // Owner wake before the board (AGE-9822): the recovery flow counts the wakes itself and parks the task
+    // on the board when they run out; the sweep must not move it to the manager in between.
+    if (asRecord(action.wakePolicy).type === "agent_wake") continue;
+    if (await options.hasLiveTarget(issue, action)) {
       if (await close(action, "target_valid")) { result.covered += 1; result.issueIds.push(issue.id); }
       continue;
     }
-    const deadline = internalDeadlineOf(action);
-    if (deadline && deadline.getTime() > now.getTime()) {
-      if (!readDate(asRecord(action.evidence).internalDeadlineAt)) {
-        const armedAt = new Date(Math.max(deadline.getTime(), now.getTime()) + windowMs);
+    const armedDeadline = readDate(asRecord(action.evidence).internalDeadlineAt);
+    const timeoutAt = action.timeoutAt ?? null;
+    // AGE-12513: a retry scheduled later does not extend the wait: the window runs from classification
+    // (createdAt). A retry that has just come due (timeoutAt = retryAt) has not had time to start: it gets
+    // one window from its due time before it counts as expired. Only the persisted deadline is exact.
+    const retryStillAhead = Boolean(timeoutAt && timeoutAt.getTime() > now.getTime());
+    const deadline = armedDeadline ?? timeoutAt;
+    const effectiveDeadline = armedDeadline ??
+      (timeoutAt ? new Date((retryStillAhead ? action.createdAt : timeoutAt).getTime() + windowMs) : null);
+    if (effectiveDeadline && effectiveDeadline.getTime() > now.getTime()) {
+      if (!armedDeadline) {
+        const armedAt = retryStillAhead ? effectiveDeadline : new Date(now.getTime() + windowMs);
         const [armed] = await db.update(issueRecoveryActions).set({
           evidence: { ...asRecord(action.evidence), internalDeadlineAt: armedAt.toISOString() },
         }).where(sameState(action)).returning({ id: issueRecoveryActions.id });

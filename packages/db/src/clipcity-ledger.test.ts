@@ -58,10 +58,6 @@ describe.runIf(support.supported)("clipcity_ledger is append-only", () => {
     expect(rows).toHaveLength(1);
   });
 
-  it("rejects TRUNCATE", async () => {
-    await expect(sql`TRUNCATE clipcity_ledger`).rejects.toThrow(/append-only/);
-  });
-
   it("is idempotent on (kind, source_ref)", async () => {
     const first = await insertMovement("salary:2026-12:c");
     const second = await insertMovement("salary:2026-12:c");
@@ -89,5 +85,26 @@ describe.runIf(support.supported)("clipcity_ledger is append-only", () => {
     await expect(sql`
       INSERT INTO clipcity_ledger (company_id, account_id, kind, amount_coins, applied, period, source_ref, description)
       VALUES (${companyId}, ${accountId}, 'salary', 1, true, '2026-13', 'x:2', 'no')`).rejects.toThrow(/check constraint/);
+  });
+
+  // Runs last: it empties the tables. TRUNCATE is never issued by the application; it stays
+  // allowed for admin/test cleanup (0598), including `TRUNCATE companies ... CASCADE`, while
+  // row-level UPDATE and DELETE remain rejected afterwards.
+  it("allows TRUNCATE (also cascading from companies) and keeps rejecting UPDATE and DELETE", async () => {
+    await insertMovement("salary:2026-12:f");
+    await sql`TRUNCATE TABLE companies RESTART IDENTITY CASCADE`;
+    expect(await sql`SELECT id FROM clipcity_ledger`).toHaveLength(0);
+
+    await sql`INSERT INTO companies (id, name, issue_prefix) VALUES (${companyId}, 'City ledger', 'CLG')`;
+    await sql`INSERT INTO clipcity_accounts (id, company_id, kind) VALUES (${accountId}, ${companyId}, 'bank')`;
+    const [row] = await insertMovement("salary:2026-12:g");
+    expect(row?.id).toBeTruthy();
+    await expect(sql`UPDATE clipcity_ledger SET amount_coins = 1 WHERE id = ${row!.id}`).rejects.toThrow(/append-only: UPDATE/);
+    await expect(sql`DELETE FROM clipcity_ledger WHERE id = ${row!.id}`).rejects.toThrow(/append-only: DELETE/);
+    const [after] = await sql`SELECT amount_coins FROM clipcity_ledger WHERE id = ${row!.id}`;
+    expect(after?.amount_coins).toBe(100);
+
+    await sql`TRUNCATE clipcity_ledger`;
+    expect(await sql`SELECT id FROM clipcity_ledger`).toHaveLength(0);
   });
 });

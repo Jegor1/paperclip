@@ -67,19 +67,15 @@ its native runtime identity is `native:grok` version 1.0.13. The historical
 `agentServerPackage`/`agentRuntimePackage` wire fields carry these identities,
 not npm dependencies. Existing npm-backed ACP bridges retain their package pins.
 
-Grok launch profile 7 binds the native effort, search, credential, sidecar, and
-Runner admission source, including Rust backend descriptor writes. An older
-installed pack with the same ACPX interface version cannot satisfy this profile.
-The controller stages its current verified
-pack instead. A generated source-identity comment in the launcher preserves the
-existing command byte-digest check; no installation guard is relaxed.
-App source changes alone still permit reuse when the selected
-Grok profile matches. Historical profile versions remain decodable, but they do
-not authorize a fresh launch. After changing a bound source, advance the profile
-and run `node packages/paperclip-runner/scripts/grok-profile-identity.mjs`.
-The normal `check:acpx-profiles` build gate verifies this source identity.
-The generator refuses to replace an existing versioned identity with different
-source. Advance the version and retain the previous version's recovery decoder.
+Grok runs as launch profile 20. Its `commandDigest` attests the upstream
+release: the SHA-256 of `launcher.cjs`, which admission hashes before launch. It
+changes only when the launcher bytes change. Runner source compatibility is
+guarded at the pack boundary by the provider pack's `contractDigest`, so the
+controller reuses an installed pack only when that digest matches and stages its
+current verified pack otherwise. Earlier profile versions decode for recovery,
+but they do not authorize a fresh launch. After changing the launcher, run
+`pnpm --filter @paperclipai/paperclip-runner generate:acpx-profiles`; the
+`check:acpx-profiles` build gate refuses a stale digest.
 
 Provision Grok Build 1.0.13 at
 `/opt/paperclip/providers/grok/1.0.13/grok` in the selected execution environment.
@@ -101,8 +97,14 @@ former private-package profile. Start a fresh session after upgrading that
 unreleased profile; do not silently reinterpret its saved identity.
 
 Instructions use Grok ACP session rules. Assigned skills live in the isolated
-Grok home. Steering and goals are unsupported. Token and cost values remain
-unknown when Grok does not report them; missing usage is not zero usage.
+Grok home. Goals are unsupported. A message sent during a turn goes through
+`_x.ai/interject` and reaches the next model call. Grok runs commands in its own
+shell, because it cannot move a command from the client terminal to the
+background. When a message arrives during a command, the runner sends
+`_x.ai/terminal/background` for that command, so Grok reads the message at once
+and then waits for the command. Grok starts a turn of its own for a message that
+arrives after the turn ended, and for a background command that ends after it;
+the runner cancels that turn. Token and cost values remain unknown when Grok does not report them; missing usage is not zero usage.
 
 ## Authentication
 
