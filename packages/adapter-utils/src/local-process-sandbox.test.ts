@@ -467,7 +467,7 @@ function request(url) {
       if (!address || typeof address === "string") throw new Error("Expected TCP test server address.");
       const runSsh = (hostname: string) => runChildProcess(
         `ssh-proxy-${hostname}`, "/bin/sh",
-        ["-c", `ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -p ${address.port} ${hostname} true`],
+        ["-c", `ssh -F none -o BatchMode=yes -o ConnectTimeout=3 -p ${address.port} ${hostname} true`],
         {
           cwd: workspace,
           env: {},
@@ -476,7 +476,6 @@ function request(url) {
           onLog: async () => {},
           localProcessSandbox: {
             workspaceDir: workspace,
-            filesystemScope: "workspace",
             networkScope: "allowlist",
             networkAllowlist: [`127.0.0.1:${address.port}`],
             command: process.env.PAPERCLIP_TEST_BWRAP,

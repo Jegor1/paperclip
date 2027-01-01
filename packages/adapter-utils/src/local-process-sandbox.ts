@@ -504,7 +504,8 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
       };
     }
   } else {
-    args.push("--bind", "/", "/");
+    // OpenSSH needs usable device nodes, including /dev/null, in the network-only namespace.
+    args.push("--bind", "/", "/", "--dev-bind", "/dev", "/dev");
     if (networkScope === "allowlist") {
       const tempDir = await createNetworkProxyTempDir();
       const socketPath = path.join(tempDir, "proxy.sock");
