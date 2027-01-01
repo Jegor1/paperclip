@@ -1066,6 +1066,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         issueId, workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd,
         agentId: agent.id, runId: run.id, responsibleUserId,
         githubAppSingleSource: Boolean(input.githubAppRunSource) }));
+    await assertAppSource();
     projectRepositoryPaths.push(...taskRepositories.map(repository => repository.relativePath));
   }
   if (!pluginPrepared && !pluginTaskWorkspace && executionWorkspace.projectId
@@ -1095,6 +1096,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
             cwd: executionWorkspace.cwd, agentId: agent.id, runId: run.id,
           }) : undefined,
     }));
+    await assertAppSource();
     const paths = new Map(repositories.map((repo) => [repo.workspaceId, repo.cwd]));
     const preparedRefs = new Map(repositories.map(repo => [repo.workspaceId, repo.repoRef]));
     projectRepositoryPaths.push(...repositories.map((repo) => path.relative(executionWorkspace.cwd, repo.cwd)));
