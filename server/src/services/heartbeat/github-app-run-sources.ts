@@ -42,6 +42,7 @@ async function readRunSourceSnapshot(
       id: issues.id,
       projectId: issues.projectId,
       projectWorkspaceId: issues.projectWorkspaceId,
+      executionWorkspaceId: issues.executionWorkspaceId,
     }).from(issues).where(and(
       eq(issues.companyId, input.companyId),
       eq(issues.id, executionWorkspace.sourceIssueId),
@@ -80,7 +81,8 @@ async function readRunSourceSnapshot(
     return { issue, executionWorkspace: executionWorkspace
       ? { ...executionWorkspace, originIssueVerified: Boolean(originIssue &&
         originIssue.projectId === executionWorkspace.projectId &&
-        originIssue.projectWorkspaceId === executionWorkspace.projectWorkspaceId) } : null,
+        originIssue.projectWorkspaceId === executionWorkspace.projectWorkspaceId &&
+        originIssue.executionWorkspaceId === executionWorkspace.id) } : null,
       inventory, workspaces, referencedProjectIds };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }

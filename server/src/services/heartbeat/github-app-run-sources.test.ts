@@ -48,6 +48,8 @@ const support = await getEmbeddedPostgresTestSupport();
       mode: "isolated_workspace", strategyType: "git_worktree", repoUrl: oldUrl });
     await db.update(issues).set({ executionWorkspaceId: boundId, workspaceBindingRevision: 1 })
       .where(eq(issues.id, issueId));
+    await db.update(issues).set({ executionWorkspaceId: boundId })
+      .where(eq(issues.id, originId));
     const input = { companyId, issueId, agentName: "QA Fixture", manifest };
     const selected = await resolveRunSources(db, input);
     expect(selected.workspaceId).toBe(oldId);
@@ -55,6 +57,9 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(issues).set({ projectWorkspaceId: currentId }).where(eq(issues.id, originId));
     await expect(resolveRunSources(db, input)).rejects.toThrow("binding is missing or changed");
     await db.update(issues).set({ projectWorkspaceId: oldId }).where(eq(issues.id, originId));
+    await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, originId));
+    await expect(resolveRunSources(db, input)).rejects.toThrow("binding is missing or changed");
+    await db.update(issues).set({ executionWorkspaceId: boundId }).where(eq(issues.id, originId));
     await expect(resolveRunSources(db, { ...input, companyId: randomUUID() }))
       .rejects.toThrow("no configured project");
     await expect(assertRunSourcesUnchanged(db, { companyId, issueId, selected })).resolves.toBeUndefined();
