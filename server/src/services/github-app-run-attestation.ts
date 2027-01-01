@@ -25,6 +25,9 @@ export function createGitHubAppRunAttestor(
     throw new Error("GitHub App run source must be frozen before broker attestation");
   }
   const { companyId, agentId, runId, issueId, selected } = binding;
+  if (selected.route.companyId !== companyId || selected.route.agentId !== agentId) {
+    throw new Error("GitHub App route identity differs from bound run");
+  }
   return async () => {
     const identity = await captureRunIdentity(db, {
       companyId, agentId, runId,

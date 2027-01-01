@@ -1,5 +1,7 @@
 /** Review-only GitHub App route selection. No credential is read or emitted here. */
 export type GitHubAppRunRoute = {
+  readonly companyId: string;
+  readonly agentId: string;
   readonly repository: string;
   readonly app: string;
   readonly appId: number;
@@ -62,15 +64,34 @@ export type GitHubAppSourceSnapshot = {
 export type GitHubAppWorkspaceSource = {
   id: string;
   projectId: string;
+  sourceType: string;
+  cwd: string | null;
   repoUrl: string | null;
   repoRef: string | null;
+  remoteProvider: string | null;
+  remoteWorkspaceRef: string | null;
+  setupCommand: string | null;
+  cleanupCommand: string | null;
 };
+
+const repoOnlyCwdSentinel = "/__paperclip_repo_only__";
+function isConfiguredWorkspaceSource(row: GitHubAppWorkspaceSource): boolean {
+  return row.sourceType !== "local_path" ||
+    Boolean(row.repoUrl || row.cwd || row.remoteProvider || row.remoteWorkspaceRef ||
+      row.setupCommand || row.cleanupCommand);
+}
+function isSupportedAppSource(row: GitHubAppWorkspaceSource): boolean {
+  return row.sourceType === "git_repo" &&
+    (!row.cwd || row.cwd === repoOnlyCwdSentinel) &&
+    !row.remoteProvider && !row.remoteWorkspaceRef &&
+    !row.setupCommand && !row.cleanupCommand;
+}
 
 /** Match the DB's complete configured source set, before any Git operation. */
 export function selectConfiguredRunSource(
   snapshot: GitHubAppSourceSnapshot,
   manifest: unknown,
-  agentName: string,
+  principal: { companyId: string; agentId: string },
 ): GitHubAppRunSource {
   const { issue, workspaces, executionWorkspace, inventory = [], referencedProjectIds = [] } = snapshot;
   if (!issue?.projectId || referencedProjectIds.length > 0) {
@@ -97,20 +118,20 @@ export function selectConfiguredRunSource(
     throw new Error("GitHub App run source is missing or changed");
   }
   const source = workspaces.find((row) => row.id === selectedId);
-  if (!source || source.projectId !== issue.projectId || !source.repoUrl ||
+  if (!source || source.projectId !== issue.projectId || !source.repoUrl || !isSupportedAppSource(source) ||
       (executionWorkspace && (executionWorkspace.repoUrl !== source.repoUrl ||
         executionWorkspace.baseRef !== source.repoRef))) {
     throw new Error("GitHub App run source is missing or changed");
   }
   // Every configured checkout is visible to the preparation path. An inventory
   // entry may be prepared later, so even a pending entry is a second source.
-  const configured = workspaces.filter((row) => Boolean(row.repoUrl));
+  const configured = workspaces.filter(isConfiguredWorkspaceSource);
   if (configured.length !== 1 || configured[0]!.id !== selectedId || inventory.length > 0) {
     throw new Error("GitHub App run requires exactly one repository");
   }
   const route = selectGitHubAppRunRoute(manifest, {
     paperclipWorkspace: { repoUrl: source.repoUrl }, paperclipWorkspaces: [],
-  }, agentName);
+  }, principal);
   return Object.freeze({ projectId: source.projectId, workspaceId: source.id,
     executionWorkspaceId: boundId,
     sourceIssueId: executionWorkspace?.sourceIssueId ?? null,
@@ -138,9 +159,9 @@ export function assertConfiguredRunSourceUnchanged(
       (issue.workspaceSelection?.selection?.kind === "existing" &&
         issue.workspaceSelection.selection.workspaceId !== selected.executionWorkspaceId) ||
       (issue.workspaceSelection?.selection && !["configured_source", "existing"].includes(issue.workspaceSelection.selection.kind)) ||
-      source.projectId !== selected.projectId || source.repoUrl !== selected.repoUrl ||
+      source.projectId !== selected.projectId || !isSupportedAppSource(source) || source.repoUrl !== selected.repoUrl ||
       source.repoRef !== selected.repoRef ||
-      workspaces.filter((row) => Boolean(row.repoUrl)).length !== 1 ||
+      workspaces.filter(isConfiguredWorkspaceSource).length !== 1 ||
       inventory.length !== 0 || referencedProjectIds.length !== 0 ||
       Boolean(executionWorkspace) !== Boolean(selected.executionWorkspaceId) ||
       (executionWorkspace && (executionWorkspace.id !== selected.executionWorkspaceId ||
@@ -187,8 +208,13 @@ export function repositoryForGitHubAppRun(snapshot: unknown): string {
   return [...repositories][0]!;
 }
 
-/** A route belongs to exactly one repository and one permitted agent. */
-export function selectGitHubAppRunRoute(manifest: unknown, snapshot: unknown, agentName: string): GitHubAppRunRoute {
+/** A route belongs to exactly one repository and one stable company/agent identity. */
+export function selectGitHubAppRunRoute(
+  manifest: unknown,
+  snapshot: unknown,
+  principal: { companyId: string; agentId: string },
+): GitHubAppRunRoute {
+  if (!principal.companyId || !principal.agentId) throw new Error("GitHub App run identity is missing");
   const root = record(manifest);
   if (!root || Object.keys(root).sort().join(",") !== "repositories,version" || root.version !== 1) {
     throw new Error("GitHub App routing manifest is invalid");
@@ -207,14 +233,22 @@ export function selectGitHubAppRunRoute(manifest: unknown, snapshot: unknown, ag
     }
     const agents = route.agents;
     const permissions = record(route.permissions);
-    if (!Array.isArray(agents) || agents.length === 0 || !agents.every((name) => typeof name === "string" && name.trim()) ||
-        new Set(agents).size !== agents.length || !Number.isSafeInteger(route.app_id) || Number(route.app_id) <= 0 ||
+    const subjects = Array.isArray(agents) ? agents.map(record) : [];
+    if (!Array.isArray(agents) || agents.length === 0 ||
+        !subjects.every((subject) => subject && Object.keys(subject).sort().join(",") === "agent_id,company_id" &&
+          typeof subject.company_id === "string" && Boolean(subject.company_id.trim()) &&
+          typeof subject.agent_id === "string" && Boolean(subject.agent_id.trim())) ||
+        new Set(subjects.map((subject) => `${subject?.company_id}:${subject?.agent_id}`)).size !== subjects.length ||
+        !Number.isSafeInteger(route.app_id) || Number(route.app_id) <= 0 ||
         !Number.isSafeInteger(route.installation_id) || Number(route.installation_id) <= 0 ||
         !permissions || Object.keys(permissions).length === 0 ||
-        !Object.entries(permissions).every(([name, level]) => permissionName.test(name) && (level === "read" || level === "write"))) {
+        !Object.entries(permissions).every(([name, level]) => permissionName.test(name) &&
+          (level === "read" || (level === "write" && name === "contents")))) {
       throw new Error("GitHub App route is invalid");
     }
-    if (agents.includes(agentName)) candidates.push({ repository, app, appId: Number(route.app_id),
+    if (subjects.some((subject) => subject?.company_id === principal.companyId &&
+        subject?.agent_id === principal.agentId)) candidates.push({
+      companyId: principal.companyId, agentId: principal.agentId, repository, app, appId: Number(route.app_id),
       installationId: Number(route.installation_id), permissions: permissions as Record<string, "read" | "write"> });
   }
   if (candidates.length !== 1) throw new Error("GitHub App run agent has no unique route");

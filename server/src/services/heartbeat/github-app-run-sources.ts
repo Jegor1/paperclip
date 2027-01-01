@@ -61,8 +61,14 @@ async function readRunSourceSnapshot(
     const workspaces = await reader.select({
       id: projectWorkspaces.id,
       projectId: projectWorkspaces.projectId,
+      sourceType: projectWorkspaces.sourceType,
+      cwd: projectWorkspaces.cwd,
       repoUrl: projectWorkspaces.repoUrl,
       repoRef: projectWorkspaces.repoRef,
+      remoteProvider: projectWorkspaces.remoteProvider,
+      remoteWorkspaceRef: projectWorkspaces.remoteWorkspaceRef,
+      setupCommand: projectWorkspaces.setupCommand,
+      cleanupCommand: projectWorkspaces.cleanupCommand,
     }).from(projectWorkspaces).where(and(
       eq(projectWorkspaces.companyId, input.companyId),
       eq(projectWorkspaces.projectId, issue.projectId),
@@ -88,10 +94,12 @@ async function readRunSourceSnapshot(
 /** Freeze the DB binding and complete repository inventory for this run. */
 export async function resolveRunSources(
   db: Db,
-  input: { companyId: string; issueId: string | null; agentName: string; manifest: unknown },
+  input: { companyId: string; issueId: string | null; agentId: string; manifest: unknown },
 ): Promise<GitHubAppRunSource> {
   const snapshot = await readRunSourceSnapshot(db, input);
-  return selectConfiguredRunSource(snapshot, input.manifest, input.agentName);
+  return selectConfiguredRunSource(snapshot, input.manifest, {
+    companyId: input.companyId, agentId: input.agentId,
+  });
 }
 
 /** Re-read before each acquisition, so a concurrent binding edit cannot redirect a run. */

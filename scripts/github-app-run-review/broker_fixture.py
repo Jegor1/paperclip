@@ -15,9 +15,30 @@ class RouteDenied(ValueError):
     pass
 
 
+class FakeTokenLedger:
+    """Offline lifecycle fixture; no real token or provider request exists."""
+
+    def __init__(self) -> None:
+        self._active: dict[str, str] = {}
+
+    def issue(self, attested: "AttestedRun") -> str:
+        token = f"fixture-token-{attested.run_id}-{len(self._active) + 1}"
+        self._active[token] = attested.run_id
+        return token
+
+    def revoke_run(self, run_id: str) -> None:
+        self._active = {token: owner for token, owner in self._active.items()
+                        if owner != run_id}
+
+    def valid(self, token: str) -> bool:
+        return token in self._active
+
+
 @dataclass(frozen=True)
 class AttestedRun:
     run_id: str
+    company_id: str
+    agent_id: str
     repository: str
     app: str
     app_id: int
@@ -33,10 +54,12 @@ def authorize(channel_id: str, request: object,
     if attested is None or not attested.active or attested.run_id != channel_id:
         raise RouteDenied("server run attestation unavailable")
     if not isinstance(request, dict) or set(request) != {
-        "repository", "app", "appId", "installationId", "permissions"
+        "companyId", "agentId", "repository", "app", "appId", "installationId", "permissions"
     } or not isinstance(request["permissions"], dict):
         raise RouteDenied("exact route request required")
-    if (request["repository"] != attested.repository or
+    if (request["companyId"] != attested.company_id or
+            request["agentId"] != attested.agent_id or
+            request["repository"] != attested.repository or
             request["app"] != attested.app or
             request["appId"] != attested.app_id or
             request["installationId"] != attested.installation_id or
@@ -67,7 +90,8 @@ def attest_over_controller_socket(controller_fd: int, channel_id: str) -> Attest
         raw = controller.recv(4096)
     data = json.loads(raw)
     if not isinstance(data, dict) or set(data) != {
-        "run_id", "repository", "app", "app_id", "installation_id", "permissions", "active"
+        "run_id", "company_id", "agent_id", "repository", "app", "app_id",
+        "installation_id", "permissions", "active"
     } or not isinstance(data["permissions"], dict):
         return None
     return AttestedRun(**data)

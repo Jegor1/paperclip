@@ -108,6 +108,20 @@ def fixture(root: Path, role: str, other: str) -> tuple[Path, Path]:
 
 
 class LauncherFixture(unittest.TestCase):
+    def test_unconfined_same_uid_process_still_reads_host_fixture_paths(self):
+        # Negative proof: a namespace alone cannot protect host-owned files
+        # from a second process that retains the same host UID.
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            qa_config, qa_workspace = fixture(root, "qa", "dev")
+            dev_config, dev_workspace = fixture(root, "dev", "qa")
+            probe = subprocess.run(['/usr/bin/python3', '-c',
+                'import pathlib,sys; print("|".join(pathlib.Path(p).read_text() for p in sys.argv[1:]))',
+                str(qa_config / 'hosts.yml'), str(dev_config / 'hosts.yml'),
+                str(qa_workspace / 'role'), str(dev_workspace / 'role')],
+                capture_output=True, text=True, check=True)
+            self.assertEqual(probe.stdout.strip(), 'fixture-qa|fixture-dev|qa|dev')
+
     def test_two_concurrent_cli_runs_isolate_config_and_workspace(self):
         original_gh = os.environ.get("GH_CONFIG_DIR")
         original_git = os.environ.get("GIT_CONFIG_GLOBAL")

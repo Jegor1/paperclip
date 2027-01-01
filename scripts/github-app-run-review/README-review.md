@@ -21,8 +21,10 @@ parent process's environment was unchanged. No credential, GitHub service, or
 live launcher was accessed.
 
 `broker_fixture.py` takes the run's identity from the controller-bound socket,
-asks the controller fixture over a private inherited socket for the route, and checks repository, App,
-App ID, installation ID and permissions before issuing a fake token. A run ID
+asks the controller fixture over a private inherited socket for the route, and checks stable company/agent IDs,
+repository, App, App ID, installation ID and permissions before issuing a fake token. An inactive or malformed
+attestation is denied before issuance. A fixture ledger invalidates a previously
+issued fake token when the controller closes the run. A run ID
 or digest in agent input is refused. The socket test starts the brokers under
 UID 65534, outside the two UID 1001 sandboxes; each sandbox can contact only
 its own mounted socket and gets only its own fake token.
@@ -34,7 +36,7 @@ cd /home/agenzia/polmone/AGE-14788-sandbox
 python3 -m unittest -q test_launcher.py test_sandbox.py test_broker.py
 ```
 
-Result after controller-socket integration: 7/7 tests passed in 0.639 seconds. `id -u` reported 1001;
+Result after stable-ID attestation, fake-token revocation and negative host-access checks: 10/10 tests passed in 0.961 seconds on the agenzia-build host. One passing test proves the current host-path isolation gap by showing that an unconfined same-UID process can read both runs' fake files. Nested Bubblewrap cannot create user namespaces inside `su-build`; that container run failed 3 sandbox tests for this environmental reason. `id -u` reported 1001;
 `/proc/sys/kernel/unprivileged_userns_clone` reported 1.
 
 ## Boundary used in the fixture
@@ -74,8 +76,11 @@ The fixture's broad read-only `/usr` and library mounts are sufficient for
 Python test execution; production runtime mounts and a scoped Paperclip API
 channel require their own review. The fixture denies agent network with
 `--unshare-net`; a real broker channel must be designed separately.
-The host controller and other trusted same-UID host processes can still read
-the fixture files on the host. The requirement concerns agent runs confined by
-the mount/PID boundary; an unconfined agent run would invalidate it.
+The host controller and an unconfined same-UID process can still read the fixture
+files and connect to a same-UID socket through the host path. This fails the
+CISO's two-way isolation requirement. Production integration needs a per-run
+host UID or an equivalent protected private mount/channel before any agent launch.
+The fixture does not prove revocation of a real GitHub token after run end or safe host-side Git
+operations on an agent-writable checkout. The App gate must remain closed.
 
 No deploy, App activation, installation, cron or workflow change occurred.

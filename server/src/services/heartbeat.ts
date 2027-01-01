@@ -2300,7 +2300,7 @@ export function heartbeatService(
           }
           const manifest: unknown = JSON.parse(await fs.readFile(earlyAppManifestPath, "utf8"));
           githubAppRunSource = await resolveRunSources(db, {
-            companyId: agent.companyId, issueId, agentName: agent.name, manifest,
+            companyId: agent.companyId, issueId, agentId: agent.id, manifest,
           });
         } catch {
           throw new ConfigurationIncompleteFailure("GitHub App run has no unique pre-clone repository and route", {

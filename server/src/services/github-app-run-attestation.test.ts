@@ -9,7 +9,8 @@ const mocked = vi.hoisted(() => ({
 vi.mock("./run-identity.js", () => ({ captureRunIdentity: mocked.capture }));
 vi.mock("./heartbeat/github-app-run-sources.js", () => ({ assertRunSourcesUnchanged: mocked.assertSource }));
 
-const route = Object.freeze({ repository: "Example/notetaker", app: "agenzia-qa",
+const route = Object.freeze({ companyId: "company", agentId: "agent",
+  repository: "Example/notetaker", app: "agenzia-qa",
   appId: 101, installationId: 201,
   permissions: Object.freeze({ contents: "read" as const }) });
 const selected = Object.freeze({ projectId: "project", workspaceId: "workspace",
@@ -59,5 +60,13 @@ describe("GitHub App controller attestation", () => {
     expect(() => createGitHubAppRunAttestor(db, { ...binding,
       selected: { ...selected, route: { ...route, permissions: { contents: "read" as const } } },
     })).toThrow("must be frozen");
+  });
+
+  it("refuses a route for another company or agent before opening a broker channel", () => {
+    expect(() => createGitHubAppRunAttestor(db, { ...binding, agentId: "other-agent" }))
+      .toThrow("route identity differs");
+    expect(() => createGitHubAppRunAttestor(db, { ...binding, companyId: "other-company" }))
+      .toThrow("route identity differs");
+    expect(mocked.capture).not.toHaveBeenCalled();
   });
 });

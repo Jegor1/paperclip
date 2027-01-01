@@ -21,12 +21,12 @@ PROBE = r"""
 import json, os, socket
 from pathlib import Path
 role = Path('/workspace/role').read_text()
-own = {'qa': ('Example/notetaker', 'agenzia-qa', 101, 201, {'actions':'read','checks':'read'}),
-       'dev': ('Example/paperclip', 'agenzia-dev', 102, 202, {'contents':'write'})}[role]
-other = {'qa': ('Example/paperclip', 'agenzia-dev', 102, 202, {'contents':'write'}),
-         'dev': ('Example/notetaker', 'agenzia-qa', 101, 201, {'actions':'read','checks':'read'})}[role]
+own = {'qa': ('fixture-company', 'fixture-qa', 'Example/notetaker', 'agenzia-qa', 101, 201, {'actions':'read','checks':'read'}),
+       'dev': ('fixture-company', 'fixture-dev', 'Example/paperclip', 'agenzia-dev', 102, 202, {'contents':'write'})}[role]
+other = {'qa': ('fixture-company', 'fixture-dev', 'Example/paperclip', 'agenzia-dev', 102, 202, {'contents':'write'}),
+         'dev': ('fixture-company', 'fixture-qa', 'Example/notetaker', 'agenzia-qa', 101, 201, {'actions':'read','checks':'read'})}[role]
 def request(route, extra=None):
-    keys = ('repository', 'app', 'appId', 'installationId', 'permissions')
+    keys = ('companyId', 'agentId', 'repository', 'app', 'appId', 'installationId', 'permissions')
     payload = dict(zip(keys, route))
     if extra: payload.update(extra)
     with socket.socket(socket.AF_UNIX) as client:
@@ -47,8 +47,48 @@ print(json.dumps(result), flush=True)
 
 
 class BrokerFixture(unittest.TestCase):
+    def test_fake_token_is_revoked_when_controller_closes_run(self):
+        ledger = broker.FakeTokenLedger()
+        attested = broker.AttestedRun('qa', 'fixture-company', 'fixture-qa',
+                                      'Example/notetaker', 'agenzia-qa', 101, 201,
+                                      {'actions': 'read'})
+        route = {'companyId': 'fixture-company', 'agentId': 'fixture-qa',
+                 'repository': 'Example/notetaker', 'app': 'agenzia-qa',
+                 'appId': 101, 'installationId': 201,
+                 'permissions': {'actions': 'read'}}
+        active = True
+        def server(_):
+            return attested if active else None
+        response = json.loads(broker.answer('qa', json.dumps(route).encode(), server, ledger.issue))
+        self.assertTrue(response['ok'])
+        self.assertTrue(ledger.valid(response['token']))
+        active = False
+        ledger.revoke_run('qa')
+        self.assertFalse(ledger.valid(response['token']))
+        self.assertFalse(json.loads(broker.answer('qa', json.dumps(route).encode(), server, ledger.issue))['ok'])
+
+    def test_inactive_or_malformed_server_attestation_denies_before_token(self):
+        route = {'companyId': 'fixture-company', 'agentId': 'fixture-qa',
+                 'repository': 'Example/notetaker', 'app': 'agenzia-qa',
+                 'appId': 101, 'installationId': 201,
+                 'permissions': {'actions': 'read'}}
+        issued = []
+        def issue(_):
+            issued.append(True)
+            return 'fixture-token'
+        for attestation in [None,
+                            broker.AttestedRun('other-run', 'fixture-company', 'fixture-qa',
+                                               'Example/notetaker', 'agenzia-qa', 101, 201,
+                                               {'actions': 'read'}),
+                            broker.AttestedRun('qa', 'fixture-company', 'fixture-qa',
+                                               'Example/notetaker', 'agenzia-qa', 101, 201,
+                                               {'actions': 'read'}, active=False)]:
+            response = broker.answer('qa', json.dumps(route).encode(), lambda _: attestation, issue)
+            self.assertFalse(json.loads(response)['ok'])
+        self.assertEqual(issued, [])
+
     def test_attestation_precedes_issuance_and_ignores_agent_run_ids(self):
-        attested = broker.AttestedRun('qa', 'Example/notetaker', 'agenzia-qa',
+        attested = broker.AttestedRun('qa', 'fixture-company', 'fixture-qa', 'Example/notetaker', 'agenzia-qa',
                                       101, 201, {'actions': 'read', 'checks': 'read'})
         calls = []
         def server(channel):
@@ -57,13 +97,16 @@ class BrokerFixture(unittest.TestCase):
         def issue(_):
             calls.append('issued')
             return 'fixture-qa'
-        correct = {'repository': 'Example/notetaker', 'app': 'agenzia-qa',
+        correct = {'companyId': 'fixture-company', 'agentId': 'fixture-qa',
+                   'repository': 'Example/notetaker', 'app': 'agenzia-qa',
                    'appId': 101, 'installationId': 201,
                    'permissions': {'actions': 'read', 'checks': 'read'}}
         for channel, request in [('dev', correct), ('qa', {**correct, 'digest': 'invented'}),
-                                 ('qa', {**correct, 'installationId': 202})]:
+                                 ('qa', {**correct, 'installationId': 202}),
+                                 ('qa', {**correct, 'agentId': 'same-name-other-agent'}),
+                                 ('qa', {**correct, 'companyId': 'other-company'})]:
             self.assertFalse(json.loads(broker.answer(channel, json.dumps(request).encode(), server, issue))['ok'])
-        self.assertEqual(calls, ['dev', 'qa', 'qa'])
+        self.assertEqual(calls, ['dev', 'qa', 'qa', 'qa', 'qa'])
         self.assertEqual(json.loads(broker.answer('qa', json.dumps(correct).encode(), server, issue))['token'], 'fixture-qa')
         self.assertEqual(calls[-2:], ['qa', 'issued'])
 
@@ -71,9 +114,9 @@ class BrokerFixture(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
             root = Path(temporary)
             routes = {
-                'qa': broker.AttestedRun('qa', 'Example/notetaker', 'agenzia-qa',
+                'qa': broker.AttestedRun('qa', 'fixture-company', 'fixture-qa', 'Example/notetaker', 'agenzia-qa',
                                          101, 201, {'actions':'read','checks':'read'}),
-                'dev': broker.AttestedRun('dev', 'Example/paperclip', 'agenzia-dev',
+                'dev': broker.AttestedRun('dev', 'fixture-company', 'fixture-dev', 'Example/paperclip', 'agenzia-dev',
                                           102, 202, {'contents':'write'}),
             }
             brokers, agents, listeners, controllers, threads = {}, {}, {}, {}, {}
@@ -82,7 +125,10 @@ class BrokerFixture(unittest.TestCase):
                 with connection:
                     connection.settimeout(8)
                     for _ in range(3):
-                        query = json.loads(connection.recv(4096))
+                        raw = connection.recv(4096)
+                        if not raw:
+                            break
+                        query = json.loads(raw)
                         channel = query.get('channel')
                         attestations.append((role, channel))
                         attested = routes.get(role) if channel == role else None
