@@ -31,3 +31,10 @@ Requisiti:
 ## Analyze
 R1/R2 → test `issue-recovery-actions.test.ts` blocco "AGE-7221" (embedded Postgres); R3 → test
 negativi nello stesso blocco; R4 → primo test del blocco.
+
+## Revisione QA 2 (hold già `resolved`)
+
+Una hold `legacy-execution:<runId>` già `resolved` con issue ancora `in_progress` e nessun percorso vivo non va saltata per sempre. Il sweep (`recovery/service.ts`, ramo `hasLegacyExecutionHold`) distingue:
+- hold attiva: skip (la possiede già qualcuno);
+- hold `resolved`: `escalateStrandedAssignedIssue` crea una action durevole deduplicata al responsabile e porta l'issue a `blocked`, quindi non viene rivisitata; nessun replay né wake del provider.
+Test: `issue-recovery-actions.test.ts`, blocchi AGE-7221 (due passaggi: 1 escalation, poi 0 senza duplicati).
