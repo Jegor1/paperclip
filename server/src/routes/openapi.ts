@@ -1941,6 +1941,11 @@ function applyDocumentFixups(document: any): any {
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
 
+      if (path === "/api/agent-proxy-approvals/{id}" || path === "/api/agent-proxy-approvals/{id}/revoke") {
+        operation.security = [{ [BOARD_SESSION_AUTH_SCHEME]: [] }, { [AGENT_BEARER_AUTH_SCHEME]: [] }];
+        operation["x-paperclip-authorization"] = { actor: "board_or_agent", boardSessionBound: true, creatorAgentOnly: true };
+      }
+
       if (path === "/api/agent-proxy-approvals/{id}/approve") {
         operation.security = [{ [BOARD_SESSION_AUTH_SCHEME]: [] }];
         operation["x-paperclip-authorization"] = { actor: "board", sessionBound: true };

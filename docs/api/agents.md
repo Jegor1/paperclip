@@ -604,7 +604,7 @@ Authorization and error responses:
 
 ## Durable proxy approval
 
-`POST /api/agent-proxy-approvals` accepts `{ companyId, issueId, agentId, approverUserId? }` from the agent assigned to the task in its current run. If `approverUserId` is omitted, the company must have exactly one active human member. The response includes a stable `approvalPath` (`/agent-proxy-approvals/{id}`) and metadata only. Creating the request does not change the agent or create a CLI challenge.
+`POST /api/agent-proxy-approvals` accepts `{ companyId, issueId, agentId, approverUserId? }` from the agent assigned to the task in its current run. If `approverUserId` is omitted, the company must have exactly one active human member. The response includes a stable `approvalPath` (`/agent-proxy-approvals/{id}`), an absolute `approvalUrl` when a canonical public origin is configured, and metadata only. Creating the request does not change the agent or create a CLI challenge.
 
 `GET /api/agent-proxy-approvals/{id}` returns status and `configurationUnchanged` to the creator agent or addressed Board member. It contains no adapter environment, secret or Board token. `POST /api/agent-proxy-approvals/{id}/revoke` revokes a pending request for either actor.
 

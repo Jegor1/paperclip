@@ -146,6 +146,10 @@ validation, access checks, revisions and audit logging still apply. Live runs
 retain their existing settings; model changes can reset saved sessions. Connection
 adoption can require an explicit reset of existing sessions.
 
+### `agent-proxy-approval`
+
+Open the personal `/agent-proxy-approvals/:id` link from the task. After signing in as the addressed Board member, inspect the agent name and approve once. Reopen the link to see the resolved state. If the agent configuration changed, the page withholds Approve; the creator must issue a new request. No CLI challenge or Board token is involved.
+
 ### `organization`
 
 Use the roster’s organization view; `/org` redirects to the roster in the streamlined shell.
@@ -299,6 +303,13 @@ Switch company/user to check isolation. Open a task and Chat with a
 valid draft or recent selection; verify those explicit choices take precedence
 over the primary fallback. Opening Chat must not start execution.
 
+### `agent-proxy-approval`
+
+Automated: [persistent approval service](../../server/src/services/agent-proxy-approvals.test.ts) exercises the eleven-minute wait, unchanged state before click, exact fixture merge, stale revision, replay and revocation.
+
+Manual: With a disposable agent and Board session, create the request from an assigned agent run. Wait eleven minutes, open the same link, approve, and inspect only status metadata through the agent key. Check anonymous access, a different Board user, a stale configuration and a revoked link.
+
+
 ### `agent-api-keys`
 
 Automated: [CLI token tests](../../cli/src/__tests__/token.test.ts) mock create/list/revoke. [Cross-tenant routes](../../server/src/__tests__/agent-cross-tenant-authz-routes.test.ts), [agent permissions](../../server/src/__tests__/agent-permissions-routes.test.ts), and [authentication middleware](../../server/src/__tests__/agent-auth-middleware.test.ts) cover company/key ownership, management permission, responsible-user binding, and denial. They do not prove a browser-created key working against a live instance.
@@ -337,11 +348,3 @@ Evidence: source implementation and focused protocol tests; real provider assign
 ### Documentation scope: Agents, organization, and runtime setup
 
 Per-harness/model/account capabilities, every instruction-file error, and complete built-in-agent lifecycle variants remain separate qualification matrices.
-
-### `agent-proxy-approval`
-
-Open the personal `/agent-proxy-approvals/:id` link from the task. After signing in as the addressed Board member, inspect the agent name and approve once. Reopen the link to see the resolved state. If the agent configuration changed, the page withholds Approve; the creator must issue a new request. No CLI challenge or Board token is involved.
-
-Automated: [persistent approval service](../../server/src/services/agent-proxy-approvals.test.ts) exercises the eleven-minute wait, unchanged state before click, exact fixture merge, stale revision, replay and revocation.
-
-Manual: With a disposable agent and Board session, create the request from an assigned agent run. Wait eleven minutes, open the same link, approve, and inspect only status metadata through the agent key. Check anonymous access, a different Board user, a stale configuration and a revoked link.

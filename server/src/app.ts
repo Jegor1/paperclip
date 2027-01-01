@@ -1250,7 +1250,7 @@ export async function createApp(
           .enableOpenAiDot === true,
     }),
   );
-  apiDispatch.use(agentProxyApprovalRoutes(db));
+  apiDispatch.use(agentProxyApprovalRoutes(db, liveAuthPublicBaseUrl));
   apiDispatch.use(
     accessRoutes(db, {
       deploymentMode: opts.deploymentMode,

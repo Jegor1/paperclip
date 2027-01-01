@@ -82,9 +82,10 @@ export function agentProxyApprovalService(db: Db) {
         eq(companyMemberships.companyId, input.companyId),
         eq(companyMemberships.principalType, "user"),
         eq(companyMemberships.status, "active"),
-      ));
+        ...(input.approverUserId ? [eq(companyMemberships.principalId, input.approverUserId)] : []),
+      )).limit(2);
       const approverUserId = input.approverUserId ?? (activeMembers.length === 1 ? activeMembers[0].principalId : null);
-      if (!approverUserId || !activeMembers.some(member => member.principalId === approverUserId)) {
+      if (!approverUserId || activeMembers.length !== 1) {
         throw unprocessable("Choose one active Board member for this approval");
       }
       const approver = await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, approverUserId)).then(rows => rows[0] ?? null);
@@ -119,12 +120,12 @@ export function agentProxyApprovalService(db: Db) {
       await assertApprover(row, userId, tx, true);
       if (row.status === "approved") return publicStatus(row, false);
       if (row.status !== "pending") throw conflict("Approval is no longer pending");
-      const agent = await tx.select().from(agents).where(and(eq(agents.id, row.agentId), eq(agents.companyId, row.companyId))).for("update").then(rows => rows[0] ?? null);
+      const agent = await tx.select().from(agents).where(and(eq(agents.id, row.agentId), eq(agents.companyId, row.companyId))).then(rows => rows[0] ?? null);
       if (!agent || agent.name !== row.agentName || agent.adapterType !== row.adapterType || row.actionVersion !== ACTION_VERSION
         || agentConfigurationRevision(agent) !== row.expectedConfigurationRevision) throw conflict("Approval target or revision changed");
       const updated = await updateAgentConfigurationInTransaction(tx, agent.id, {
         adapterConfig: applyProxyEnvironment(agent.adapterConfig),
-      }, { recordRevision: { createdByUserId: userId, source: "patch" } });
+      }, { expectedConfigurationRevision: row.expectedConfigurationRevision, recordRevision: { createdByUserId: userId, source: "patch" } });
       if (!updated) throw unprocessable("Agent configuration could not be updated");
       const [resolved] = await tx.update(agentProxyApprovals).set({ status: "approved", resolvedAt: new Date(), resolvedByUserId: userId })
         .where(eq(agentProxyApprovals.id, id)).returning();

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { agentProxyApprovals, agents, authUsers, companies, companyMemberships, createDb, getEmbeddedPostgresTestSupport, heartbeatRuns, issues, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { activityLog, agentConfigRevisions, agentProxyApprovals, agents, authUsers, cliAuthChallenges, companies, companyMemberships, createDb, getEmbeddedPostgresTestSupport, heartbeatRuns, issues, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 import { agentProxyApprovalService, applyProxyEnvironment } from "./agent-proxy-approvals.js";
 
@@ -35,7 +35,7 @@ databaseSuite("persistent agent proxy approvals (real PostgreSQL fixture)", () =
     await db.insert(authUsers).values([userId, otherUserId].map(id => ({ id, name: "Board fixture", email: `${id}@example.invalid`, createdAt: now, updatedAt: now })));
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Archivio 3", adapterType: "codex_local",
-      adapterConfig: { cwd: "/fixture", env: { NO_PROXY: "localhost", OTHER: { type: "secret_ref", secretId: randomUUID() } } } });
+      adapterConfig: { cwd: "/fixture", env: { NO_PROXY: "localhost", OTHER: "kept" } } });
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     const [issue] = await db.insert(issues).values({ companyId, title: "Fixture approval" }).returning();
     const [approval] = await db.insert(agentProxyApprovals).values({ companyId, issueId: issue.id, agentId, agentName: agent.name,
@@ -54,6 +54,8 @@ databaseSuite("persistent agent proxy approvals (real PostgreSQL fixture)", () =
       agentId: f.agentId, createdByAgentId: f.agentId, runId: run.id });
     expect(created.status).toBe("pending");
     expect(created.canApprove).toBe(true);
+    expect(await db.select({ id: cliAuthChallenges.id }).from(cliAuthChallenges)
+      .where(eq(cliAuthChallenges.requestedCompanyId, f.companyId))).toHaveLength(0);
     expect((await f.service.describe(created.id, { agentId: f.agentId, companyId: f.companyId })).status).toBe("pending");
     expect(await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0])).toEqual(before);
     expect(JSON.stringify(created)).not.toContain("NO_PROXY");
@@ -70,6 +72,7 @@ databaseSuite("persistent agent proxy approvals (real PostgreSQL fixture)", () =
       expect((await f.service.describe(f.approval.id, { userId: f.userId })).canApprove).toBe(true);
       expect(await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0])).toEqual(before);
       await expect(f.service.describe(f.approval.id, { userId: f.otherUserId })).rejects.toThrow();
+      await expect(f.service.describe(f.approval.id, { agentId: randomUUID(), companyId: f.companyId })).rejects.toThrow("Approval not found");
       const approved = await f.service.approve(f.approval.id, f.userId);
       expect(approved.status).toBe("approved");
       const after = await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0]);
@@ -79,7 +82,24 @@ databaseSuite("persistent agent proxy approvals (real PostgreSQL fixture)", () =
       expect((await f.service.describe(f.approval.id, { userId: f.userId })).canApprove).toBe(false);
       expect(JSON.stringify(approved)).not.toContain("NO_PROXY");
       expect(JSON.stringify(approved)).not.toContain("127.0.0.1");
+      const audit = await db.select({ action: activityLog.action, details: activityLog.details }).from(activityLog)
+        .where(eq(activityLog.entityId, f.approval.id));
+      expect(audit.map(row => row.action)).toContain("agent.proxy_approval_approved");
+      expect(JSON.stringify(audit)).not.toContain("127.0.0.1");
     } finally { vi.useRealTimers(); }
+  });
+
+  it("serializes two approval clicks into one configuration revision", async () => {
+    const f = await fixture();
+    const [first, second] = await Promise.all([
+      f.service.approve(f.approval.id, f.userId),
+      f.service.approve(f.approval.id, f.userId),
+    ]);
+    expect(first.status).toBe("approved");
+    expect(second.status).toBe("approved");
+    const revisions = await db.select({ id: agentConfigRevisions.id }).from(agentConfigRevisions)
+      .where(eq(agentConfigRevisions.agentId, f.agentId));
+    expect(revisions).toHaveLength(1);
   });
 
   it("rejects a stale revision and supports revocation without applying any change", async () => {

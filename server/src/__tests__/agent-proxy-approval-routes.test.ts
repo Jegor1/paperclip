@@ -26,6 +26,7 @@ describe("agent proxy approval routes", () => {
 
   it("rejects anonymous and agent-key approval without invoking the mutation", async () => {
     await request(appFor({ type: "none" })).get(`/api/agent-proxy-approvals/${id}`).expect(401);
+    await request(appFor({ type: "board", source: "session", userId: "user" })).get("/api/agent-proxy-approvals/invalid").expect(400);
     await request(appFor({ type: "none" })).post(`/api/agent-proxy-approvals/${id}/approve`).send({}).expect(401);
     await request(appFor({ type: "agent", agentId: id, companyId: id, runId: id })).post(`/api/agent-proxy-approvals/${id}/approve`).send({}).expect(401);
     expect(service.approve).not.toHaveBeenCalled();
