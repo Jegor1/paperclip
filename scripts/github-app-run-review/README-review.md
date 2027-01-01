@@ -29,6 +29,10 @@ or digest in agent input is refused. The socket test starts the brokers under
 UID 65534, outside the two UID 1001 sandboxes; each sandbox can contact only
 its own mounted socket and gets only its own fake token.
 
+The review manifest's `agents` entries use `{ "company_id": "<stable company ID>",
+"agent_id": "<stable agent ID>" }`. Display names and the older string entries
+are rejected. This manifest contains route metadata only; it is not an App key.
+
 Command run on agenzia-build:
 
 ```sh
