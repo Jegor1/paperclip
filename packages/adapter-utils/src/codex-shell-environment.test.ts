@@ -50,3 +50,9 @@ it.each([false, true])("keeps certificate-trust names allowed before sandbox val
   ]));
   expect(names).not.toContain("OPENAI_API_KEY");
 });
+
+it("keeps the allowlist sandbox proxy in the Codex shell so API calls leave the private network namespace", () => {
+  const names = codexShellEnvironmentKeys({ PAPERCLIP_API_URL: "http://paperclip.example:3100" }, {}, false, { sandboxNetworkProxy: true });
+  for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"]) expect(names).toContain(key);
+  expect(codexShellEnvironmentKeys({}, {}, false)).not.toContain("HTTP_PROXY");
+});
