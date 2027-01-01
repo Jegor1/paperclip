@@ -49,5 +49,6 @@ it("admits only the sandbox proxy variables when the local allowlist is active",
   const sandboxed = codexShellEnvironmentKeys(environment, {}, false, true);
   expect(sandboxed).toEqual(expect.arrayContaining(["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]));
   expect(normal).not.toContain("HTTP_PROXY");
+  expect(normal).toContain("ALL_PROXY");
   expect(sandboxed).not.toContain("ALL_PROXY");
 });
