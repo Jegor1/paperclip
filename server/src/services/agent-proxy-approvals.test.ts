@@ -103,6 +103,20 @@ databaseSuite("persistent agent proxy approvals (real PostgreSQL fixture)", () =
       expect(await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0])).toEqual(before);
       expect(await db.select({ id: cliAuthChallenges.id }).from(cliAuthChallenges)
         .where(eq(cliAuthChallenges.requestedCompanyId, f.companyId))).toHaveLength(0);
+      await request(app).post(`${path}/approve`).send({}).expect(401);
+      expect(await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0])).toEqual(before);
+      const click = await request(app).post(`${path}/approve`).set("x-test-session", "active").send({}).expect(200);
+      expect(click.body).toMatchObject({ status: "approved", canApprove: false });
+      expect(JSON.stringify(click.body)).not.toContain("127.0.0.1");
+      const after = await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0]);
+      expect(after.adapterConfig).toEqual({ ...before.adapterConfig, env: { ...(before.adapterConfig as { env: object }).env,
+        HTTP_PROXY: { type: "plain", value: "http://127.0.0.1:31337" },
+        HTTPS_PROXY: { type: "plain", value: "http://127.0.0.1:31337" },
+        http_proxy: { type: "plain", value: "http://127.0.0.1:31337" },
+        https_proxy: { type: "plain", value: "http://127.0.0.1:31337" },
+      } });
+      await request(app).post(`${path}/approve`).set("x-test-session", "active").send({}).expect(200);
+      expect(await db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0])).toEqual(after);
     } finally { vi.useRealTimers(); }
   });
 
