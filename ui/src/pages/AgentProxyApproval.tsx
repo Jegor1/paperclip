@@ -18,6 +18,10 @@ export function AgentProxyApprovalPage() {
   });
 
   if (session.isLoading || approval.isLoading) return <div role="status" className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Loading approval…</div>;
+  if (session.error) return <div className="mx-auto max-w-xl py-10"><Card className="block p-6">
+    <h1 className="text-xl font-semibold">Cannot check Board session</h1>
+    <p className="mt-2 text-sm text-destructive">{session.error instanceof Error ? session.error.message : "Try opening this link again."}</p>
+  </Card></div>;
   if (!session.data || (approval.error instanceof ApiError && approval.error.status === 401)) {
     return <div className="mx-auto max-w-xl py-10"><Card className="block p-6">
       <h1 className="text-xl font-semibold">Board sign in required</h1>
