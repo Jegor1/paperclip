@@ -131,12 +131,13 @@ describe.skipIf(!support.supported)("unattended work limit", () => {
       .from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.issueId));
     const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }));
 
-    await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+    const result = await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
 
     const [routed] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id));
     expect((routed!.evidence as Record<string, unknown>).boardRecoveryRouting).toBe("board_recovery_triage_v1");
     expect(routed!.ownerType).toBe("board");
     expect(routed!.timeoutAt?.getTime()).toBeGreaterThan(Date.now());
+    expect(result.blockerStallRetryAt).toBe(routed!.timeoutAt!.getTime());
     const after = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
       .from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.issueId));
     expect(after.sort((a, b) => a.id.localeCompare(b.id))).toEqual(before.sort((a, b) => a.id.localeCompare(b.id)));

@@ -866,35 +866,34 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       nextAction: "Record a recovery disposition.", wakePolicy: { type: "board_escalation" },
     });
     const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }));
-    await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId });
+    const result = await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId });
 
     const [routed] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
     const [source] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
     expect(source).toMatchObject({ status: "blocked", assigneeAgentId: coderId, assigneeUserId: null });
-    expect(routed).toMatchObject({ status: "active", cause, evidence: expect.objectContaining({
-      boardRecoveryRouting: "board_recovery_triage_v1",
-    }) });
+    expect(routed).toMatchObject({ status: "active", cause, ownerType: "agent", ownerAgentId: managerId,
+      evidence: expect.objectContaining({
+        boardRecoveryRouting: "board_recovery_triage_v1",
+      }) });
     const deadline = new Date(String((routed!.evidence as Record<string, unknown>).internalDeadlineAt));
     expect(deadline.getTime()).toBeGreaterThan(Date.now());
-    if (routed!.ownerType === "agent") {
-      expect(routed!.ownerAgentId).toBe(managerId);
-      const [triage] = await db.select().from(issues).where(eq(issues.id, routed!.recoveryIssueId!));
-      expect(triage).toMatchObject({ status: "todo", assigneeAgentId: managerId,
-        originKind: "stranded_issue_recovery", originId: sourceIssueId });
-      expect(triage!.id).not.toBe(sourceIssueId);
-      expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
-        reason: "recovery_action_triage", payload: { issueId: triage!.id, recoveryActionId: action.id },
-      }));
-    } else {
-      expect(routed!.ownerType).toBe("board");
-      expect(routed!.timeoutAt?.getTime()).toBe(deadline.getTime());
-      expect(enqueueWakeup).not.toHaveBeenCalled();
-    }
+    expect(result.blockerStallRetryAt).toBe(deadline.getTime());
+    const [triage] = await db.select().from(issues).where(eq(issues.id, routed!.recoveryIssueId!));
+    expect(triage).toMatchObject({ status: "todo", assigneeAgentId: managerId,
+      originKind: "stranded_issue_recovery", originId: sourceIssueId });
+    expect(triage!.id).not.toBe(sourceIssueId);
+    expect(enqueueWakeup).toHaveBeenCalledExactlyOnceWith(managerId, expect.objectContaining({
+      reason: "recovery_action_triage", payload: { issueId: triage!.id, recoveryActionId: action.id },
+      contextSnapshot: expect.objectContaining({ issueId: triage!.id, taskId: triage!.id,
+        recoveryIntent: "status_only", allowDeliverableWork: false, allowDocumentUpdates: false,
+        resumeRequiresNormalModel: true }),
+    }));
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toEqual([]);
   });
 
   it("reconciles an active board action idempotently with a durable owner or deadline", async () => {
-    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, managerId));
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, sourceIssueId));
     const action = await issueRecoveryActionService(db).upsertSourceScoped({
       companyId, sourceIssueId, kind: "stranded_assigned_issue", cause: "stranded_assigned_issue",
@@ -904,17 +903,20 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
     const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }));
     const recovery = recoveryService(db, { enqueueWakeup });
-    await recovery.reconcileActiveRecoveryActions({ companyId });
+    const firstResult = await recovery.reconcileActiveRecoveryActions({ companyId });
     const [first] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
-    await recovery.reconcileActiveRecoveryActions({ companyId });
+    const secondResult = await recovery.reconcileActiveRecoveryActions({ companyId });
     const [second] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
     expect(second).toMatchObject({ id: first!.id, ownerType: first!.ownerType,
       ownerAgentId: first!.ownerAgentId, recoveryIssueId: first!.recoveryIssueId,
       timeoutAt: first!.timeoutAt, evidence: first!.evidence });
-    expect(first!.ownerType === "agent" || Boolean(first!.timeoutAt)).toBe(true);
+    expect(first!.ownerType).toBe("board");
+    expect(first!.timeoutAt?.getTime()).toBeGreaterThan(Date.now());
+    expect(firstResult.blockerStallRetryAt).toBe(first!.timeoutAt!.getTime());
+    expect(secondResult.blockerStallRetryAt).toBe(first!.timeoutAt!.getTime());
     expect(await db.select().from(issues).where(and(eq(issues.companyId, companyId),
-      eq(issues.originId, sourceIssueId)))).toHaveLength(first!.ownerType === "agent" ? 1 : 0);
-    expect(enqueueWakeup).toHaveBeenCalledTimes(first!.ownerType === "agent" ? 1 : 0);
+      eq(issues.originId, sourceIssueId)))).toHaveLength(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
     const [source] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
     expect(source?.assigneeAgentId).toBe(coderId);
   });
