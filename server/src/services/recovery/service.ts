@@ -6,6 +6,14 @@ import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import {
+  DEFERRED_WAKE_HOLDER_RUN_STATUSES,
+  isDeferredWakeLiveExecutionPath,
+} from "./deferred-wake-liveness.js";
+import {
+  ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS,
+  type OrphanDeferredPromotionOutcome,
+} from "./orphan-deferred-promotion.js";
+import {
   decideIssueReviewPathRecovery,
   isIssueReviewPathRecoveryRun,
   isReviewPathRecoveryIdempotencyConflict,
@@ -1065,6 +1073,11 @@ export function recoveryService(
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
     beforeStaleReviewWaitCreate?: (issueId: string) => Promise<void>;
     beforeStaleReviewWaitPersist?: (issueId: string) => Promise<void>;
+    /** Reuses an orphaned deferred wake of a `todo` assignee instead of dispatching a new one (AGE-7074). */
+    promoteOrphanDeferredWake?: (input: {
+      companyId: string;
+      issueId: string;
+    }) => Promise<OrphanDeferredPromotionOutcome>;
   },
 ) {
   const issuesSvc = issueService(db);
@@ -1209,6 +1222,66 @@ export function recoveryService(
     return { consecutive, latestFinishedAt };
   }
 
+  // A deferred wake is only a live path while a holder run can promote it or
+  // while it is fresh; an orphaned one must not hide stranded work (AGE-7073).
+  async function hasLiveDeferredWake(
+    companyId: string,
+    issueId: string,
+    agentId?: string | null,
+  ) {
+    const wakes = await db
+      .select({
+        companyId: agentWakeupRequests.companyId,
+        agentId: agentWakeupRequests.agentId,
+        createdAt: agentWakeupRequests.createdAt,
+      })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+          agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
+        ),
+      );
+    if (wakes.length === 0) return false;
+    const [issue, holderRuns] = await Promise.all([
+      db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          assigneeAgentId: issues.assigneeAgentId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+        .then((rows) => rows[0] ?? null),
+      db
+        .select({
+          companyId: heartbeatRuns.companyId,
+          agentId: heartbeatRuns.agentId,
+          status: heartbeatRuns.status,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            inArray(heartbeatRuns.status, [...DEFERRED_WAKE_HOLDER_RUN_STATUSES]),
+            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          ),
+        ),
+    ]);
+    if (!issue) return false;
+    const now = new Date();
+    return wakes.some((wake) =>
+      isDeferredWakeLiveExecutionPath({
+        wake: { ...wake, issueId },
+        issue,
+        holderRuns: holderRuns.map((run) => ({ ...run, issueId })),
+        now,
+      }),
+    );
+  }
+
   async function hasActiveExecutionPath(
     companyId: string,
     issueId: string,
@@ -1230,19 +1303,7 @@ export function recoveryService(
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
-      db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, companyId),
-            eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
-            agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
+      hasLiveDeferredWake(companyId, issueId, agentId),
       db
         .select({ id: nativeRunFinalizations.runId })
         .from(nativeRunFinalizations)
@@ -4734,6 +4795,8 @@ export function recoveryService(
     notice?: StrandedRecoveryNoticeSeed | null;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
+    /** The caller already blocked the issue under its own lock; only record and notify. */
+    alreadyBlocked?: typeof issues.$inferSelect;
   }) {
     if (isStrandedIssueRecoveryIssue(input.issue)) {
       return escalateStrandedRecoveryIssueInPlace({
@@ -4770,7 +4833,7 @@ export function recoveryService(
       input.issue.companyId,
       input.issue.id,
     );
-    const updated = await issuesSvc.update(input.issue.id, {
+    const updated = input.alreadyBlocked ?? await issuesSvc.update(input.issue.id, {
       status: "blocked",
       blockedByIssueIds: blockerIds,
     });
@@ -5227,6 +5290,7 @@ export function recoveryService(
 
     const result = {
       assignmentDispatched: 0,
+      orphanDeferredPromoted: 0,
       dispatchRequeued: 0,
       continuationRequeued: 0,
       dispositionRepairRequeued: 0,
@@ -6199,6 +6263,54 @@ export function recoveryService(
       }
 
       if (issue.status === "todo") {
+        // The issue has no live path, so an assignee deferred wake left here
+        // is orphaned: promote that row rather than queue a duplicate.
+        const orphanPromotion = deps.promoteOrphanDeferredWake
+          ? await deps.promoteOrphanDeferredWake({ companyId: issue.companyId, issueId: issue.id })
+          : null;
+        if (orphanPromotion?.kind === "promoted") {
+          result.orphanDeferredPromoted += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+        if (orphanPromotion?.kind === "waiting") {
+          result.skipped += 1;
+          continue;
+        }
+        if (orphanPromotion?.kind === "exhausted") {
+          // The block itself was written with the wake failure. Notify only
+          // while the issue is still that blocked one: a later reassignment
+          // or run owns it now.
+          const [current] = await db
+            .select()
+            .from(issues)
+            .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+          const stillBlockedForAssignee =
+            current?.status === "blocked" &&
+            current.assigneeAgentId === orphanPromotion.blockedIssue.assigneeAgentId &&
+            current.assigneeUserId === orphanPromotion.blockedIssue.assigneeUserId;
+          const updated = stillBlockedForAssignee ? await escalateStrandedAssignedIssue({
+            alreadyBlocked: current,
+            issue,
+            previousStatus: "todo",
+            latestRun,
+            notice: {
+              body:
+                "Paperclip promoted the pending wake for this assigned `todo` issue " +
+                `${ORPHAN_DEFERRED_PROMOTION_MAX_ATTEMPTS} times, but no run took over. ` +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "Pending wake never started",
+              tone: "danger",
+            },
+          }) : null;
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
         if (ownerChangedTodoDispatchKey) {
           if (
             !latestRun ||

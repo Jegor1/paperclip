@@ -1,4 +1,5 @@
 import { getAgentWorkEligibility, isAgentInvokable } from "@paperclipai/shared";
+import { isDeferredWakeLiveExecutionPath } from "./deferred-wake-liveness.js";
 import { buildIssueGraphLivenessIncidentKey } from "./origins.js";
 
 export type IssueLivenessSeverity = "warning" | "critical";
@@ -152,15 +153,25 @@ function isInvokableAgent(
   return Boolean(agent && isAgentInvokable({ agent, agents: [...agentsById.values()] }));
 }
 
+function isLiveWakeRequest(
+  issue: IssueLivenessIssueInput,
+  wake: IssueLivenessExecutionPathInput,
+  activeRuns: IssueLivenessExecutionPathInput[],
+  nowMs: number,
+) {
+  if (wake.companyId !== issue.companyId || wake.issueId !== issue.id) return false;
+  if (wake.status !== "deferred_issue_execution") return true;
+  return isDeferredWakeLiveExecutionPath({ wake, issue, holderRuns: activeRuns, now: nowMs });
+}
+
 function hasActiveExecutionPath(
-  companyId: string,
-  issueId: string,
+  issue: IssueLivenessIssueInput,
   activeRuns: IssueLivenessExecutionPathInput[],
   queuedWakeRequests: IssueLivenessExecutionPathInput[],
+  nowMs: number,
 ) {
-  return [...activeRuns, ...queuedWakeRequests].some(
-    (entry) => entry.companyId === companyId && entry.issueId === issueId,
-  );
+  return activeRuns.some((entry) => entry.companyId === issue.companyId && entry.issueId === issue.id) ||
+    queuedWakeRequests.some((entry) => isLiveWakeRequest(issue, entry, activeRuns, nowMs));
 }
 
 function hasWaitingPath(
@@ -286,7 +297,11 @@ export function classifyIssueReviewPaths(
     }
   };
   appendExecutionPaths(input.activeRuns ?? [], "active_run");
-  appendExecutionPaths(input.queuedWakeRequests ?? [], "queued_wake");
+  appendExecutionPaths(
+    (input.queuedWakeRequests ?? []).filter((entry) =>
+      isLiveWakeRequest(issue, entry, input.activeRuns ?? [], nowMs)),
+    "queued_wake",
+  );
 
   const appendWaitingPaths = (
     entries: IssueLivenessWaitingPathInput[],
@@ -527,7 +542,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
   function hasExplicitWaitingPath(issue: IssueLivenessIssueInput) {
     return Boolean(issue.assigneeUserId) ||
       hasScheduledIssueMonitorPath(issue, nowMs) ||
-      hasActiveExecutionPath(issue.companyId, issue.id, activeRuns, queuedWakeRequests) ||
+      hasActiveExecutionPath(issue, activeRuns, queuedWakeRequests, nowMs) ||
       hasWaitingPath(issue.companyId, issue.id, pendingInteractions) ||
       hasWaitingPath(issue.companyId, issue.id, pendingApprovals) ||
       hasWaitingPath(issue.companyId, issue.id, openRecoveryIssues);

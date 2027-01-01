@@ -35,6 +35,23 @@ it("permits subscription waits only with explicit evidence that provider work ne
   } })).toBe(true);
 });
 
+it("releases a reassigned queued run only with the stale gate's never-started evidence", () => {
+  const reassigned = {
+    runtimeMode: "legacy", status: "cancelled", errorCode: "issue_assignee_changed",
+    resultJson: { stopReason: "issue_assignee_changed", executionRecovery: { kind: "stale_queued_run", providerWorkStarted: false } },
+  };
+  expect(legacyExecutionNeedsReconciliation(reassigned)).toBe(false);
+  // An operator Stop carries no stale-gate evidence and keeps its hold.
+  expect(legacyExecutionNeedsReconciliation({ ...reassigned, errorCode: null, resultJson: {
+    cancelledByActorType: "user", cancelledByUserId: "local-board",
+  } })).toBe(true);
+  expect(legacyExecutionNeedsReconciliation({ ...reassigned, errorCode: "issue_paused" })).toBe(true);
+  expect(legacyExecutionNeedsReconciliation({ ...reassigned, status: "failed" })).toBe(true);
+  expect(legacyExecutionNeedsReconciliation({ ...reassigned, resultJson: {
+    executionRecovery: { kind: "stale_queued_run", providerWorkStarted: true },
+  } })).toBe(true);
+});
+
 it("allows a confirmed interrupted checkpoint without treating ordinary cancellation as replay permission", () => {
   expect(legacyExecutionNeedsReconciliation(stopped)).toBe(false);
   expect(legacyExecutionNeedsReconciliation({ ...stopped, resultJson: {} })).toBe(true);
