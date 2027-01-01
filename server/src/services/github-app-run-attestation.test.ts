@@ -57,7 +57,7 @@ describe("GitHub App controller attestation", () => {
 
   it("refuses an unfrozen route before opening a broker channel", () => {
     expect(() => createGitHubAppRunAttestor(db, { ...binding,
-      selected: { ...selected, route: { ...route, permissions: { contents: "read" } } },
+      selected: { ...selected, route: { ...route, permissions: { contents: "read" as const } } },
     })).toThrow("must be frozen");
   });
 });
