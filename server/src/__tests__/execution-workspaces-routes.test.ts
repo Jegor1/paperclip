@@ -37,6 +37,12 @@ const mockWorkspaceRuntimeLeaseService = vi.hoisted(() => ({
 
 const mockHeartbeatService = vi.hoisted(() => ({
   wakeup: vi.fn(),
+  reconcileResolvedDependencyWakes: vi.fn(),
+}));
+
+const mockLegacyFinalizationReconciliation = vi.hoisted(() => vi.fn());
+vi.mock("../services/legacy-workspace-finalization-reconciliation.js", () => ({
+  reconcileLegacyMissingWorktreeFinalization: mockLegacyFinalizationReconciliation,
 }));
 
 const mockAccessService = vi.hoisted(() => ({
@@ -130,6 +136,37 @@ describe("execution workspace routes", () => {
     mockExecutionWorkspaceService.getById.mockResolvedValue(null);
     mockExecutionWorkspaceService.reconcileExecutionWorkspaceBranch.mockResolvedValue(null);
     mockHeartbeatService.wakeup.mockResolvedValue(null);
+    mockHeartbeatService.reconcileResolvedDependencyWakes.mockResolvedValue(null);
+  });
+
+  it("requires instance administration for legacy missing-worktree finalization reconciliation", async () => {
+    const body = {
+      issueId: "00000000-0000-4000-8000-000000000001",
+      runId: "00000000-0000-4000-8000-000000000002",
+      failedOperationId: "00000000-0000-4000-8000-000000000003",
+    };
+    const endpoint = "/api/execution-workspaces/workspace-1/reconcile-legacy-finalization";
+    mockExecutionWorkspaceService.getById.mockResolvedValue({ id: "workspace-1", companyId: "company-1" });
+    mockLegacyFinalizationReconciliation.mockResolvedValue({ created: true, operation: { id: "reconciliation-1" } });
+
+    const agent = await request(createApp({ type: "agent", agentId: "agent-1", companyId: "company-1",
+      source: "agent_jwt", runId: "run-1" })).post(endpoint).send(body);
+    const board = await request(createApp()).post(endpoint).send(body);
+    expect(agent.status).toBe(403);
+    expect(board.status).toBe(403);
+    expect(mockLegacyFinalizationReconciliation).not.toHaveBeenCalled();
+
+    const admin = await request(createApp({ type: "board", userId: "local-board",
+      companyIds: ["company-1"], source: "session", isInstanceAdmin: true })).post(endpoint).send(body);
+    expect(admin.status).toBe(201);
+    expect(admin.body).toEqual({ created: true, operation: { id: "reconciliation-1" } });
+    expect(mockLegacyFinalizationReconciliation).toHaveBeenCalledWith(expect.anything(), {
+      companyId: "company-1", workspaceId: "workspace-1", ...body, actorId: "local-board",
+    });
+    expect(mockHeartbeatService.reconcileResolvedDependencyWakes).toHaveBeenCalledWith({
+      companyId: "company-1", blockerIssueId: body.issueId, runId: body.runId,
+      source: "workspace.finalize",
+    });
   });
 
   it("uses summary mode for lightweight workspace lookups", async () => {

@@ -106,3 +106,8 @@ Redacted responses (unauthenticated callers in `authenticated` mode) and warm-st
 [Headless Board, Channels, Queues & Events](headless.md) covers machine-first
 identity, scoped board API keys, hierarchical channels, schemas, DAG batches,
 fenced task claims, one-line interactions, schedules, and SSE/wait event streams.
+
+## Administrative workspace repair
+
+[Legacy missing-worktree finalization reconciliation](legacy-finalization-reconciliation.md)
+documents the instance-admin endpoint and its Git proof requirements.
