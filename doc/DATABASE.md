@@ -2,6 +2,10 @@
 
 Paperclip uses PostgreSQL via [Drizzle ORM](https://orm.drizzle.team/). There are three ways to run the database, from simplest to most production-ready.
 
+### Agent proxy approvals
+
+`agent_proxy_approvals` holds a durable Board decision, scoped to company, task, agent and addressed user. The row captures the agent name, adapter type, action version and HMAC configuration revision, with pending/approved/revoked state and resolution metadata. It has no expiry while pending and stores no environment values or Board token. Approval and agent configuration mutation commit in one transaction.
+
 ### Persistent case handoffs
 
 Standalone `cases` add a nullable unique `work_issue_id`, a descriptive `phase`,

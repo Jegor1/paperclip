@@ -22,6 +22,7 @@ Agent access: [companion](../agent-access-map/agents.md).
 - `primary-agent`: `agents/primary-agent` — choose a personal primary agent for the company, confirm replacement, and inspect its roster/sidebar and task/chat defaults.
 - `lifecycle`: `agents/lifecycle` — pause/resume or retire an agent while preserving history.
 - `built-in`: `agents/built-in` — configure required agents without treating them as ordinary removable hires.
+- `proxy-approval`: `agents/proxy-approval` — review a durable, single-use Board request to set four fixed proxy keys on one agent.
 - `api-keys`: `agents/api-keys` — create and inspect named agent credentials, copy a new token once, and revoke it without changing agent identity.
 - `managed-agent-setup`: `agents/managed-agent-setup` — probe, create, or adopt a qualified Anthropic managed-agent profile with pinned provider resources and retention acknowledgement.
 
@@ -321,3 +322,11 @@ Evidence: source implementation and focused protocol tests; real provider assign
 ### Documentation scope: Agents, organization, and runtime setup
 
 Per-harness/model/account capabilities, every instruction-file error, and complete built-in-agent lifecycle variants remain separate qualification matrices.
+
+### `agent-proxy-approval`
+
+Open the personal `/agent-proxy-approvals/:id` link from the task. After signing in as the addressed Board member, inspect the agent name and approve once. Reopen the link to see the resolved state. If the agent configuration changed, the page withholds Approve; the creator must issue a new request. No CLI challenge or Board token is involved.
+
+Automated: [persistent approval service](../../server/src/services/agent-proxy-approvals.test.ts) exercises the eleven-minute wait, unchanged state before click, exact fixture merge, stale revision, replay and revocation.
+
+Manual: With a disposable agent and Board session, create the request from an assigned agent run. Wait eleven minutes, open the same link, approve, and inspect only status metadata through the agent key. Check anonymous access, a different Board user, a stale configuration and a revoked link.

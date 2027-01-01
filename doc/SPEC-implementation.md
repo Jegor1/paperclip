@@ -818,6 +818,10 @@ member-permission management.
 This preset change adds no database migration; existing role-default seeding
 continues to insert missing grants without replacing custom scopes.
 
+### Durable Board approval for fixed agent environment changes
+
+A run-bound agent assigned to the originating task may create a durable, single-use proxy approval for a same-company agent and a named active Board member. The server captures the target identity, adapter type, action version, and complete configuration revision. The approval URL contains only a random row ID; it never contains a Board credential or environment value. Merely opening the URL has no side effect and does not create a CLI challenge. In authenticated mode, only the addressed user's current Board browser session may approve. At the click, the server rechecks membership and target revision under transaction locks, sets the four fixed HTTP proxy keys in `adapterConfig.env`, preserves all other fields, records the configuration revision and activity, then marks the request approved. Creator and approver may revoke a pending request; repeated approval cannot apply it twice. Agent status reads expose only state and a configuration-unchanged boolean, never environment values. This path does not grant agent keys Board mutation authority.
+
 ## 9.2 Agent Auth
 
 - Bearer API key mapped to one agent and company
