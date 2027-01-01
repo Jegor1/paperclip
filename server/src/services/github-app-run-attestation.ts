@@ -19,20 +19,22 @@ export function createGitHubAppRunAttestor(
     selected: GitHubAppRunSource;
   },
 ): () => Promise<GitHubAppRunRoute> {
-  if (!Object.isFrozen(binding.selected) || !Object.isFrozen(binding.selected.route) ||
+  if (!Object.isFrozen(binding.selected) || !Object.isFrozen(binding.selected.inventory) ||
+      !Object.isFrozen(binding.selected.route) ||
       !Object.isFrozen(binding.selected.route.permissions)) {
     throw new Error("GitHub App run source must be frozen before broker attestation");
   }
+  const { companyId, agentId, runId, issueId, selected } = binding;
   return async () => {
     const identity = await captureRunIdentity(db, {
-      companyId: binding.companyId, agentId: binding.agentId, runId: binding.runId,
+      companyId, agentId, runId,
     }, { readScope: "github_credentials" });
-    if (boundRunIssueId(identity.run) !== binding.issueId) {
+    if (boundRunIssueId(identity.run) !== issueId) {
       throw new Error("GitHub App run task identity changed");
     }
     await assertRunSourcesUnchanged(db, {
-      companyId: binding.companyId, issueId: binding.issueId, selected: binding.selected,
+      companyId, issueId, selected,
     });
-    return binding.selected.route;
+    return selected.route;
   };
 }

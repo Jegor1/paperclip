@@ -28,7 +28,10 @@ describe("GitHub App controller attestation", () => {
   });
 
   it("returns only the frozen route after active run identity and DB source checks", async () => {
-    const attest = createGitHubAppRunAttestor(db, binding);
+    const callerBinding = { ...binding };
+    const attest = createGitHubAppRunAttestor(db, callerBinding);
+    callerBinding.runId = "other-run";
+    callerBinding.issueId = "other-issue";
     await expect(attest()).resolves.toBe(route);
     expect(mocked.capture).toHaveBeenCalledWith(db, {
       companyId: "company", agentId: "agent", runId: "run",
