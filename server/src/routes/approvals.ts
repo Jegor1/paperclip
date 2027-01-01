@@ -728,8 +728,9 @@ export function approvalRoutes(
     },
   );
 
-  // The requesting agent withdraws its own still-pending request_board_approval
-  // (e.g. when it became obsolete). Not a board decision: the approval closes as
+  // The requesting agent withdraws its own still-pending board approval or
+  // verification change (e.g. when its indicated approver changes vendor).
+  // Not a board decision: the approval closes as
   // cancelled with decidedByUserId left null and the audit names the agent.
   router.post("/approvals/:id/withdraw", validate(withdrawApprovalSchema), async (req, res) => {
     const id = req.params.id as string;
@@ -740,8 +741,8 @@ export function approvalRoutes(
       res.status(403).json({ error: "Only the requesting agent can withdraw this approval" });
       return;
     }
-    if (existing.type !== "request_board_approval") {
-      res.status(422).json({ error: "Only request_board_approval approvals can be withdrawn" });
+    if (existing.type !== "request_board_approval" && existing.type !== "verification_change") {
+      res.status(422).json({ error: "Only request_board_approval and verification_change approvals can be withdrawn" });
       return;
     }
     if (existing.status === "cancelled") {

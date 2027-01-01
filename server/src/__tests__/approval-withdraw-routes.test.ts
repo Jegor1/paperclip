@@ -101,6 +101,21 @@ describe("approval withdraw route", () => {
     expect(mockLogActivity).not.toHaveBeenCalled();
   });
 
+  it("lets the requester withdraw a pending verification_change so it can be requested again", async () => {
+    mockApprovalService.getById.mockResolvedValue(pendingApproval({ type: "verification_change" }));
+    mockApprovalService.withdraw.mockResolvedValue(
+      pendingApproval({ type: "verification_change", status: "cancelled", decisionNote: reason }),
+    );
+
+    const res = await request(createApp(agentActor("agent-requester")))
+      .post("/api/approvals/approval-1/withdraw")
+      .send({ reason });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.status).toBe("cancelled");
+    expect(mockApprovalService.withdraw).toHaveBeenCalledWith("approval-1", "agent-requester", reason, "run-1");
+  });
+
   it("rejects a withdraw from a different agent and leaves the approval untouched", async () => {
     mockApprovalService.getById.mockResolvedValue(pendingApproval());
 
@@ -137,7 +152,7 @@ describe("approval withdraw route", () => {
     expect(mockApprovalService.withdraw).not.toHaveBeenCalled();
   });
 
-  it("only withdraws request_board_approval", async () => {
+  it("only withdraws request_board_approval or verification_change", async () => {
     mockApprovalService.getById.mockResolvedValue(pendingApproval({ type: "hire_agent" }));
 
     const res = await request(createApp(agentActor("agent-requester")))

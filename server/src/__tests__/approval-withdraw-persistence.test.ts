@@ -17,14 +17,14 @@ const reason = "Superata: il run context dello Sbloccatore è stato corretto.";
   });
   afterAll(async () => { await temp?.cleanup(); });
 
-  async function pendingBoardApproval() {
+  async function pendingBoardApproval(type = "request_board_approval") {
     const companyId = randomUUID();
     const agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Withdraw test", issuePrefix: `W${companyId.slice(0, 7)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Sbloccatore" });
     const [approval] = await db.insert(approvals).values({
       companyId,
-      type: "request_board_approval",
+      type,
       requestedByAgentId: agentId,
       status: "pending",
       payload: { title: "Run context non valido" },
@@ -46,6 +46,17 @@ const reason = "Superata: il run context dello Sbloccatore è stato corretto.";
     expect(rest).toHaveLength(0);
     expect(audit).toMatchObject({ actorType: "agent", actorId: agentId, agentId, entityType: "approval" });
     expect(audit!.details).toMatchObject({ type: "request_board_approval", reason });
+  });
+
+  it("withdraws a verification change and records its type without a board decision", async () => {
+    const { approval, agentId } = await pendingBoardApproval("verification_change");
+
+    const withdrawn = await approvalRecords(db).withdraw(approval.id, agentId, reason);
+
+    expect(withdrawn).toMatchObject({ status: "cancelled", decidedByUserId: null, decisionNote: reason });
+    const [audit, ...rest] = await audits(approval.id);
+    expect(rest).toHaveLength(0);
+    expect(audit!.details).toMatchObject({ type: "verification_change", reason });
   });
 
   it("rolls the withdraw back when the audit cannot be written, so a retry still audits it", async () => {
