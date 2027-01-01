@@ -21,6 +21,7 @@ Nessuna migrazione di schema: si usano colonne esistenti.
 | `nextAction` | testo esplicito per il nuovo owner: scegliere una disposizione (terminale, bloccata con `Blocked by`, monitorata, in attesa tipizzata) |
 
 Finestra: `DELIBERATE_WAIT_DEADLINE_MS` = 15 minuti dalla classificazione (`createdAt`), non dall'istante del retry (AGE-12513; era 2 ore). Una deadline armata a `createdAt + finestra` già passata porta a escalation subito, anche con run in coda.
+Il reconciler accorcia le deadline interne precedentemente armate a due ore per il primo tentativo. Le escalation successive mantengono la propria finestra dalla presa in carico del nuovo owner.
 
 ## Monitor (server)
 
