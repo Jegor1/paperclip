@@ -135,7 +135,8 @@ test("two concurrent selections are independent of global env", async () => {
   ]);
   assert.deepEqual([qa.app, dev.app], ["agenzia-qa", "agenzia-dev"]);
   assert.equal(process.env.GH_CONFIG_DIR, original);
-  assert.equal(repositoryForGitHubAppRun(run("https://github.com/Example/notetaker", ["https://github.com/Example/notetaker"])), "Example/notetaker");
+  assert.throws(() => repositoryForGitHubAppRun(run("https://github.com/Example/notetaker",
+    ["https://github.com/Example/notetaker"])), /exactly one/);
 });
 
 

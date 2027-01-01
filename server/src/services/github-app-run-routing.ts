@@ -205,7 +205,10 @@ export function repositoryForGitHubAppRun(snapshot: unknown): string {
   if (!primary || (extras !== undefined && !Array.isArray(extras))) {
     throw new Error("GitHub App run workspace context is missing");
   }
-  const sources = [primary.repoUrl, ...(extras ?? []).map((hint: unknown) => record(hint)?.repoUrl)];
+  if (Array.isArray(extras) && extras.length > 0) {
+    throw new Error("GitHub App run requires exactly one repository source");
+  }
+  const sources = [primary.repoUrl];
   const repositories = new Set<string>();
   for (const source of sources) {
     if (source === null || source === undefined || source === "") continue;
