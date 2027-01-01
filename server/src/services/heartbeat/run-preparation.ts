@@ -2935,6 +2935,18 @@ export async function buildPaperclipWakePayload(input: {
     readNonEmptyString(recoveryAction?.nextAction)
       ? { runId: automaticReconciliation.runId, instruction: recoveryAction!.nextAction }
       : null;
+  // AGE-14431: the bounded owner disposition repair is addressed to the
+  // assignee itself. The recovery-owner contract ("recover, do not do the
+  // work, hand back to the original assignee") would make the owner hand the
+  // task back to itself (todo) and trigger the next repair attempt, so the
+  // task never gets productive work. The dispositionRepair block carries the
+  // instruction for this wake instead.
+  const ownerDispositionRepair =
+    recoveryAction?.kind === "deliberate_wait_without_target" &&
+    recoveryAction.ownerType === "agent" &&
+    Boolean(input.agentId) &&
+    recoveryAction.ownerAgentId === input.agentId &&
+    readNonEmptyString(input.contextSnapshot.retryReason) === "issue_disposition_repair";
   const originalAssigneeId =
     recoveryAction?.returnOwnerAgentId ??
     recoveryAction?.previousOwnerAgentId ??
@@ -2994,7 +3006,7 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     agentReconciliation,
     recovery:
-      recoveryStillActive
+      recoveryStillActive && !ownerDispositionRepair
         ? {
             cause: recoveryAction?.cause ?? recoveryCause,
             failureSummary: readNonEmptyString(recoveryEvidence.failureSummary),
