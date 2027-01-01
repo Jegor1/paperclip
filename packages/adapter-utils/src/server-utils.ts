@@ -799,6 +799,8 @@ type PaperclipWakeAgentMessage = {
 };
 
 type PaperclipWakeRecovery = {
+  actionId: string | null;
+  sourceIssue: { id: string; identifier: string | null; title: string | null } | null;
   cause: string | null;
   failureSummary: string | null;
   originalAssignee: { id: string | null; name: string | null } | null;
@@ -915,7 +917,14 @@ function normalizePaperclipWakeRecovery(
   const originalAssigneeId = asString(originalAssignee.id, "").trim() || null;
   const originalAssigneeName =
     asString(originalAssignee.name, "").trim() || null;
+  const sourceIssue = parseObject(recovery.sourceIssue);
+  const sourceIssueId = asString(sourceIssue.id, "").trim();
   return {
+    actionId: asString(recovery.actionId, "").trim() || null,
+    sourceIssue: sourceIssueId
+      ? { id: sourceIssueId, identifier: asString(sourceIssue.identifier, "").trim() || null,
+          title: asString(sourceIssue.title, "").trim() || null }
+      : null,
     cause,
     failureSummary: asString(recovery.failureSummary, "").trim() || null,
     originalAssignee:
@@ -2589,7 +2598,7 @@ function renderPaperclipWakePromptBody(
   const executionStage = normalized.executionStage;
   const recovery = normalized.recovery;
   const recoveryScoped = Boolean(
-    recovery || normalized.reason === "source_scoped_recovery_action",
+    recovery || normalized.reason === "source_scoped_recovery_action" || normalized.reason === "recovery_action_triage",
   );
   // Ordinary resumed sessions receive compact assignment markdown, so an
   // objective whose source is absent from the delta remains necessary. Fresh,
@@ -2721,7 +2730,9 @@ function renderPaperclipWakePromptBody(
       ]
     : recoveryScoped
       ? [
-          "Recovery contract: your job is to RECOVER this task, not to do the work. Do not produce the deliverable yourself.",
+          normalized.reason === "recovery_action_triage"
+            ? "Recovery triage contract: inspect the named recovery action and decide its next disposition. This wake is not a checkout or run of the source task. Do not execute its deliverable or retry it automatically."
+            : "Recovery contract: your job is to RECOVER this task, not to do the work. Do not produce the deliverable yourself.",
           `Cause-specific instruction: ${recoveryInstruction}`,
           ...(recovery?.cause === "successful_run_missing_state" ||
           recovery?.cause === "successful_run_missing_issue_disposition"
@@ -2729,7 +2740,9 @@ function renderPaperclipWakePromptBody(
             : [
                 "Record the outcome in the resolve call's `resolutionNote`. Any comment you post on the source issue must be ≤3 lines (cause → what you did → hand-back). No headings, no run-by-run narrative.",
               ]),
-          `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for a user.`,
+          recovery?.cause === "unattended_work_limit_reached"
+            ? "The unattended-work limit stopped the source task before this wake. Keep it stopped. Record an explicit disposition or request a person to decide; do not queue another source run."
+            : `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for a user.`,
           "",
         ]
       : [];
@@ -2776,6 +2789,10 @@ function renderPaperclipWakePromptBody(
       : [`- fallback fetch needed: ${normalized.fallbackFetchNeeded ? "yes" : "no"}`]),
     ...(recoveryScoped
       ? [
+          ...(recovery?.sourceIssue
+            ? [`- recovery source issue: ${recovery.sourceIssue.identifier ?? recovery.sourceIssue.id}${recovery.sourceIssue.title ? ` ${recovery.sourceIssue.title}` : ""} (id ${recovery.sourceIssue.id})`]
+            : []),
+          ...(recovery?.actionId ? [`- recovery action id: ${recovery.actionId}`] : []),
           `- recovery cause: ${recovery?.cause ?? "unknown"}`,
           `- failure summary: ${recovery?.failureSummary ?? "unknown"}`,
           `- original assignee: ${originalAssigneeLabel}`,

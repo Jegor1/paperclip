@@ -1,6 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { activityLog, agents, heartbeatRuns, issueRecoveryActions, issues, projects } from "@paperclipai/db";
 
 // AGE-7180. A `deliberate_wait_without_target` action always has a responsible
 // agent and a persisted internal deadline. When the deadline passes without a
@@ -16,15 +16,24 @@ const MAX_CHAIN_DEPTH = 10;
 
 type ActionRow = typeof issueRecoveryActions.$inferSelect;
 type IssueRow = Omit<typeof issues.$inferSelect, "description"> & { description?: string | null };
+type EscalationIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgentId" | "projectId">;
 
 export type DeliberateWaitDeadlineOptions = {
   companyId?: string;
   now?: Date;
   deadlineMs?: number;
   fallbackAgentId?: string | null;
+  /** Source-scoped board recovery may use the project lead after reportsTo. */
+  includeProjectLead?: boolean;
+  /** A triage wake must never restart the source task merely because routing failed. */
+  wakeSourceAssigneeOnBoard?: boolean;
+  nextActionAgent?: (action: ActionRow) => string;
+  nextActionBoard?: (action: ActionRow) => string;
+  evidencePatch?: Record<string, unknown>;
+  activityAction?: string;
   isAgentInvokable: (agentId: string) => Promise<boolean>;
   hasLiveTarget: (issue: IssueRow, action: ActionRow) => Promise<boolean>;
-  wakeOwner?: (agentId: string, input: { issue: IssueRow; action: ActionRow; level: number }) => Promise<void>;
+  wakeOwner?: (agentId: string, input: { issue: EscalationIssue; action: ActionRow; level: number }) => Promise<void>;
 };
 
 export type DeliberateWaitSweepResult = {
@@ -109,9 +118,9 @@ async function sameCompanyAgent(db: Db, agentId: string, companyId: string): Pro
 
 async function resolveEscalationTarget(
   db: Db,
-  input: { companyId: string; fromAgentId: string | null; path: string[]; fallbackAgentId?: string | null },
+  input: { companyId: string; fromAgentId: string | null; path: string[]; projectId?: string | null; includeProjectLead?: boolean; fallbackAgentId?: string | null },
   isAgentInvokable: (agentId: string) => Promise<boolean>,
-): Promise<{ agentId: string; via: "reports_to" | "fallback" } | null> {
+): Promise<{ agentId: string; via: "reports_to" | "project_lead" | "fallback" } | null> {
   const seen = new Set(input.path);
   let current = input.fromAgentId;
   for (let depth = 0; current && depth < MAX_CHAIN_DEPTH; depth += 1) {
@@ -122,6 +131,14 @@ async function resolveEscalationTarget(
     if (!manager) break;
     if (!seen.has(manager) && (await sameCompanyAgent(db, manager, input.companyId)) && (await isAgentInvokable(manager))) return { agentId: manager, via: "reports_to" };
     current = manager;
+  }
+  if (input.includeProjectLead && input.projectId) {
+    const [project] = await db.select({ leadAgentId: projects.leadAgentId }).from(projects)
+      .where(and(eq(projects.id, input.projectId), eq(projects.companyId, input.companyId))).limit(1);
+    const leadId = project?.leadAgentId ?? null;
+    if (leadId && !seen.has(leadId) && (await sameCompanyAgent(db, leadId, input.companyId)) && (await isAgentInvokable(leadId))) {
+      return { agentId: leadId, via: "project_lead" };
+    }
   }
   const fallback = input.fallbackAgentId ?? null;
   if (fallback && !seen.has(fallback) && (await sameCompanyAgent(db, fallback, input.companyId)) && (await isAgentInvokable(fallback))) {
@@ -135,7 +152,7 @@ async function resolveEscalationTarget(
 // source issue's own assignee (if invokable) to choose a disposition.
 async function wakeSourceAssignee(
   db: Db,
-  input: { action: ActionRow; issue: IssueRow; reason: string },
+  input: { action: ActionRow; issue: EscalationIssue; reason: string },
   options: DeliberateWaitDeadlineOptions,
   level: number,
 ): Promise<void> {
@@ -149,7 +166,7 @@ async function wakeSourceAssignee(
 /** Moves one overdue action to the next responsible agent. Returns true only for the caller that won the swap. */
 export async function escalateDeliberateWaitAction(
   db: Db,
-  input: { action: ActionRow; issue: IssueRow; reason: string },
+  input: { action: ActionRow; issue: EscalationIssue; reason: string },
   options: DeliberateWaitDeadlineOptions,
 ): Promise<boolean> {
   const { action, issue } = input;
@@ -163,33 +180,38 @@ export async function escalateDeliberateWaitAction(
   const nextPath = fromAgentId && !path.includes(fromAgentId) ? [...path, fromAgentId] : path;
   const target = await resolveEscalationTarget(
     db,
-    { companyId: action.companyId, fromAgentId, path, fallbackAgentId: options.fallbackAgentId },
+    { companyId: action.companyId, fromAgentId, path, projectId: issue.projectId,
+      includeProjectLead: options.includeProjectLead, fallbackAgentId: options.fallbackAgentId },
     options.isAgentInvokable,
   );
   const escalation = { level, path: nextPath, reason: input.reason, at: now.toISOString(), via: target?.via ?? "board" };
-  const nextEvidence = { ...evidence, internalDeadlineAt: deadline.toISOString(), escalation };
+  const nextEvidence = { ...evidence, ...options.evidencePatch, internalDeadlineAt: deadline.toISOString(), escalation };
 
   if (!target) {
     if (action.ownerType === "board" && readDate(evidence.internalDeadlineAt)) {
       // Already parked on the board with a deadline: only re-arm it.
       const [rearmed] = await db.update(issueRecoveryActions)
-        .set({ evidence: nextEvidence, timeoutAt: deadline, updatedAt: now })
+        .set({ evidence: nextEvidence, timeoutAt: deadline,
+          nextAction: options.nextActionBoard?.(action) ?? action.nextAction, updatedAt: now })
         .where(sameState(action)).returning({ id: issueRecoveryActions.id });
-      if (rearmed) await wakeSourceAssignee(db, input, options, level);
+      if (rearmed && options.activityAction) await audit(db, action, options.activityAction, {
+        level, reason: input.reason, ownerType: "board", fromAgentId, deadline: deadline.toISOString(),
+      });
+      if (rearmed && options.wakeSourceAssigneeOnBoard !== false) await wakeSourceAssignee(db, input, options, level);
       return Boolean(rearmed);
     }
     const [updated] = await db.update(issueRecoveryActions).set({
       ownerType: "board", ownerAgentId: null, ownerUserId: null,
       previousOwnerAgentId: action.ownerAgentId ?? action.previousOwnerAgentId,
-      evidence: nextEvidence, timeoutAt: deadline, nextAction: NEXT_ACTION_BOARD,
+      evidence: nextEvidence, timeoutAt: deadline, nextAction: options.nextActionBoard?.(action) ?? NEXT_ACTION_BOARD,
       wakePolicy: { type: "board_escalation", reason: input.reason, preservesSourceAssignee: true },
       updatedAt: now,
     }).where(sameState(action)).returning({ id: issueRecoveryActions.id });
     if (!updated) return false;
-    await audit(db, action, "issue.deliberate_wait_deadline_escalated", {
+    await audit(db, action, options.activityAction ?? "issue.deliberate_wait_deadline_escalated", {
       level, reason: input.reason, ownerType: "board", fromAgentId, deadline: deadline.toISOString(),
     });
-    await wakeSourceAssignee(db, input, options, level);
+    if (options.wakeSourceAssigneeOnBoard !== false) await wakeSourceAssignee(db, input, options, level);
     return true;
   }
 
@@ -197,12 +219,12 @@ export async function escalateDeliberateWaitAction(
     status: "active", ownerType: "agent", ownerAgentId: target.agentId, ownerUserId: null,
     previousOwnerAgentId: action.ownerAgentId ?? action.previousOwnerAgentId,
     returnOwnerAgentId: action.returnOwnerAgentId ?? issue.assigneeAgentId ?? fromAgentId,
-    evidence: nextEvidence, timeoutAt: deadline, nextAction: NEXT_ACTION_AGENT,
+    evidence: nextEvidence, timeoutAt: deadline, nextAction: options.nextActionAgent?.(action) ?? NEXT_ACTION_AGENT,
     wakePolicy: { type: DELIBERATE_WAIT_ESCALATION_POLICY, level, reason: input.reason },
     maxAttempts: null, updatedAt: now,
   }).where(sameState(action)).returning({ id: issueRecoveryActions.id });
   if (!updated) return false;
-  await audit(db, action, "issue.deliberate_wait_deadline_escalated", {
+  await audit(db, action, options.activityAction ?? "issue.deliberate_wait_deadline_escalated", {
     level, reason: input.reason, ownerType: "agent", fromAgentId, toAgentId: target.agentId,
     via: target.via, deadline: deadline.toISOString(),
   });
