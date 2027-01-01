@@ -19,6 +19,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { issueService } from "../services/issues.js";
+import { approvalRecords } from "../services/approvals.js";
 import { verificationApproverWork } from "../services/verification-approver-work.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -134,6 +135,29 @@ describeEmbeddedPostgres("Risveglio dell'approvatore delle richieste di verifica
   async function approvalRow(id: string) {
     return db.select().from(approvals).where(eq(approvals.id, id)).then((rows) => rows[0]!);
   }
+
+  it("allows a new verification request with another vendor after the requester withdraws the first", async () => {
+    const { companyId, requesterId, approverId, requester, issue } = await seed();
+    const replacementId = randomUUID();
+    await db.insert(agents).values({
+      id: replacementId, companyId, name: "Direzione Hermes", role: "ceo", status: "active",
+      adapterType: "hermes_local", adapterConfig: { model: "xiaomi/mimo-v2.6-pro" }, runtimeConfig: {}, permissions: {},
+    });
+    const first = await request(requester).post(`/api/issues/${issue.id}/verifica/richieste`)
+      .send({ proposta: PROPOSTA, motivo: MOTIVO, approvatoreAgentId: approverId });
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+
+    const withdrawn = await approvalRecords(db).withdraw(first.body.id, requesterId, MOTIVO);
+    expect(withdrawn?.status).toBe("cancelled");
+    const replacement = await request(requester).post(`/api/issues/${issue.id}/verifica/richieste`)
+      .send({ proposta: PROPOSTA, motivo: MOTIVO, approvatoreAgentId: replacementId });
+
+    expect(replacement.status, JSON.stringify(replacement.body)).toBe(201);
+    expect(replacement.body.approvatoreIndicato).toMatchObject({ agentId: replacementId, vendor: ["xiaomi"] });
+    expect(await reviewIssues(companyId, replacement.body.id)).toMatchObject([
+      { assigneeAgentId: replacementId, parentId: issue.id },
+    ]);
+  });
 
   it("richiesta da agente: l'approvatore indicato riceve un task suo e viene svegliato subito, con task e richiesta nel contesto", async () => {
     const { companyId, approverId, requester, issue } = await seed();

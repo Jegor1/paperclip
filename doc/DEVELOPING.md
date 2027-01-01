@@ -1,5 +1,13 @@
 # Developing
 
+## Verification change requests
+
+An agent can withdraw its own pending `verification_change` approval through
+`POST /api/approvals/{approvalId}/withdraw` with a `reason` of at least 30
+characters. The approval becomes `cancelled`, and the withdrawal is recorded in
+the activity log. The agent can then submit a new request with an eligible
+approver. A decided request cannot be withdrawn.
+
 How to set up, run, and test Paperclip locally. The project runs fully in local
 dev without setting up PostgreSQL manually.
 

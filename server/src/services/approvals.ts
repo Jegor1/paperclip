@@ -92,7 +92,7 @@ export function approvalRecords(db: Db) {
       return updated;
     },
 
-    // Withdraw a still-pending request_board_approval on behalf of the agent
+    // Withdraw a still-pending board approval or verification change on behalf of the agent
     // that requested it. Closes it as cancelled without a board decision
     // (decidedByUserId stays null). Returns null when the guarded update
     // matched nothing (already resolved, other requester or other type).
@@ -115,7 +115,7 @@ export function approvalRecords(db: Db) {
           .where(
             and(
               eq(approvals.id, id),
-              eq(approvals.type, "request_board_approval"),
+              inArray(approvals.type, ["request_board_approval", "verification_change"]),
               eq(approvals.status, "pending"),
               eq(approvals.requestedByAgentId, requestedByAgentId),
             ),
