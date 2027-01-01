@@ -12,6 +12,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../s
 import { UNATTENDED_WORK_LIMITS, decideUnattendedWorkLimit, holdTaskAtUnattendedWorkLimit, readUnattendedWork } from "../services/recovery/unattended-work-limit.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD } from "../services/heartbeat/run-failure-cause.js";
 import { continuedDispositionEpisode, legacyDispositionEpisode } from "../services/recovery/legacy-continuation.js";
+import { recoveryService } from "../services/recovery/service.js";
 
 const execute = vi.hoisted(() => vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Done for now.",
   provider: "test", model: "test-model" })));
@@ -118,6 +119,31 @@ describe.skipIf(!support.supported)("unattended work limit", () => {
     expect(await f.holds("escalated")).toHaveLength(0);
     expect(await f.holds("resolved")).toHaveLength(1);
     expect(await f.decide()).toBeNull();
+  }, 30_000);
+
+  it("routes a stopped task's board triage without another cancelled source run", async () => {
+    const f = await fixture();
+    await f.past(restarts.short);
+    await f.wake();
+    const [action] = await f.holds("escalated");
+    expect(action).toMatchObject({ cause: "unattended_work_limit_reached", ownerType: "board" });
+    const before = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.issueId));
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }));
+
+    const result = await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+
+    const [routed] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id));
+    expect((routed!.evidence as Record<string, unknown>).boardRecoveryRouting).toBe("board_recovery_triage_v1");
+    expect(routed!.ownerType).toBe("board");
+    expect(routed!.timeoutAt?.getTime()).toBeGreaterThan(Date.now());
+    expect(result.blockerStallRetryAt).toBe(routed!.timeoutAt!.getTime());
+    const after = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.issueId));
+    expect(after.sort((a, b) => a.id.localeCompare(b.id))).toEqual(before.sort((a, b) => a.id.localeCompare(b.id)));
+    const wakeTargets = enqueueWakeup.mock.calls as unknown as Array<[string, { payload: { issueId: string } }]>;
+    expect(wakeTargets.every(([, options]) => options.payload.issueId !== f.issueId)).toBe(true);
+    expect((await issueService(db).getById(f.issueId))?.assigneeAgentId).toBe(f.agentId);
   }, 30_000);
 
   it("offers Retry on a stopped task, and pressing it starts the work and the count again", async () => {

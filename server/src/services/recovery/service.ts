@@ -75,6 +75,7 @@ import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWork
 import { continuationAllowance } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isLegacyStrandedRecoveryAction, LEGACY_STRANDED_WAKE_POLICY, reconcileLegacyStrandedDeadline } from "./legacy-stranded-deadline.js";
+import { isBoardRecoveryRoutingCandidate, reconcileBoardRecoveryRoute, type BoardRecoverySourceIssue } from "./board-action-routing.js";
 import { providerQuotaBackoffMs } from "../provider-quota-backoff.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -3899,6 +3900,7 @@ export function recoveryService(
     const isWorkspaceBranchRepair = recoveryCause === "workspace_validation_failed" &&
       readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence";
     const now = new Date();
+    const boardRoutingDeadline = new Date(now.getTime() + 60 * 60_000);
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const existingBranchRepair = isWorkspaceBranchRepair
       ? await actions.getActiveForIssue(input.issue.companyId, input.issue.id)
@@ -3945,7 +3947,8 @@ export function recoveryService(
         ? {}
         : isWorkspaceBranchRepair
           ? { routingPolicy: "bounded_workspace_branch_repair_v1" }
-        : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
+        : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
+          ...(recoveryCause === "adapter_failed" ? {} : { internalDeadlineAt: boardRoutingDeadline.toISOString() }) },
       nextAction:
         isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
@@ -3993,7 +3996,10 @@ export function recoveryService(
         ? { type: "wait_recovery", retryAgentId: routing.returnOwnerAgentId }
         : null,
       maxAttempts: isWorkspaceBranchRepair ? WORKSPACE_BRANCH_REPAIR_MAX_ATTEMPTS : null,
-      timeoutAt: isWorkspaceBranchRepair ? new Date(now.getTime() + WORKSPACE_BRANCH_REPAIR_TIMEOUT_MS) : null,
+      timeoutAt: isWorkspaceBranchRepair
+        ? new Date(now.getTime() + WORKSPACE_BRANCH_REPAIR_TIMEOUT_MS)
+        : isProviderQuotaWait || isEnvironmentProviderWait || recoveryCause === "adapter_failed"
+          ? null : boardRoutingDeadline,
       ...(isWorkspaceBranchRepair ? { attemptCount: existingBranchRepair?.attemptCount ?? 0 } : {}),
       lastAttemptAt: now,
     });
@@ -5158,6 +5164,27 @@ export function recoveryService(
     };
   }
 
+  const boardRoutingIssueFields = {
+    ...dispositionRepairIssueFields,
+    identifier: issues.identifier,
+    title: issues.title,
+    projectId: issues.projectId,
+    parentId: issues.parentId,
+    goalId: issues.goalId,
+    billingCode: issues.billingCode,
+    responsibleUserId: issues.responsibleUserId,
+  };
+
+  async function routeBoardRecoveryAction(
+    action: typeof issueRecoveryActions.$inferSelect,
+    issue: BoardRecoverySourceIssue,
+  ) {
+    return reconcileBoardRecoveryRoute(db, action, issue, {
+      enqueueWakeup: deps.enqueueWakeup,
+      fallbackAgentId: readNonEmptyString(process.env.PAPERCLIP_RECOVERY_FALLBACK_AGENT_ID),
+    });
+  }
+
   async function reconcileActiveRecoveryActions(opts?: { companyId?: string }) {
     // A blocked subtask that an older release bound to a relative's held
     // workspace moves to its own workspace and continues (its board escalation
@@ -5195,7 +5222,7 @@ export function recoveryService(
     const rows = await db
       .select({
         action: issueRecoveryActions,
-        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
+        issue: { ...boardRoutingIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
       })
       .from(issueRecoveryActions)
       .innerJoin(
@@ -5224,12 +5251,23 @@ export function recoveryService(
     );
 
     let sourceBlockRetryAt: number | null = null;
+    let boardRouteRetryAt: number | null = null;
     const result = {
       requeued: 0,
       escalated: 0,
       resolved: 0,
       skipped: 0,
       issueIds: [] as string[],
+    };
+    const routeBoard = async (action: typeof issueRecoveryActions.$inferSelect, issue: BoardRecoverySourceIssue) => {
+      try {
+        const dueAt = await routeBoardRecoveryAction(action, issue);
+        if (dueAt !== null) boardRouteRetryAt = boardRouteRetryAt === null ? dueAt : Math.min(boardRouteRetryAt, dueAt);
+      } catch (error) {
+        logger.warn({ err: error, actionId: action.id, issueId: issue.id }, "Board recovery routing deferred");
+        const retryAt = Date.now() + 60_000;
+        boardRouteRetryAt = boardRouteRetryAt === null ? retryAt : Math.min(boardRouteRetryAt, retryAt);
+      }
     };
     for (const { action, issue, disposition } of classifiedRows) {
       if (action.cause === OWNER_UNPROVABLE_CAUSE) {
@@ -5275,9 +5313,11 @@ export function recoveryService(
       }
 
       if (disposition.kind === "ignore") {
+        if (isBoardRecoveryRoutingCandidate(action)) await routeBoard(action, issue);
         continue;
       }
       if (disposition.kind === "skip") {
+        if (isBoardRecoveryRoutingCandidate(action)) await routeBoard(action, issue);
         result.skipped += 1;
         continue;
       }
@@ -5343,6 +5383,11 @@ export function recoveryService(
           result.resolved += 1;
           result.issueIds.push(issue.id);
         }
+        continue;
+      }
+
+      if (isBoardRecoveryRoutingCandidate(action)) {
+        await routeBoard(action, issue);
         continue;
       }
 
@@ -5452,7 +5497,7 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt, boardRouteRetryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -6226,6 +6271,25 @@ export function recoveryService(
       recoveryCause,
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
     }, tx);
+    if (recoveryAction.ownerType === "board" && recoveryCause !== "adapter_failed") {
+      afterCommit.push(async () => {
+        try {
+          const [[action], [issue]] = await Promise.all([
+            db.select().from(issueRecoveryActions).where(and(
+              eq(issueRecoveryActions.id, recoveryAction.id),
+              eq(issueRecoveryActions.companyId, input.issue.companyId),
+            )).limit(1),
+            db.select(boardRoutingIssueFields).from(issues).where(and(
+              eq(issues.id, input.issue.id), eq(issues.companyId, input.issue.companyId),
+            )).limit(1),
+          ]);
+          if (action && issue) await routeBoardRecoveryAction(action, issue);
+        } catch (error) {
+          // The committed action and deadline remain for the recovery worker.
+          logger.warn({ err: error, actionId: recoveryAction.id }, "Initial board recovery routing deferred");
+        }
+      });
+    }
     const executionBlocker = await getExecutionBlocker(tx as unknown as Db, input.issue.companyId, input.issue.id);
     const retryOffered = !(executionBlocker && executionBlocker.canRetry === false);
     if (!retryOffered && /\bretry\b/i.test(recoveryAction.nextAction ?? "")) {
@@ -6500,49 +6564,6 @@ export function recoveryService(
         },
         "automatic stranded recovery observed a concurrent source-owner change",
       );
-    }
-
-    if (
-      !keepOwnerStatus &&
-      sourceAssigneeAgent?.reportsTo &&
-      // AGE-11252: a branch repair retries the assignee first and reaches the lead only if it fails.
-      parseObject(recoveryAction.wakePolicy).type !== "bounded_workspace_branch_repair" &&
-      (recoveryCause === "workspace_validation_failed" || recoveryCause === "configuration_incomplete")
-    ) {
-      // AGE-11875: the one case that may block must still reach a decision maker.
-      // Queued after commit: the wakeup writes on its own connection.
-      const managerId = sourceAssigneeAgent.reportsTo;
-      const stuckAssigneeAgentId = sourceAssigneeAgent.id;
-      afterCommit.push(async () => {
-        try {
-          const manager = await getAgent(managerId);
-          if (manager && manager.companyId === input.issue.companyId && (await isAgentInvokable(manager))) {
-            await deps.enqueueWakeup(manager.id, {
-              source: "automation",
-              triggerDetail: "system",
-              reason: "issue_continuation_needed",
-              idempotencyKey: `${STRANDED_NEVER_STOP_RETRY_REASON}:blocked_manager:${input.issue.id}:${recoveryAction.id}`,
-              payload: withRecoveryContext({ issueId: input.issue.id, recoveryActionId: recoveryAction.id }, "normal_model"),
-              requestedByActorType: "system",
-              requestedByActorId: null,
-              contextSnapshot: withRecoveryContext(
-                {
-                  issueId: input.issue.id,
-                  taskId: input.issue.id,
-                  wakeReason: "issue_continuation_needed",
-                  source: "recovery.blocked_needs_manager",
-                  recoveryActionId: recoveryAction.id,
-                  stuckAssigneeAgentId,
-                  recoveryInstruction: NEVER_STOP_MANAGER_INSTRUCTION,
-                },
-                "normal_model",
-              ),
-            });
-          }
-        } catch (error) {
-          logger.warn({ error, issueId: input.issue.id }, "manager wake for a blocked configuration failure could not be queued");
-        }
-      });
     }
 
     if (keepOwnerStatus) {

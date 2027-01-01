@@ -287,6 +287,17 @@ At a limit, the queued run is cancelled before it starts. The task becomes
 `issue.unattended_work_limit_reached`, and the server log has a warning with
 the event `unattended_work_limit.reached`.
 
+Board recovery actions use a separate routing owner. The recovery worker checks
+the source assignee's reporting chain, the project lead, and the configured
+fallback. A candidate must be invokable and authorized to read and change the
+source task in the same company. The source assignee does not change. An agent
+owner receives a status-only wake on a separate triage task; that wake cannot
+claim or run the source task. If no agent qualifies, the action stays on the
+board with a persisted internal deadline and an explicit board disposition.
+The worker reloads these deadlines after restart and checks the route again
+when each deadline expires. It also adopts older active board actions. An
+unattended-work-limit action never schedules an automatic source retry.
+
 Only a person starts the count again, with a message, **Retry** or another
 change to the task. Time alone does not. A Retry that Paperclip makes in a
 person's name, after a restart or a provider limit reset, does not count as a

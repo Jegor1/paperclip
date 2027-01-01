@@ -8,6 +8,7 @@ import { UNATTENDED_WORK_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql } from
 import { NATIVE_PRE_DISPATCH_FAILURE_KEY } from "../heartbeat/run-failure-cause.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { executeIssuePostCommitActions, issueService, type IssuePostCommitAction } from "../issues.js";
+import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { systemNoticePresentation } from "./notice-format.js";
 import { RECOVERY_REASON_KINDS } from "./origins.js";
 import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "./review-path-recovery.js";
@@ -175,11 +176,16 @@ export async function holdTaskAtUnattendedWorkLimit(db: Db, input: { companyId: 
       await service.update(issueId, { status: "blocked", companyGuard: companyId }, tx, publications, postCommitActions);
     // A task has one open recovery action. One that is already there may protect
     // unsaved work, so it stays; the claim check stops the runs either way.
+    await notifyIssueGraphRecovery(tx, { companyId, issueId });
+    const routingDeadline = new Date(Date.now() + 60 * 60_000);
     await tx.insert(issueRecoveryActions).values({
       companyId, sourceIssueId: issueId, kind: "stranded_assigned_issue", status: "escalated", ownerType: "board",
       returnOwnerAgentId: issue.assigneeAgentId, cause: UNATTENDED_WORK_LIMIT_REACHED_REASON,
-      fingerprint: `unattended-work-limit:${issueId}:${input.runId}`, nextAction: text, attemptCount: 1,
-      evidence: { runId: input.runId, unattendedWorkLimit: reached },
+      fingerprint: `unattended-work-limit:${issueId}:${input.runId}`,
+      nextAction: "Review the unattended-work limit and explicitly choose whether to pause, repair, reassign, or request a person’s decision. Do not retry the source task automatically.",
+      wakePolicy: { type: "board_escalation", reason: UNATTENDED_WORK_LIMIT_REACHED_REASON, preservesSourceAssignee: true },
+      timeoutAt: routingDeadline, attemptCount: 1,
+      evidence: { runId: input.runId, unattendedWorkLimit: reached, internalDeadlineAt: routingDeadline.toISOString() },
     }).onConflictDoNothing();
     if (work.stoppedBy) return { stopped: true, reported: null };
     await service.addComment(issueId, text, {}, { authorType: "system",

@@ -5,7 +5,7 @@ import { skillAccessService } from "../skill-access.js";
 import { inUuidArray } from "../../database-id-filter.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
-import type { AuthorizationActor } from "../authorization.js";
+import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
@@ -2567,6 +2567,7 @@ export async function buildPaperclipWakePayload(input: {
     ? { type: "user", id: annotationReactionUserId }
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
+  const recoveryActionId = readNonEmptyString(input.contextSnapshot.recoveryActionId);
   const conversationMode = input.contextSnapshot.conversationMode === true;
   const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
@@ -2598,7 +2599,8 @@ export async function buildPaperclipWakePayload(input: {
     commentIds.length === 0 &&
     Object.keys(executionStage).length === 0 &&
     !issueSummary &&
-    !agentMessageText
+    !agentMessageText &&
+    !recoveryActionId
   )
     return null;
 
@@ -2904,11 +2906,8 @@ export async function buildPaperclipWakePayload(input: {
     issueDescriptionTruncated ||
     planReviewContext?.truncated === true ||
     documentReviewContext?.truncated === true;
-  const recoveryActionId = readNonEmptyString(
-    input.contextSnapshot.recoveryActionId,
-  );
   const recoveryCause = readNonEmptyString(input.contextSnapshot.recoveryCause);
-  const recoveryAction = recoveryActionId
+  const candidateRecoveryAction = recoveryActionId
     ? await input.db
         .select()
         .from(issueRecoveryActions)
@@ -2920,6 +2919,27 @@ export async function buildPaperclipWakePayload(input: {
         )
         .then((rows) => rows[0] ?? null)
     : null;
+  const sourceRecoveryIssue = candidateRecoveryAction && input.agentId
+    ? await input.db.select({ id: issues.id, companyId: issues.companyId, identifier: issues.identifier,
+        title: issues.title, projectId: issues.projectId, parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        responsibleUserId: issues.responsibleUserId, status: issues.status })
+      .from(issues).where(and(eq(issues.id, candidateRecoveryAction.sourceIssueId),
+        eq(issues.companyId, input.companyId))).limit(1).then(rows => rows[0] ?? null)
+    : null;
+  const triageWake = input.contextSnapshot.wakeReason === "recovery_action_triage";
+  const triageReadable = !triageWake || Boolean(candidateRecoveryAction && sourceRecoveryIssue && input.agentId &&
+    candidateRecoveryAction.ownerAgentId === input.agentId &&
+    ["active", "escalated"].includes(candidateRecoveryAction.status) &&
+    (await authorizationService(input.db).decide({
+      actor: { type: "agent", agentId: input.agentId, companyId: input.companyId },
+      action: "issue:read",
+      resource: { type: "issue", companyId: input.companyId, issueId: sourceRecoveryIssue.id,
+        projectId: sourceRecoveryIssue.projectId, parentIssueId: sourceRecoveryIssue.parentId,
+        assigneeAgentId: sourceRecoveryIssue.assigneeAgentId, assigneeUserId: sourceRecoveryIssue.assigneeUserId,
+        responsibleUserId: sourceRecoveryIssue.responsibleUserId, status: sourceRecoveryIssue.status },
+    })).allowed);
+  const recoveryAction = triageReadable ? candidateRecoveryAction : null;
   const recoveryEvidence = parseObject(recoveryAction?.evidence);
   // A restored task resumes its deliverable, not the completed repair. A
   // referenced settled/missing action must not fall back to a stale cause.
@@ -2996,6 +3016,11 @@ export async function buildPaperclipWakePayload(input: {
     recovery:
       recoveryStillActive
         ? {
+            actionId: recoveryAction?.id ?? null,
+            sourceIssue: triageWake && sourceRecoveryIssue && triageReadable
+              ? { id: sourceRecoveryIssue.id, identifier: sourceRecoveryIssue.identifier,
+                  title: sourceRecoveryIssue.title }
+              : null,
             cause: recoveryAction?.cause ?? recoveryCause,
             failureSummary: readNonEmptyString(recoveryEvidence.failureSummary),
             originalAssignee: originalAssignee
@@ -3183,10 +3208,12 @@ export async function buildPaperclipWakePayload(input: {
     truncated: payloadTruncated,
     fallbackFetchNeeded: payloadTruncated || missingCommentCount > 0,
   };
-  return issueId
+  const redactionIssueId = triageWake && triageReadable && sourceRecoveryIssue
+    ? sourceRecoveryIssue.id : issueId;
+  return redactionIssueId
     ? createRunSecretRedactionRegistry(input.db).redactForIssue(
         input.companyId,
-        issueId,
+        redactionIssueId,
         payload,
       )
     : payload;

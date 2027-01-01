@@ -227,7 +227,7 @@ function buildBehavioralGuardrails(
 
   const recovery = normalized?.recovery ?? null;
   const recoveryScoped = Boolean(
-    recovery || normalized?.reason === "source_scoped_recovery_action",
+    recovery || normalized?.reason === "source_scoped_recovery_action" || normalized?.reason === "recovery_action_triage",
   );
   if (recoveryScoped) {
     const originalAssigneeLabel =
@@ -253,7 +253,9 @@ function buildBehavioralGuardrails(
     })();
     guardrails.push(
       [
-        "Recovery contract: your job is to RECOVER this task, not to do the work. Do not produce the deliverable yourself.",
+        normalized?.reason === "recovery_action_triage"
+          ? "Recovery triage contract: this wake is not a checkout or run of the source task. Inspect the recovery action, decide its disposition, and do not execute or retry the source task automatically."
+          : "Recovery contract: your job is to RECOVER this task, not to do the work. Do not produce the deliverable yourself.",
         `Cause-specific instruction: ${recoveryInstruction}`,
         ...(recovery?.cause === "successful_run_missing_state" ||
         recovery?.cause === "successful_run_missing_issue_disposition"
@@ -261,8 +263,14 @@ function buildBehavioralGuardrails(
           : [
               "Record the outcome in the resolve call's `resolutionNote`. Any comment you post on the source issue must be ≤3 lines (cause → what you did → hand-back). No headings, no run-by-run narrative.",
             ]),
-        `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for a user.`,
+        recovery?.cause === "unattended_work_limit_reached"
+          ? "The unattended-work limit stopped the source task before this wake. Keep it stopped. Record an explicit disposition or request a person to decide; do not queue another source run."
+          : `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for a user.`,
         `- recovery cause: ${recovery?.cause ?? "unknown"}`,
+        ...(recovery?.sourceIssue
+          ? [`- recovery source issue: ${recovery.sourceIssue.identifier ?? recovery.sourceIssue.id}${recovery.sourceIssue.title ? ` ${recovery.sourceIssue.title}` : ""} (id ${recovery.sourceIssue.id})`]
+          : []),
+        ...(recovery?.actionId ? [`- recovery action id: ${recovery.actionId}`] : []),
         `- failure summary: ${recovery?.failureSummary ?? "unknown"}`,
         `- original assignee: ${originalAssigneeLabel}`,
         `- recovery attempt: ${recovery?.attemptCount ?? "unknown"}${recovery?.maxAttempts ? `/${recovery.maxAttempts}` : ""}`,

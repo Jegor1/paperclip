@@ -183,6 +183,12 @@ Agent access: `partial` — eligible REST/CLI issue recovery:resolve; native cal
 
 Policy: Agent needs issue:mutate, authenticated run, low-trust exclusion and cross-issue allowance; source assignee/action owner or admitted active-checkout management override. Action ownership does not itself grant source-task mutation rights. Board and agent route policies remain distinct. Status changes separately require source owner/current execution participant/management grant or guarded exact-owner handback. blocked needs unresolved first-class blocker. Restored todo cannot bypass task/project/subtree/budget/review/approval/competing-run gates. Dedicated workspace causes reject generic retry.
 
+Board recovery routing checks same-company issue:read and issue:mutate before
+selecting an invokable owner. It wakes that owner on a separate triage task,
+with no source-task checkout. A board fallback retains an internal deadline;
+deadline reconciliation rechecks authorization before another wake. The
+source assignee retains its existing permissions and assignment.
+
 A running native owner cannot change its own task status through recovery resolution. It reports the outcome with `paperclip_finish` or `paperclip_block`. An unchanged-status resolution retains the normal recovery permissions. Board recovery and legacy-agent status changes keep their existing rules.
 
 Evidence: `source-only` — [recovery routes](../../server/src/routes/issues.ts), [resolution schema](../../packages/shared/src/validators/issue.ts); reviewed at `3bbc2104b65caf9f7763938a01260a5673e12f7a`. No live provider proof.
