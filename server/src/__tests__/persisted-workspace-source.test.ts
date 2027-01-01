@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resolvePersistedGitWorkspaceSource } from "../services/persisted-workspace-source.js";
+import { resolvePersistedGitWorkspaceSource, sameRepositoryOrigin } from "../services/persisted-workspace-source.js";
 
 const exec = promisify(execFile);
 const roots: string[] = [];
@@ -116,6 +116,52 @@ describe("persisted Git workspace source", () => {
     await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
       reasonCode: "source_repository_mismatch",
     } } });
+  });
+
+  // An SSH origin against an HTTPS repoUrl is the same repository.
+  it.each([
+    "git@example.invalid:original.git",
+    "ssh://git@example.invalid/original.git",
+    "https://example.invalid/original",
+    "https://example.invalid/original.git/",
+    "git@EXAMPLE.invalid:original.git",
+  ])("accepts the registered repository across transports and spellings (%s)", async origin => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+  });
+
+  it.each([
+    "git@example.invalid:other.git",
+    "git@other.invalid:original.git",
+  ])("still rejects a different repository across transports (%s)", async origin => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+      reasonCode: "source_repository_mismatch",
+    } } });
+  });
+
+  it("accepts an SSH origin for a registered HTTPS repository when rebuilding a missing worktree", async () => {
+    const { original, worktree, input } = await fixture();
+    await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
+    await exec("git", ["-C", original, "remote", "set-url", "origin", `git@example.invalid:${path.basename(original)}.git`]);
+    expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+  });
+
+  it("compares repository identities across transports, suffixes, and case", () => {
+    expect(sameRepositoryOrigin("git@github.com:Jegor1/Paperclip.git", "https://github.com/jegor1/paperclip")).toBe(true);
+    expect(sameRepositoryOrigin("git@github.com:gi-group-ai/prompt_injection.git", "https://github.com/gi-group-ai/prompt_injection.git")).toBe(true);
+    expect(sameRepositoryOrigin("https://www.github.com/o/r.git", "ssh://git@github.com:22/o/r")).toBe(true);
+    expect(sameRepositoryOrigin("https://user:token@github.com/o/r.git", "https://github.com/o/r")).toBe(true);
+    expect(sameRepositoryOrigin("ssh://git@github.com:2222/o/r", "https://github.com/o/r")).toBe(true);
+    expect(sameRepositoryOrigin("git@EXAMPLE.invalid:ORIGINAL.GIT", "https://example.invalid/original")).toBe(false);
+    expect(sameRepositoryOrigin("git@gitlab.com:o/r.git", "https://github.com/o/r")).toBe(false);
+    expect(sameRepositoryOrigin("git@github.com:o/other.git", "https://github.com/o/r")).toBe(false);
+    // Unrecognizable forms keep the previous strict string comparison.
+    expect(sameRepositoryOrigin("/srv/local/mirror", "/srv/local/mirror")).toBe(true);
+    expect(sameRepositoryOrigin("/srv/local/mirror", "https://github.com/o/r")).toBe(false);
+    expect(sameRepositoryOrigin(null, "https://github.com/o/r")).toBe(false);
   });
 
   it("refuses an independent clone masquerading as the selected linked worktree", async () => {
