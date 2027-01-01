@@ -249,8 +249,6 @@ export async function sweepDeliberateWaitDeadlines(
     }
     const armedDeadline = readDate(asRecord(action.evidence).internalDeadlineAt);
     const timeoutAt = action.timeoutAt ?? null;
-    // The first repair window starts at classification, including actions armed
-    // before the 15-minute policy was introduced. Later owners get their own window.
     const firstRepair = asRecord(action.wakePolicy).type === "bounded_owner_disposition_repair";
     const classificationDeadline = new Date(action.createdAt.getTime() + windowMs);
     const retryStillAhead = Boolean(timeoutAt && timeoutAt.getTime() > now.getTime());
